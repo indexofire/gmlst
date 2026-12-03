@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Real-tool parity test for the gseek engine (`test/test_gseek_engine_parity.py`): a
+  two-locus scheme with two alleles each is screened by every backend (blastn, minimap2,
+  kma, nucmer) under `GMLST_ENGINE=legacy` and `GMLST_ENGINE=gseek`; the allele rows
+  (identity, coverage, strand, depth) must agree and the designed alleles must come out
+  as exact full-length matches. A backend skips when its binaries are missing. Verified
+  against gseek 0.10.3 and 0.10.6.
+
 ## [0.6.3] - 2026-11-19
 
 ### Added
