@@ -115,9 +115,10 @@ def test_fast_mst_edge_weights_match_profile_difference(
         for node in _aggregate_profiles(parsed)[0]
         for member in node.members
     }
+    payload_by_id = {int(node["id"]): node for node in nodes}
     for edge in edges:
-        left = member_to_node[edge["source_label"]]
-        right = member_to_node[edge["target_label"]]
+        left = member_to_node[str(payload_by_id[int(edge["source"])]["members"][0])]
+        right = member_to_node[str(payload_by_id[int(edge["target"])]["members"][0])]
         weight, _ = _profile_difference(
             left.profile,
             right.profile,
@@ -176,3 +177,43 @@ def test_fast_mst_rejects_inputs_above_the_node_cap() -> None:
     tsv = _make_tsv(30, 8, missing_rate=0)
     with pytest.raises(ValueError, match="too many nodes"):
         build_fast_mst(tsv, max_nodes=3)
+
+
+def test_fast_mst_single_sample_is_edgeless() -> None:
+    nodes, edges, _fields = build_fast_mst("FILE\tL1\nS0\t1")
+    assert len(nodes) == 1
+    assert edges == []
+
+
+def test_register_token_rejects_more_than_65535_codes() -> None:
+    tokens = [""] + [str(index) for index in range(65535)]
+    by_raw: dict[str, int] = {}
+    by_normalised = {str(index): index for index in range(65535)}
+    with pytest.raises(ValueError, match="65535"):
+        fast_mst._register_token(tokens, by_raw, by_normalised, "new-allele")
+
+
+def test_fast_mst_numpy_fallback_matches_numba(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tsv = _make_tsv(30, 15)
+    nodes_fast, edges_fast, _ = build_fast_mst(tsv)
+    monkeypatch.setattr(fast_mst, "_NUMBA", None)
+    nodes_slow, edges_slow, _ = build_fast_mst(tsv)
+
+    def key(edges: list[dict[str, object]]) -> list[tuple[object, object, object]]:
+        return [(edge["source"], edge["target"], edge["weight"]) for edge in edges]
+
+    assert len(nodes_fast) == len(nodes_slow)
+    assert key(edges_fast) == key(edges_slow)
+
+
+def test_fast_mst_mismatch_loci_are_locus_names() -> None:
+    tsv = _make_tsv(25, 12)
+    table = parse_packed_table(tsv, None)
+    nodes, edges, _fields = build_fast_mst(tsv, aggregate_profiles=True)
+    assert len(nodes) <= 2000  # locus lists are included on this path
+    locus_names = set(table.loci)
+    for edge in edges:
+        assert set(edge["mismatch_loci"]) <= locus_names
+        assert set(edge["asymmetric_mismatch_loci"]) <= locus_names

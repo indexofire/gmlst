@@ -10,7 +10,7 @@ Agent guidance for this repository. Read this before writing or editing any code
 - **Frontend**: Vue 3 + Vite + D3 (in `src/gmlst/web/frontend/`)
 - **Package manager**: [pixi](https://pixi.sh) — manages environments, tasks, and dependencies via `pixi.toml`
 - **Linter + Formatter**: [ruff](https://docs.astral.sh/ruff/)
-- **Testing**: pytest (540+ tests in `test/`)
+- **Testing**: pytest (1100+ tests in `test/`)
 
 ---
 
@@ -235,8 +235,10 @@ src/gmlst/
 │   ├── _cli_export.py    #   export payload dispatcher
 │   ├── mst.py            #   MST builder (public API)
 │   ├── mst_shared.py     #   Shared types + parsing
+│   ├── fast_mst.py       #   Packed numpy/numba path for 10k-sample tables
 │   ├── mst_edmonds.py    #   Edmonds MST backend
-│   └── mst_grapetree.py  #   GrapeTree layout backend
+│   ├── mst_grapetree.py  #   GrapeTree MST backends
+│   └── mst_summary.py    #   Compact agent-facing summary
 ├── web/                  # Frontend + templates
 │   ├── frontend/         #   Vue 3 + Vite source
 │   │   └── src/

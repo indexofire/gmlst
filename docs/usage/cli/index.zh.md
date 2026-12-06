@@ -630,7 +630,7 @@ gmlst visual web --open-browser
 
 - 基于 profile 距离（每 locus 等位基因差异数）构建 MST
 - 支持缺失 token 罚分切换（`LNF`、`NIPH`、`NIPHEM` 等）
-- 支持 `tree` 和 `radial` 两种布局
+- 支持 `grapetree`（默认）、`radial`、`tree` 三种布局
 - 支持基于元数据的节点着色
 - 支持 SVG 导出
 - 接受 gmlst TSV 和 GrapeTree 风格 profile（`#Strain` 首列）
@@ -649,7 +649,7 @@ gmlst 写入 stdout 或输出文件的每个 JSON 文档都包裹在带版本号
 
 TSV/CSV/text/jsonl 输出不使用信封。
 
-信封常量（定义在 `src/src/gmlst/schema_versions.py`）：
+信封常量（定义在 `src/gmlst/schema_versions.py`）：
 
 | 常量 | 适用范围 |
 | --- | --- |

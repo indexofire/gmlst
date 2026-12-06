@@ -1,6 +1,6 @@
 """Entry-point ordering: env.sh must apply before import-time env readers.
 
-Provider base URLs (``gmlst/database/providers``), the minimap2 FASTA preset
+Provider base URLs (``src/gmlst/database/providers``), the minimap2 FASTA preset
 and the URL guard read their environment variables when the module is
 imported, so the env.sh fallback has to run before the CLI package loads.
 Each test uses a fresh interpreter with an isolated HOME.

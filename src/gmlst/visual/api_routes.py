@@ -194,7 +194,7 @@ def api_locus_diff() -> tuple[Any, int]:
     try:
         payload = _require_payload_dict()
         tsv_text = _parse_text(payload, "tsv")
-        validate_tsv_scale(tsv_text)
+        validate_tsv_scale(tsv_text, max_cells=_MAX_MST_CELLS)
         metadata_text = _parse_text(payload, "metadata_tsv")
         if metadata_text:
             validate_tsv_scale(metadata_text)

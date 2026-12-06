@@ -20,6 +20,7 @@ from gmlst.visual.mst_shared import (
     META_COLUMNS,
     _aggregate_profiles,
     _build_payload,
+    _detect_non_allele_columns,
     _parse_metadata_text,
     _parse_rows,
     _profile_difference,
@@ -28,6 +29,7 @@ from gmlst.visual.mst_shared import (
     _sniff_delimiter,
     _validate_mst,
     is_missing,
+    normalize_allele,
     pack_profiles,
     profile_distance,
     profile_scale,
@@ -80,6 +82,14 @@ def build_mst_from_tsv(
         )
 
     sample_count, loci_count = profile_scale(tsv_text)
+    limit = MAX_MST_NODES.get(method)
+    if method != "grapetree_classic" and limit is not None and sample_count > limit:
+        # Reject before parsing a multi-gigabyte string table: only the
+        # packed classic path scales to thousands of samples.
+        raise ValueError(
+            f"too many nodes for MST method {method!r}: "
+            f"{sample_count} > {limit}; use grapetree_classic or fewer samples"
+        )
     if method == "grapetree_classic" and (
         sample_count * loci_count >= FAST_PATH_CELLS
         or sample_count >= FAST_PATH_SAMPLES
@@ -228,21 +238,59 @@ def build_locus_diff_from_tsv(
     if not tsv_text.strip():
         raise ValueError("No TSV content provided")
 
-    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
-    nodes, loci, _metadata_fields = _parse_rows(
-        tsv_text,
-        metadata_by_sample=metadata_by_sample,
-        extra_metadata_fields=extra_metadata_fields,
-    )
+    # Stream the table and keep only the two requested profiles. Parsing every
+    # row into MstNode objects costs gigabytes on 10k x 3k inputs, while a
+    # locus diff only needs two rows.
+    delimiter = _sniff_delimiter(tsv_text)
+    reader = csv.DictReader(io.StringIO(tsv_text), delimiter=delimiter)
+    if not reader.fieldnames:
+        raise ValueError("TSV must include a header")
+    fieldnames = list(reader.fieldnames)
+    sample_key = _sample_key_for(fieldnames)
+    loci = [
+        name for name in fieldnames if name not in META_COLUMNS and name != sample_key
+    ]
+    if not loci:
+        raise ValueError("No locus columns detected in TSV")
 
-    left_node = next((node for node in nodes if node.label == left_label), None)
-    right_node = next((node for node in nodes if node.label == right_label), None)
-    if left_node is None or right_node is None:
+    peek: list[dict[str, str]] = []
+    for row in reader:
+        peek.append(row)
+        if len(peek) >= 20:
+            break
+    auto_meta = _detect_non_allele_columns(peek, loci)
+    if auto_meta:
+        loci = [name for name in loci if name not in auto_meta]
+    if not loci:
+        raise ValueError("No locus columns detected in TSV")
+
+    wanted = {left_label, right_label}
+    profiles: dict[str, tuple[str, ...]] = {}
+
+    def consume(row: dict[str, str]) -> None:
+        sample = (row.get(sample_key) or "").strip()
+        if sample not in wanted:
+            return
+        if sample in profiles:
+            raise ValueError(f"Duplicate sample ID: {sample!r}")
+        profiles[sample] = tuple(normalize_allele(row.get(locus, "")) for locus in loci)
+
+    for row in peek:
+        consume(row)
+    if len(profiles) < len(wanted):
+        for row in reader:
+            consume(row)
+            if len(profiles) == len(wanted):
+                break
+
+    if left_label not in profiles or right_label not in profiles:
         raise ValueError("Requested labels not found in profile input")
 
+    left_profile = profiles[left_label]
+    right_profile = profiles[right_label]
     distance, mismatch_loci = _profile_difference(
-        left_node.profile,
-        right_node.profile,
+        left_profile,
+        right_profile,
         loci,
         include_missing=include_missing,
     )
@@ -262,11 +310,11 @@ def build_locus_diff_from_tsv(
     differences = [
         {
             "locus": locus,
-            "left": left_node.profile[locus_index[locus]],
-            "right": right_node.profile[locus_index[locus]],
+            "left": left_profile[locus_index[locus]],
+            "right": right_profile[locus_index[locus]],
             "type": _difference_type(
-                left_node.profile[locus_index[locus]],
-                right_node.profile[locus_index[locus]],
+                left_profile[locus_index[locus]],
+                right_profile[locus_index[locus]],
             ),
         }
         for locus in mismatch_loci

@@ -237,23 +237,37 @@ This pattern keeps the LLM context small while preserving access to full-resolut
 
 ## Layout Options
 
-The web UI supports two layouts:
+The web UI supports three layouts:
 
-- `tree`
+- `grapetree` (default)
 - `radial`
+- `tree`
+
+### GrapeTree layout
+
+Children are placed relative to their parent, so **equal allele differences
+always render at the same length** and different distances follow one global
+log/sqrt/linear scale (log by default for cgMLST). Leaves are spread around
+the full circle, and node sizes scale down automatically on dense graphs.
+This is the best default for cgMLST distances that range from a few to
+thousands of alleles.
 
 ### Tree layout
 
-Use tree layout when you want a more linear, branch-oriented view of cluster structure.
+Use tree layout when you want a strict left-to-right hierarchy: each edge is
+a horizontal branch whose length is proportional to the allele distance,
+with thin vertical scaffolding.
 
 ### Radial layout
 
-Use radial layout when you want a central overview and more even distribution around a hub.
+Use radial layout for a geometric overview with planar rings and evenly
+distributed leaves.
 
 A practical rule:
 
-- small or moderately sized outbreak sets often read well in `tree`
-- more star-like or dense sets can be easier to inspect in `radial`
+- `grapetree` for most cgMLST work: comparable branch lengths and spread leaves
+- `tree` when you need a strict hierarchy for reading or export
+- `radial` for star-like or dense sets where a central overview helps
 
 ## Node Coloring
 

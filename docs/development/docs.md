@@ -7,8 +7,7 @@ Where each kind of document belongs, the bilingual file convention, and how to k
 Documentation lives in several places. Use the right home for the right kind of content.
 
 - user and developer docs: `docs/`
-- internal active notes: `docs/internal/stable/`
-- internal archive: `docs/internal/archive/`
+- maintainer notes: keep them in `dev/` locally (not committed)
 - command behavior authority: `docs/usage/cli/index.md`
 
 Pages are organized by topic, mirroring the `gside` layout:

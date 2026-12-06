@@ -2266,3 +2266,64 @@ def test_missing_tokens_do_not_split_aggregation() -> None:
     assert any(label.startswith("A") or label.startswith("B") for label in labels)
     counts = sorted(node["member_count"] for node in nodes)
     assert counts == [1, 2]
+
+
+def test_build_mst_rejects_oversized_non_classic_before_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gmlst.visual import mst
+
+    header = "FILE\tL1\tL2"
+    rows = [f"s{i}\t1\t2" for i in range(mst.MAX_MST_NODES["edmonds"] + 1)]
+    tsv = "\n".join([header, *rows])
+
+    def fail_parse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("oversized method input should be rejected before parsing")
+
+    monkeypatch.setattr(mst, "_parse_rows", fail_parse)
+    with pytest.raises(ValueError, match="too many nodes"):
+        mst.build_mst_from_tsv(tsv, method="edmonds")
+
+
+def test_create_visual_app_api_locus_diff_finds_samples_beyond_peek() -> None:
+    app = create_visual_app(title="visual test")
+    client = app.test_client()
+
+    rows = ["FILE\tL1\tL2\tL3"]
+    for index in range(30):
+        rows.append(f"decoy{index:02d}\t1\t1\t1")
+    rows.append("target1\t1\t2\t3")
+    rows.append("target2\t1\t4\t3")
+    tsv = "\n".join(rows)
+
+    ok = client.post(
+        "/api/locus-diff",
+        json={"tsv": tsv, "left_label": "target1", "right_label": "target2"},
+    )
+
+    assert ok.status_code == 200
+    payload = ok.get_json()
+    assert payload["distance"] == 1
+    assert payload["differences"] == [
+        {"locus": "L2", "left": "2", "right": "4", "type": "allele_difference"}
+    ]
+
+
+def test_create_visual_app_api_locus_diff_tolerates_ragged_rows() -> None:
+    app = create_visual_app(title="visual test")
+    client = app.test_client()
+    tsv = "\n".join(
+        [
+            "FILE\tST\tL1\tL2",
+            "decoy\t1\t1\t1",
+            "short",  # missing every cell after the sample id
+            "target1\t1\t1\t2",
+            "target2\t1\t3\t2",
+        ]
+    )
+    ok = client.post(
+        "/api/locus-diff",
+        json={"tsv": tsv, "left_label": "target1", "right_label": "target2"},
+    )
+    assert ok.status_code == 200
+    assert ok.get_json()["distance"] == 1

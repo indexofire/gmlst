@@ -2,7 +2,7 @@
 
 Every CLI JSON stdout/file output is wrapped as
 ``{"schema_version": <constant>, "data": <payload>}`` (see
-``gmlst/schema_versions.py``) so agents can version-check before parsing.
+``src/gmlst/schema_versions.py``) so agents can version-check before parsing.
 Includes the typing → utils-extract round trip, the only place gmlst
 re-reads its own JSON output.
 """

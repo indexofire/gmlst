@@ -7,8 +7,7 @@
 不同类型的文档应该放在不同位置：
 
 - 用户和开发者文档：`docs/`
-- 内部活跃文档：`docs/internal/stable/`
-- 内部归档文档：`docs/internal/archive/`
+- 维护者内部记录：放在本地 `dev/`（不入库）
 - 命令行为权威说明：`docs/usage/cli/index.md`
 
 文档按主题组织，与 `gside` 的布局保持一致：

@@ -380,13 +380,13 @@ def _parse_metadata_text(
     metadata_fields = [name for name in fieldnames if name != sample_key]
     metadata_by_sample: dict[str, dict[str, str]] = {}
     for row in reader:
-        sample = row.get(sample_key, "").strip()
+        sample = (row.get(sample_key) or "").strip()
         if not sample:
             continue
         metadata_by_sample[sample] = {
-            field: row.get(field, "").strip()
+            field: (row.get(field) or "").strip()
             for field in metadata_fields
-            if row.get(field, "").strip()
+            if (row.get(field) or "").strip()
         }
     return metadata_by_sample, metadata_fields
 
@@ -402,9 +402,9 @@ def _merge_metadata(
     return merged
 
 
-def _is_allele_like(value: str) -> bool:
+def _is_allele_like(value: str | None) -> bool:
     """True if *value* plausibly represents an allele call."""
-    v = value.strip()
+    v = (value or "").strip()
     if not v:
         return True  # blank → missing allele
     if v.isdigit():
@@ -479,14 +479,14 @@ def _parse_rows(
 
     nodes: list[MstNode] = []
     for row in rows:
-        sample = row.get(sample_key, "").strip()
+        sample = (row.get(sample_key) or "").strip()
         if not sample:
             continue
         profile = tuple(normalize_allele(row.get(locus, "")) for locus in loci)
         metadata = {
-            field: row.get(field, "").strip()
+            field: (row.get(field) or "").strip()
             for field in metadata_fields
-            if field in row and row.get(field, "").strip()
+            if field in row and (row.get(field) or "").strip()
         }
         metadata = _merge_metadata(metadata, metadata_by_sample.get(sample, {}))
         # Missing tokens ("-", "LNF", "NIPH", …) are all "absent" for

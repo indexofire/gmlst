@@ -435,3 +435,17 @@ def test_matrix_builder_sample_limit(
     else:
         with pytest.raises(ValueError, match="too many samples"):
             mst_module.build_allele_heatmap_from_tsv(LINEAR_CHAIN_TSV)
+
+
+def test_ragged_profile_rows_are_tolerated() -> None:
+    tsv = "\n".join(
+        [
+            "FILE\tSCHEME\tST\tL1\tL2",
+            "s1\tvpa\t11\t1\t2",
+            "s2",
+            "s3\tvpa\t12\t1",
+        ]
+    )
+    nodes, edges, _fields = build_mst_from_tsv(tsv)
+    assert {node["label"] for node in nodes} == {"s1", "s2", "s3"}
+    assert len(edges) == 2

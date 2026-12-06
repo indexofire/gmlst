@@ -526,7 +526,7 @@ def cmd_visual_locus_diff(
 ) -> None:
     """Generate pairwise locus diff payload for two sample labels."""
     tsv_text = read_input_text(input_path, label="input")
-    maybe_validate_tsv_scale(ctx, tsv_text)
+    maybe_validate_tsv_scale(ctx, tsv_text, max_cells=_MAX_MST_CELLS)
     metadata_text = (
         read_input_text(metadata, label="metadata") if metadata is not None else None
     )

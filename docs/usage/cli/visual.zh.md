@@ -31,6 +31,6 @@ gmlst visual web --host 0.0.0.0 --port 8787
 - 后端使用 Flask 路由提供本地 API，前端使用 Vue 3 + Vite 构建并作为静态资源提供服务。
 - Web UI 可以接收 `gmlst` 生成的 TSV，也可以接收 GrapeTree 风格的 profile 表，要求第一列为 `#Strain`。
 - 应用会基于每个位点的 allele 差异构建 MST。
-- 界面支持 `tree` 和 `radial` 两种布局。
+- 界面支持 `grapetree`（默认）、`radial`、`tree` 三种布局。
 - 支持按元数据列给节点着色。
 - 支持在界面中导出 SVG。

@@ -13,6 +13,7 @@ contract of :func:`gmlst.visual.mst.build_mst_from_tsv`.
 from __future__ import annotations
 
 import hashlib
+import logging
 from array import array
 from dataclasses import dataclass
 from typing import Any
@@ -51,6 +52,8 @@ def _import_numba() -> Any:
 
 
 _NUMBA = _import_numba()
+_logger = logging.getLogger(__name__)
+_NUMBA_WARNING_EMITTED = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +99,11 @@ def _register_token(
     code = by_normalised.get(normalised)
     if code is None:
         code = len(tokens)
+        if code > 65535:
+            raise ValueError(
+                "Too many distinct alleles at one locus for the packed "
+                f"parser (>65535): {normalised!r}"
+            )
         by_normalised[normalised] = code
         tokens.append(normalised)
     by_raw[raw] = code
@@ -131,7 +139,7 @@ def parse_packed_table(
     # Auto-detect free-text columns hiding among the loci, using a bounded
     # sample so a 10k-row table is never materialised as dicts.
     peek: list[dict[str, str]] = []
-    for line in lines[1:201]:
+    for line in lines[1:21]:
         cells = line.split(delimiter)
         peek.append(
             {
@@ -260,6 +268,16 @@ def _numba_kernel(numba: Any) -> Any:
 _KERNEL_CACHE: dict[int, Any] = {}
 
 
+def _log_numba_fallback() -> None:
+    global _NUMBA_WARNING_EMITTED
+    if not _NUMBA_WARNING_EMITTED:
+        _logger.warning(
+            "numba distance kernel unavailable; using the slower numpy fallback",
+            exc_info=True,
+        )
+        _NUMBA_WARNING_EMITTED = True
+
+
 def _distance_matrix(codes: np.ndarray) -> np.ndarray:
     """Pairwise missing-aware Hamming-style distance matrix (float32)."""
     n = int(codes.shape[0])
@@ -269,11 +287,21 @@ def _distance_matrix(codes: np.ndarray) -> np.ndarray:
     if _NUMBA is not None:
         key = int(codes.dtype.itemsize)
         kernel = _KERNEL_CACHE.get(key)
-        if kernel is None:
-            kernel = _numba_kernel(_NUMBA)
+        if key not in _KERNEL_CACHE:
+            try:
+                kernel = _numba_kernel(_NUMBA)
+            except Exception:  # pragma: no cover - depends on the numba build
+                _log_numba_fallback()
+                kernel = None
             _KERNEL_CACHE[key] = kernel
-        kernel(codes, out, _NUMBA_BLOCK)
-        return out
+        if kernel is not None:
+            try:
+                kernel(codes, out, _NUMBA_BLOCK)
+                return out
+            except Exception:  # pragma: no cover - depends on the numba build
+                _log_numba_fallback()
+                _KERNEL_CACHE[key] = None
+                out.fill(0.0)
 
     # Fallback without numba: row-by-row numpy. Much slower but correct.
     locus_count = int(codes.shape[1])
@@ -417,19 +445,15 @@ def _edge_payload(
     mismatch_loci: list[str] = []
     asymmetric_loci: list[str] = []
     if with_loci:
+        # The payload carries locus *names*, matching _profile_difference;
+        # allele tokens are not useful to the UI.
         for locus in np.flatnonzero(differing):
-            mismatch_loci.append(table.tokens[int(locus)][int(source_codes[locus])])
+            mismatch_loci.append(table.loci[int(locus)])
         if include_missing:
             for locus in np.flatnonzero(one_missing):
-                code = int(source_codes[locus] or target_codes[locus])
-                mismatch_loci.append(table.tokens[int(locus)][code])
+                mismatch_loci.append(table.loci[int(locus)])
         for locus in np.flatnonzero(asymmetric):
-            code = (
-                int(source_codes[locus])
-                if both_present[locus]
-                else int(target_codes[locus])
-            )
-            asymmetric_loci.append(table.tokens[int(locus)][code])
+            asymmetric_loci.append(table.loci[int(locus)])
 
     return {
         "source": source,
@@ -547,17 +571,19 @@ def build_fast_mst(
         parent = int(parents[child])
         if parent < 0:
             continue
+        source_id = payload_index[parent]
+        target_id = payload_index[child]
         edge = _edge_payload(
             table,
             representative_indexes[parent],
             representative_indexes[child],
-            table.labels[representative_indexes[parent]],
-            table.labels[representative_indexes[child]],
+            str(nodes[source_id]["label"]),
+            str(nodes[target_id]["label"]),
             include_missing=include_missing,
             with_loci=with_loci,
         )
-        edge["source"] = payload_index[parent]
-        edge["target"] = payload_index[child]
+        edge["source"] = source_id
+        edge["target"] = target_id
         edges.append(edge)
 
     if not aggregate_profiles:

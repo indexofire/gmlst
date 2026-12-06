@@ -656,13 +656,12 @@ Behavior:
 
 - Builds an MST from profile distances (per-locus allele differences).
 - Supports missing-token penalty toggle (`LNF`, `NIPH`, `NIPHEM`, etc.).
-- Supports two layouts in UI: `tree` and `radial`.
+- Supports three layouts in UI: `grapetree` (default), `radial`, and `tree`.
 - Supports metadata-based node coloring (from TSV metadata columns).
 - Supports SVG export from the UI.
 - Accepts both gmlst TSV and GrapeTree-style profiles (`#Strain` first column).
 
-For deeper discrepancy-analysis and experimental helper scripts, see internal
-docs under [`docs/internal/`](https://github.com/indexofire/gmlst/tree/main/docs/internal).
+For development setup and extension notes, see the [development docs](https://github.com/indexofire/gmlst/tree/main/docs/development).
 
 ## JSON output envelope
 
@@ -679,7 +678,7 @@ a payload before parsing it:
 
 TSV/CSV/text/jsonl outputs are not enveloped.
 
-Envelope constants (defined in `src/src/gmlst/schema_versions.py`):
+Envelope constants (defined in `src/gmlst/schema_versions.py`):
 
 | Constant | Applies to |
 | --- | --- |
