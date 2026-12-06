@@ -67,8 +67,8 @@ jobs:
 
     - name: Verify static assets
       run: |
-        test -f gmlst/web/static/visual/dist/app.js || (echo "app.js missing" && exit 1)
-        test -f gmlst/web/static/visual/dist/app.css || (echo "app.css missing" && exit 1)
+        test -f src/gmlst/web/static/visual/dist/app.js || (echo "app.js missing" && exit 1)
+        test -f src/gmlst/web/static/visual/dist/app.css || (echo "app.css missing" && exit 1)
 
   build:
     runs-on: ubuntu-latest
