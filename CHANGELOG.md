@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-06
+
+### Changed
+
+- **Repository layout moved to `src/gmlst/`.** Import paths and installed
+  package metadata are unchanged; editable installs, wheels, sdists, CI,
+  scripts and docs were updated. Tests now run against the installed
+  package, which catches missing package data instead of silently using
+  the working tree.
+
 ### Added
 
 - Real-tool parity test for the gseek engine (`test/test_gseek_engine_parity.py`): a
@@ -438,86 +448,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`render_scheme_show_table`'s `locus_stats`, `_suggestions`' `nodes`),
   renamed unused tuple-unpacks to underscore names, and annotated the
   scheme-free hash strategy registry as `ClassVar`.
-
-## [Unreleased]
-
-### Changed
-
-- **MST defaults to the radial layout.** A minimum spanning tree is not a
-  cladogram: the tree view is retained as an explicit “Tree layout
-  (cladogram)” option, while the radial view is now the default (also for
-  `?layout=` URLs and saved sessions that do not pin a layout).
-
-### Fixed
-
-- **Radial layout: crossing edges (436 → 2 sub-pixel artifacts).** The
-  radial hierarchy was built by comparing accumulated depths, so
-  zero-weight edges (identical profiles) dropped whole subtrees into
-  separate angular sectors; a force-based “overlap relief” pass then moved
-  nodes off their rings. The hierarchy now comes from a BFS spanning tree,
-  angles from the same tidy-tree ordering used by the (crossing-free) tree
-  view, force nudging is opt-in, and zero-weight edges are not drawn.
-
-- The default alignment engine is now `gseek` (`GMLST_ENGINE=gseek`).
-  `gseek>=0.10.2` is a core dependency, `legacy` remains available as an
-  explicit opt-out, and `shadow` still compares both engines. If gseek is
-  missing and no mode was requested, gmlst warns and falls back to legacy.
-  Docs, `environment.yml`, the Docker smoke test, and the conda recipe notes
-  were updated accordingly.
-- Long documentation pages split by topic, with extra examples:
-  - `architecture/` → overview, modules, CLI, typing pipeline, backends,
-    providers, cache, workflows, visualization
-  - `reference/` → general, installation, schemes, typing, output,
-    configuration, performance, errors (each FAQ topic on its own page)
-  - `development/` → setup, workflow, code style, extending, testing,
-    documentation, frontend, pull requests, release
-- Documentation reorganized to match the `gside` layout: docs now use topic
-  sections (`installation/`, `usage/`, `architecture/`, `reference/`,
-  `development/`) with an `index.md` landing page per section and bilingual
-  pages as `foo.md` / `foo.zh.md` siblings instead of separate `docs/en/` and
-  `docs/zh/` trees.
-- MkDocs site now uses `mkdocs-static-i18n` (`docs_structure: suffix`) with
-  Material's header language selector, top-tab navigation, section index
-  pages, grid cards, and the same desktop layout as `gside` (primary sidebar
-  hidden, right-hand TOC kept).
-- `README_ZH.md` renamed to `README.zh.md` to match the `.zh.md` convention.
-- Docs build is strict (`mkdocs build --strict`) in the deploy workflow.
-
-### Added
-- `environment.yml` at the repository root: creates a conda environment with
-  Python 3.12, every external tool gmlst can drive (BLAST+, minimap2,
-  MUMmer4, KMA, KMC, samtools, MMseqs2, Prodigal, aria2) and the package
-  itself, so one `conda env create -f environment.yml` yields a fully
-  functional install. Tool constraints mirror `pixi.toml`.
-
-### Fixed
-- Allele calling no longer lets a longer, slightly imperfect match outrank a
-  full-length exact match on BLAST bitscore. Exact matches now win before
-  score/coverage tie-breaking, fixing cases such as Campylobacter
-  `gltA_901` (477 bp, 95.8% identity) shadowing exact `gltA_291` (402 bp) and
-  forcing `~901` plus missing ST calls.
-- Version metadata realigned across the repository: `pyproject.toml`,
-  `gmlst/__init__.py` (`gmlst --version`), and `pixi.toml` now report 0.5.4,
-  matching the `v0.5.4` git tag and `CITATION.cff`. Conda recipes
-  (`recipes/gmlst`, `conda/recipe`) were still pinned to 0.1.2 with a stale
-  sdist hash; they now track the newest PyPI release (0.5.2, with the correct
-  sha256). Docker examples in the docs reference a published image tag.
-  Note: `v0.5.3`/`v0.5.4` tags were Zenodo snapshots — no GitHub Release was
-  created, so PyPI/Docker Hub remain at 0.5.2; bump the recipe again when the
-  next release publishes.
-
-### Planned
-- Cache storage optimization: support compressed scheme artifacts for downloaded
-  allele/profile data to reduce disk usage.
-- Keep backend typing behavior unchanged while adding compression support
-  (indexing/typing should continue to use materialized local files).
-- Design provider-specific incremental update strategy to avoid full re-downloads:
-  - PubMLST/Pasteur (BigsDb): compare remote metadata and fetch only changed
-    loci/profile assets when possible.
-  - Enterobase/cgMLST: evaluate available metadata/headers and implement
-    best-effort incremental sync.
-- Extend `.meta.json` schema to track update metadata needed for incremental
-  refresh (for example: timestamps/checksums/ETag-like fields).
 
 ## [0.5.4] - 2026-09-30
 
