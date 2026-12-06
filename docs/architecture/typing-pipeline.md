@@ -8,25 +8,25 @@ The main typing flow starts at the CLI and ends in a formatted report.
 
 ```text
 User command
-  -> gmlst/cli.py
-  -> gmlst/commands/typing.py
-  -> gmlst/commands/typing_scheme.py
-  -> gmlst/database/cache.py ensure_scheme()
-  -> gmlst/core/pipeline.py run_typing_impl()
-  -> gmlst/readers/sample.py detect_sample() / prepare_sample_inputs()
-  -> gmlst/core/indexing.py and gmlst/core/pipeline.py index selection
-  -> gmlst/aligners/<backend>.py align()
-  -> gmlst/calling/allele.py call_all_loci()
-  -> gmlst/core/refinement.py and adapter layers
-  -> gmlst/calling/st_lookup.py lookup_st()
-  -> gmlst/commands/typing_output.py emit TSV / JSON / pretty output
+  -> src/gmlst/cli.py
+  -> src/gmlst/commands/typing.py
+  -> src/gmlst/commands/typing_scheme.py
+  -> src/gmlst/database/cache.py ensure_scheme()
+  -> src/gmlst/core/pipeline.py run_typing_impl()
+  -> src/gmlst/readers/sample.py detect_sample() / prepare_sample_inputs()
+  -> src/gmlst/core/indexing.py and src/gmlst/core/pipeline.py index selection
+  -> src/gmlst/aligners/<backend>.py align()
+  -> src/gmlst/calling/allele.py call_all_loci()
+  -> src/gmlst/core/refinement.py and adapter layers
+  -> src/gmlst/calling/st_lookup.py lookup_st()
+  -> src/gmlst/commands/typing_output.py emit TSV / JSON / pretty output
 ```
 
-For batch runs, `gmlst/commands/typing_runner.py` adds sample-level parallelism on top of the same core pipeline.
+For batch runs, `src/gmlst/commands/typing_runner.py` adds sample-level parallelism on top of the same core pipeline.
 
 ## Core pipeline
 
-The main runtime entry is `run_typing_impl()` in `gmlst/core/pipeline.py`.
+The main runtime entry is `run_typing_impl()` in `src/gmlst/core/pipeline.py`.
 
 At a high level it does the following:
 
@@ -34,7 +34,7 @@ At a high level it does the following:
 2. resolve and cache the requested scheme
 3. resolve mode overrides from `cgmlst_mode`
 4. construct the selected aligner and verify external dependencies
-5. detect each sample with `gmlst/readers/sample.py`
+5. detect each sample with `src/gmlst/readers/sample.py`
 6. build or reuse indexes
 7. decide whether prefiltering and exact-hash shortcuts are active
 8. align each sample, or each unresolved locus set after exact matching
@@ -44,11 +44,11 @@ At a high level it does the following:
 
 ### Indexing and reuse
 
-Persistent backend indexes live under `DatabaseCache.index_dir()` in `gmlst/database/cache.py`. `gmlst/core/pipeline.py` only rebuilds indexes when needed or when `force_reindex` is enabled.
+Persistent backend indexes live under `DatabaseCache.index_dir()` in `src/gmlst/database/cache.py`. `src/gmlst/core/pipeline.py` only rebuilds indexes when needed or when `force_reindex` is enabled.
 
 ### Prefiltering and candidate narrowing
 
-For large cgMLST schemes, the pipeline can avoid aligning against the entire allele database. `gmlst/core/pipeline.py`, `gmlst/core/prefilter.py`, `gmlst/kmer_prefilter.py`, and the adapter modules in `gmlst/core/adapters_index_prefilter.py` support:
+For large cgMLST schemes, the pipeline can avoid aligning against the entire allele database. `src/gmlst/core/pipeline.py`, `src/gmlst/core/prefilter.py`, `src/gmlst/kmer_prefilter.py`, and the adapter modules in `src/gmlst/core/adapters_index_prefilter.py` support:
 
 - k-mer candidate narrowing for assembly inputs
 - minimap2 representative prefiltering
@@ -56,13 +56,13 @@ For large cgMLST schemes, the pipeline can avoid aligning against the entire all
 
 ### Ranking and refinement
 
-The initial best hits are not always the final answer. `gmlst/core/ranking.py`, `gmlst/core/refinement.py`, and adapter modules in `gmlst/core/adapters_refinement.py` refine calls after alignment. This is where backend-specific evidence can be folded back into a backend-independent call set.
+The initial best hits are not always the final answer. `src/gmlst/core/ranking.py`, `src/gmlst/core/refinement.py`, and adapter modules in `src/gmlst/core/adapters_refinement.py` refine calls after alignment. This is where backend-specific evidence can be folded back into a backend-independent call set.
 
 ## FASTA versus FASTQ execution paths
 
 ### Input detection and pair grouping
 
-`gmlst/readers/sample.py` is the source of truth for input detection.
+`src/gmlst/readers/sample.py` is the source of truth for input detection.
 
 - FASTA suffixes include `.fasta`, `.fa`, `.fna`, `.ffn`, `.frn`
 - FASTQ suffixes include `.fastq`, `.fq`, with optional `.gz`
@@ -72,7 +72,7 @@ Grouped pairs are converted into one `SampleInput` with `path` and `mate_path`.
 
 ### FASTA path
 
-The FASTA path is the richer optimization path. In `gmlst/core/pipeline.py`, assembled genomes can use:
+The FASTA path is the richer optimization path. In `src/gmlst/core/pipeline.py`, assembled genomes can use:
 
 - exact DNA and protein hash pre-resolution
 - cgMLST prefiltering
@@ -91,7 +91,7 @@ FASTQ support is intentionally narrower.
 
 ## cgMLST modes
 
-cgMLST mode configuration is driven by `gmlst/core_config.py` plus override logic inside `gmlst/core/` and `gmlst/core/pipeline.py`.
+cgMLST mode configuration is driven by `src/gmlst/core_config.py` plus override logic inside `src/gmlst/core/` and `src/gmlst/core/pipeline.py`.
 
 The user-visible modes are:
 
@@ -109,15 +109,15 @@ These modes mainly affect FASTA-oriented minimap2 and refinement behavior, for e
 
 Relevant files:
 
-- `gmlst/core_config.py`
-- `gmlst/core/pipeline.py`
-- `gmlst/calling/chew_policy.py`
-- `gmlst/core/cds.py`
-- `gmlst/core/exact_hash.py`
-- `gmlst/core/adapters_cds.py`
-- `gmlst/core/adapters_exact_hash.py`
+- `src/gmlst/core_config.py`
+- `src/gmlst/core/pipeline.py`
+- `src/gmlst/calling/chew_policy.py`
+- `src/gmlst/core/cds.py`
+- `src/gmlst/core/exact_hash.py`
+- `src/gmlst/core/adapters_cds.py`
+- `src/gmlst/core/adapters_exact_hash.py`
 
-For FASTQ cgMLST, `gmlst/commands/typing.py` forces these mode choices back to `fast`.
+For FASTQ cgMLST, `src/gmlst/commands/typing.py` forces these mode choices back to `fast`.
 
 ## Worked example: one MLST sample
 

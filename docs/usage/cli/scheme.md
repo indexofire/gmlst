@@ -36,7 +36,7 @@ gmlst scheme list --available -f json
 ### Notes
 - Table output adapts to the terminal and is the normal human-readable view.
 - `--available` refreshes the view toward provider catalogs so you can inspect schemes that are not yet downloaded locally.
-- Listings are filtered through `gmlst/data/blocked_schemes.json`, which hides blocked `scheme_name` values by provider.
+- Listings are filtered through `src/gmlst/data/blocked_schemes.json`, which hides blocked `scheme_name` values by provider.
 - `scheme_type` is the search/display category. Standard species-wide MLST is `mlst`; lineage/genotype-scoped MLST-like schemes (for example ST3/ST4 or O1/O139 panels) are `other` with `compute_type: mlst`, so `-t mlst` stays clean while `gmlst typing mlst -s <scheme>` still works. Non-typing panels (virulence, resistance, serogroup PCR) are `other` with no `compute_type`.
 
 ---
@@ -123,7 +123,7 @@ gmlst scheme update-fingerprints --missing-only
 When `typing` omits `-s`/`-n`, the fingerprint database is resolved in this order:
 
 1. `<cache>/species_fingerprints.json.gz` (user-built, freshest)
-2. `gmlst/data/species_fingerprints.json.gz` (bundled with package)
+2. `src/gmlst/data/species_fingerprints.json.gz` (bundled with package)
 3. Interactive prompt to build now (TTY only)
 
 ### Notes

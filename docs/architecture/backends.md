@@ -6,7 +6,7 @@ The `Aligner` protocol, `AlleleMatch` normalization, and how BLAST+, KMA, minima
 
 ### Protocol pattern
 
-`gmlst/aligners/base.py` defines the `Aligner` `Protocol`. In Python, a `Protocol` is a structural interface. A backend does not need to inherit from one base class. It only needs to provide the required attributes and methods.
+`src/gmlst/aligners/base.py` defines the `Aligner` `Protocol`. In Python, a `Protocol` is a structural interface. A backend does not need to inherit from one base class. It only needs to provide the required attributes and methods.
 
 In practice, each aligner implementation must behave like this contract:
 
@@ -16,11 +16,11 @@ In practice, each aligner implementation must behave like this contract:
 - `index(allele_fastas, index_dir)`
 - `align(sample, index_path, loci, input_type)`
 
-This lets `gmlst/core/pipeline.py` choose a backend once and then use it generically.
+This lets `src/gmlst/core/pipeline.py` choose a backend once and then use it generically.
 
 ### `AlleleMatch` normalization
 
-`gmlst/aligners/base.py` also defines `AlleleMatch` and `AlignmentResult`.
+`src/gmlst/aligners/base.py` also defines `AlleleMatch` and `AlignmentResult`.
 
 Every backend translates its native output into `AlleleMatch`, including:
 
@@ -37,10 +37,10 @@ This normalization is the key reason downstream calling can stay backend-agnosti
 
 ### Backend implementations
 
-- `gmlst/aligners/blastn.py` targets BLAST+ and FASTA-heavy workflows.
-- `gmlst/aligners/kma.py` supports FASTA and FASTQ, and is the preferred cgMLST FASTQ route.
-- `gmlst/aligners/minimap2.py` supports FASTA and FASTQ, plus representative and hash-prefilter driven cgMLST optimizations.
-- `gmlst/aligners/nucmer.py` targets MUMmer4 for FASTA alignment.
+- `src/gmlst/aligners/blastn.py` targets BLAST+ and FASTA-heavy workflows.
+- `src/gmlst/aligners/kma.py` supports FASTA and FASTQ, and is the preferred cgMLST FASTQ route.
+- `src/gmlst/aligners/minimap2.py` supports FASTA and FASTQ, plus representative and hash-prefilter driven cgMLST optimizations.
+- `src/gmlst/aligners/nucmer.py` targets MUMmer4 for FASTA alignment.
 
 ## Minimal backend skeleton
 
@@ -115,7 +115,7 @@ defaults are applied.
 
 ## Engine switch
 
-`gmlst/gseek_engine.py` wraps every registered backend in `GseekAligner`.
+`src/gmlst/gseek_engine.py` wraps every registered backend in `GseekAligner`.
 `get_aligner()` reads `GMLST_ENGINE` once per call:
 
 | Mode | Behaviour |

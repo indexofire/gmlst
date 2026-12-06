@@ -8,7 +8,7 @@ If you are preparing a release, keep the release metadata in sync.
 
 - `pixi.toml`, workspace version
 - `pyproject.toml`, package version
-- `gmlst/__init__.py`, runtime version if applicable in the current release flow
+- `src/gmlst/__init__.py`, runtime version if applicable in the current release flow
 - `CHANGELOG.md`, release notes
 
 ### Typical release checklist
@@ -25,7 +25,7 @@ Example commands:
 ```bash
 pixi run check
 pixi run test
-git add pyproject.toml pixi.toml CHANGELOG.md gmlst/__init__.py
+git add pyproject.toml pixi.toml CHANGELOG.md src/gmlst/__init__.py
 git commit -m "chore: prepare release v0.1.0"
 git tag v0.1.0
 ```
@@ -36,7 +36,7 @@ If a release does not change one of those files in the current workflow, do not 
 
 ```bash
 # 1. bump the same version everywhere
-grep -n "version" pyproject.toml pixi.toml gmlst/__init__.py
+grep -n "version" pyproject.toml pixi.toml src/gmlst/__init__.py
 
 # 2. update CHANGELOG.md ([Unreleased] -> [x.y.z])
 
@@ -46,7 +46,7 @@ pixi run test
 pixi run mkdocs build --strict
 
 # 4. commit and tag
-git add pyproject.toml pixi.toml gmlst/__init__.py CHANGELOG.md pixi.lock
+git add pyproject.toml pixi.toml src/gmlst/__init__.py CHANGELOG.md pixi.lock
 git commit -m "release: gmlst x.y.z"
 git tag vx.y.z
 git push origin main --tags

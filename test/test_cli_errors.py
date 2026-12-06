@@ -8,15 +8,18 @@ from pathlib import Path
 
 import pytest
 
+import gmlst
+
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+_PKG = Path(gmlst.__file__).resolve().parent
 
 
 class TestCLIErrorHandling:
     """Test CLI error handling issues"""
 
     def test_scheme_obj_none_check_exists(self):
-        typing_path = Path(__file__).parent.parent / "gmlst" / "commands" / "typing.py"
+        typing_path = _PKG / "commands" / "typing.py"
         source = typing_path.read_text()
 
         # Check that there's a None check after scheme_obj assignment
@@ -35,7 +38,7 @@ class TestBareExceptClauses:
     """Test for bare except clauses that should be specific"""
 
     def test_no_bare_except_in_cli(self):
-        typing_path = Path(__file__).parent.parent / "gmlst" / "commands" / "typing.py"
+        typing_path = _PKG / "commands" / "typing.py"
         source = typing_path.read_text()
 
         # Count bare except clauses (but allow 'except Exception:')

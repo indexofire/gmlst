@@ -6,18 +6,18 @@ Click 命令如何注册、`typing` 如何分发，以及哪些策略应该留�
 
 ### 顶层命令注册
 
-`gmlst/cli.py` 注册四个顶层命令组：
+`src/gmlst/cli.py` 注册四个顶层命令组：
 
 - `typing`
 - `scheme`
 - `utils`
 - `visual`
 
-`gmlst/__main__.py` 让同一个入口也能通过 `python -m gmlst` 使用。
+`src/gmlst/__main__.py` 让同一个入口也能通过 `python -m gmlst` 使用。
 
 ### Typing 命令分发
 
-typing 相关命令实现位于 `gmlst/commands/typing.py`，主要负责：
+typing 相关命令实现位于 `src/gmlst/commands/typing.py`，主要负责：
 
 - 样本准备
 - scheme type 检测
@@ -26,20 +26,20 @@ typing 相关命令实现位于 `gmlst/commands/typing.py`，主要负责：
 - 流式输出与最终输出
 - 可选的 novel allele 与 novel profile 提取
 
-`gmlst/commands/typing_runner.py` 则提供样本级并行执行。启用 `--max-workers` 时，它会把每个样本的后端线程数强制为 `1`，再按样本进行并行。
+`src/gmlst/commands/typing_runner.py` 则提供样本级并行执行。启用 `--max-workers` 时，它会把每个样本的后端线程数强制为 `1`，再按样本进行并行。
 
 ### Scheme 命令职责
 
-`gmlst/commands/scheme.py` 负责：
+`src/gmlst/commands/scheme.py` 负责：
 
 - catalog 列表与刷新
 - scheme 下载与更新
-- 通过 `gmlst/commands/common.py` 进行 blocked scheme 过滤
+- 通过 `src/gmlst/commands/common.py` 进行 blocked scheme 过滤
 - 在 `local` 命名空间下创建和更新本地自定义 scheme
 
 ### FASTQ cgMLST 的命令层策略
 
-命令层承担一个非常重要的策略决策。对于带 FASTQ 输入的 cgMLST 运行，后端采用 KMA-first。若用户显式选择 `minimap2`，`gmlst/commands/typing.py` 会检测到 FASTQ 样本后切换到 `kma`，并把 `cgmlst_mode` 强制为 `fast`。
+命令层承担一个非常重要的策略决策。对于带 FASTQ 输入的 cgMLST 运行，后端采用 KMA-first。若用户显式选择 `minimap2`，`src/gmlst/commands/typing.py` 会检测到 FASTQ 样本后切换到 `kma`，并把 `cgmlst_mode` 强制为 `fast`。
 
 这样做可以明确表明，FASTQ cgMLST 不是在走 FASTA 专用的 chew 风格优化路径。
 

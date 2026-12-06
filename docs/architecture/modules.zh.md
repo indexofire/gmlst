@@ -103,36 +103,36 @@ gmlst/
 
 ### 顶层模块
 
-- `gmlst/__main__.py` 是 `python -m gmlst` 的入口。
-- `gmlst/cli.py` 注册顶层 Click 命令组，`typing`、`scheme`、`utils`、`visual`。
-- `gmlst/core_config.py` 集中管理基于环境变量的 cgMLST 和后端开关。
-- `gmlst/fasta_io.py` 与 `gmlst/metadata_io.py` 提供专用 I/O 辅助函数。
-- `gmlst/utils.py` 提供日志初始化和通用工具。
+- `src/gmlst/__main__.py` 是 `python -m gmlst` 的入口。
+- `src/gmlst/cli.py` 注册顶层 Click 命令组，`typing`、`scheme`、`utils`、`visual`。
+- `src/gmlst/core_config.py` 集中管理基于环境变量的 cgMLST 和后端开关。
+- `src/gmlst/fasta_io.py` 与 `src/gmlst/metadata_io.py` 提供专用 I/O 辅助函数。
+- `src/gmlst/utils.py` 提供日志初始化和通用工具。
 
 ### 领域与编排层
 
-- `gmlst/core/` 包含 typing 流程编排、索引、prefilter、ranking、refinement、序列处理和适配器层。
-- `gmlst/calling/` 包含等位基因解释、置信度逻辑、chewBBACA 风格策略，以及 ST 查找。
-- `gmlst/novel/` 负责 novel allele 和 novel profile 的提取与写出。
-- `gmlst/schemefree/` 负责独立的 tgMLST 工作流。
+- `src/gmlst/core/` 包含 typing 流程编排、索引、prefilter、ranking、refinement、序列处理和适配器层。
+- `src/gmlst/calling/` 包含等位基因解释、置信度逻辑、chewBBACA 风格策略，以及 ST 查找。
+- `src/gmlst/novel/` 负责 novel allele 和 novel profile 的提取与写出。
+- `src/gmlst/schemefree/` 负责独立的 tgMLST 工作流。
 
 ### 基础设施层
 
-- `gmlst/aligners/` 把 BLAST+、KMA、minimap2、MUMmer4 包装成统一接口。
-- `gmlst/database/` 负责 provider 集成、下载、catalog 和缓存布局。
-- `gmlst/readers/` 负责输入类型检测和 FASTQ 双端分组。
+- `src/gmlst/aligners/` 把 BLAST+、KMA、minimap2、MUMmer4 包装成统一接口。
+- `src/gmlst/database/` 负责 provider 集成、下载、catalog 和缓存布局。
+- `src/gmlst/readers/` 负责输入类型检测和 FASTQ 双端分组。
 
 ### 展示层
 
-- `gmlst/commands/` 定义 CLI 命令行为。
-- `gmlst/visual/` 提供 MST 和结果比较 API，以及 Flask 应用。
-- `gmlst/web/` 存放前端源码、构建产物和模板。
+- `src/gmlst/commands/` 定义 CLI 命令行为。
+- `src/gmlst/visual/` 提供 MST 和结果比较 API，以及 Flask 应用。
+- `src/gmlst/web/` 存放前端源码、构建产物和模板。
 
 ## 架构分层
 
 ### 1. CLI 层
 
-CLI 层位于 `gmlst/cli.py` 和 `gmlst/commands/`，负责：
+CLI 层位于 `src/gmlst/cli.py` 和 `src/gmlst/commands/`，负责：
 
 - 通过 Click 解析用户输入
 - 校验命令组合是否合法
@@ -142,45 +142,45 @@ CLI 层位于 `gmlst/cli.py` 和 `gmlst/commands/`，负责：
 
 重要文件：
 
-- `gmlst/cli.py`
-- `gmlst/commands/typing.py`
-- `gmlst/commands/typing_runner.py`
-- `gmlst/commands/typing_output.py`
-- `gmlst/commands/typing_scheme.py`
-- `gmlst/commands/scheme.py`
-- `gmlst/commands/utils.py`
-- `gmlst/visual/cli.py`
+- `src/gmlst/cli.py`
+- `src/gmlst/commands/typing.py`
+- `src/gmlst/commands/typing_runner.py`
+- `src/gmlst/commands/typing_output.py`
+- `src/gmlst/commands/typing_scheme.py`
+- `src/gmlst/commands/scheme.py`
+- `src/gmlst/commands/utils.py`
+- `src/gmlst/visual/cli.py`
 
 ### 2. 领域层
 
-领域层主要位于 `gmlst/core/`、`gmlst/calling/`、`gmlst/novel/` 和 `gmlst/schemefree/`，负责真正的 typing 行为和结果解释。
+领域层主要位于 `src/gmlst/core/`、`src/gmlst/calling/`、`src/gmlst/novel/` 和 `src/gmlst/schemefree/`，负责真正的 typing 行为和结果解释。
 
 例如：
 
-- `gmlst/core/pipeline.py` 负责端到端 typing 编排。
-- `gmlst/calling/allele.py` 与 `gmlst/calling/st_lookup.py` 把比对结果转换成 allele call 和 ST。
-- `gmlst/novel/service.py` 收集并保存 novel allele 与 novel profile。
-- `gmlst/schemefree/typing_engine.py` 协调整个 scheme-free typing。
+- `src/gmlst/core/pipeline.py` 负责端到端 typing 编排。
+- `src/gmlst/calling/allele.py` 与 `src/gmlst/calling/st_lookup.py` 把比对结果转换成 allele call 和 ST。
+- `src/gmlst/novel/service.py` 收集并保存 novel allele 与 novel profile。
+- `src/gmlst/schemefree/typing_engine.py` 协调整个 scheme-free typing。
 
 ### 3. 基础设施层
 
-基础设施层位于 `gmlst/aligners/`、`gmlst/database/` 和 `gmlst/readers/`，负责外部工具、远程数据源和本地缓存。
+基础设施层位于 `src/gmlst/aligners/`、`src/gmlst/database/` 和 `src/gmlst/readers/`，负责外部工具、远程数据源和本地缓存。
 
 例如：
 
-- `gmlst/aligners/base.py` 定义 aligner 合约。
-- `gmlst/database/providers/base.py` 定义 provider 合约。
-- `gmlst/database/cache.py` 管理 scheme 和 index 的本地存储。
-- `gmlst/readers/sample.py` 负责 FASTA 与 FASTQ 检测，以及 mate pair 自动分组。
+- `src/gmlst/aligners/base.py` 定义 aligner 合约。
+- `src/gmlst/database/providers/base.py` 定义 provider 合约。
+- `src/gmlst/database/cache.py` 管理 scheme 和 index 的本地存储。
+- `src/gmlst/readers/sample.py` 负责 FASTA 与 FASTQ 检测，以及 mate pair 自动分组。
 
 ### 4. 展示层
 
-展示层位于 `gmlst/visual/` 和 `gmlst/web/`。
+展示层位于 `src/gmlst/visual/` 和 `src/gmlst/web/`。
 
-- `gmlst/visual/app.py` 创建 Flask 应用和 JSON 接口。
-- `gmlst/visual/mst.py` 计算 profile distance、MST、heatmap 和结果比较。
-- `gmlst/web/frontend/` 存放 Vue 3 + Vite 前端源码。
-- `gmlst/web/templates/` 与 `gmlst/web/static/` 提供模板和静态资源。
+- `src/gmlst/visual/app.py` 创建 Flask 应用和 JSON 接口。
+- `src/gmlst/visual/mst.py` 计算 profile distance、MST、heatmap 和结果比较。
+- `src/gmlst/web/frontend/` 存放 Vue 3 + Vite 前端源码。
+- `src/gmlst/web/templates/` 与 `src/gmlst/web/static/` 提供模板和静态资源。
 
 ## 仓库路径约定
 
@@ -188,14 +188,14 @@ CLI 层位于 `gmlst/cli.py` 和 `gmlst/commands/`，负责：
 
 ### 代码放置规则
 
-- CLI 注册放在 `gmlst/cli.py` 或特性相关的 CLI 模块中，例如 `gmlst/visual/cli.py`
-- 命令实现放在 `gmlst/commands/`
-- 纯 typing 编排逻辑放在 `gmlst/core/`
-- allele 与 ST 解释逻辑放在 `gmlst/calling/`
-- provider 与缓存逻辑放在 `gmlst/database/`
-- 外部比对器集成放在 `gmlst/aligners/`
-- 输入检测逻辑放在 `gmlst/readers/`
-- 可视化代码放在 `gmlst/visual/` 和 `gmlst/web/`
+- CLI 注册放在 `src/gmlst/cli.py` 或特性相关的 CLI 模块中，例如 `src/gmlst/visual/cli.py`
+- 命令实现放在 `src/gmlst/commands/`
+- 纯 typing 编排逻辑放在 `src/gmlst/core/`
+- allele 与 ST 解释逻辑放在 `src/gmlst/calling/`
+- provider 与缓存逻辑放在 `src/gmlst/database/`
+- 外部比对器集成放在 `src/gmlst/aligners/`
+- 输入检测逻辑放在 `src/gmlst/readers/`
+- 可视化代码放在 `src/gmlst/visual/` 和 `src/gmlst/web/`
 
 ### 命名规则
 
@@ -220,9 +220,9 @@ commands/ + visual/cli.py  ->  core/ calling/ novel/ schemefree/  ->  aligners/ 
 
 由此得到的实际约束：
 
-- `gmlst/core/` 不得导入 `click`。
-- `gmlst/aligners/` 不得导入 `gmlst/database/`。
-- `gmlst/calling/` 只接受标准化的 `AlleleMatch`，不接触后端原始输出。
+- `src/gmlst/core/` 不得导入 `click`。
+- `src/gmlst/aligners/` 不得导入 `src/gmlst/database/`。
+- `src/gmlst/calling/` 只接受标准化的 `AlleleMatch`，不接触后端原始输出。
 
 如果某个改动似乎需要反向 import，通常说明逻辑放错了层。
 
@@ -230,12 +230,12 @@ commands/ + visual/cli.py  ->  core/ calling/ novel/ schemefree/  ->  aligners/ 
 
 | 改动 | 正确位置 | 原因 |
 | --- | --- | --- |
-| 增加 `--min-depth` 校验 | `gmlst/commands/typing.py` | 属于用户输入策略 |
-| 增加一列输出 | `gmlst/commands/typing_output.py` | 属于展示逻辑 |
-| 增加一种预过滤启发式 | `gmlst/core/prefilter.py` | 纯领域逻辑 |
-| 解析新的比对器输出格式 | `gmlst/aligners/<tool>.py` | 在边界处标准化 |
-| 增加 provider HTTP 端点 | `gmlst/database/providers/<name>.py` | 外部集成 |
-| 修改方案名称唯一性规则 | `gmlst/database/cache.py` | catalog 归属 |
+| 增加 `--min-depth` 校验 | `src/gmlst/commands/typing.py` | 属于用户输入策略 |
+| 增加一列输出 | `src/gmlst/commands/typing_output.py` | 属于展示逻辑 |
+| 增加一种预过滤启发式 | `src/gmlst/core/prefilter.py` | 纯领域逻辑 |
+| 解析新的比对器输出格式 | `src/gmlst/aligners/<tool>.py` | 在边界处标准化 |
+| 增加 provider HTTP 端点 | `src/gmlst/database/providers/<name>.py` | 外部集成 |
+| 修改方案名称唯一性规则 | `src/gmlst/database/cache.py` | catalog 归属 |
 
 一个简单的判断方法：需要 `click`、`rich` 或 `sys.exit` 的代码放
 `commands/`；需要用 `subprocess` 调外部工具的代码放 `aligners/` 或

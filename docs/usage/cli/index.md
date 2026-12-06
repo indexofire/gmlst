@@ -92,7 +92,7 @@ gmlst typing -s schemefree sample.fna
 Scheme auto-detection notes:
 
 - With a unique detection and several same-type schemes, the lone cached candidate is auto-selected; otherwise gmlst lists candidates (cached ones marked) for interactive choice.
-- Curated per-organism preference orders ship in `gmlst/data/scheme_preferences.json` and drive both `--guess` and auto-detection.
+- Curated per-organism preference orders ship in `src/gmlst/data/scheme_preferences.json` and drive both `--guess` and auto-detection.
 
 `cgmlst` prefilter options:
 
@@ -275,7 +275,7 @@ Typical options:
 
 Blocked scheme configuration:
 
-- `scheme list` filters entries using `gmlst/data/blocked_schemes.json`.
+- `scheme list` filters entries using `src/gmlst/data/blocked_schemes.json`.
 - `scheme show`, `scheme download`, and `scheme update` reject blocked schemes.
 - Format: provider name → list of `scheme_name` values to hide.
 - Template:
@@ -650,7 +650,7 @@ Implementation:
 
 - Backend: Flask routes (`/`, `/health`, `/api/mst`)
 - Frontend: Vue 3 app built by Vite and served as static assets
-  (`gmlst/web/frontend` -> `gmlst/web/static/visual/dist`)
+  (`src/gmlst/web/frontend` -> `src/gmlst/web/static/visual/dist`)
 
 Behavior:
 
@@ -679,7 +679,7 @@ a payload before parsing it:
 
 TSV/CSV/text/jsonl outputs are not enveloped.
 
-Envelope constants (defined in `gmlst/schema_versions.py`):
+Envelope constants (defined in `src/src/gmlst/schema_versions.py`):
 
 | Constant | Applies to |
 | --- | --- |

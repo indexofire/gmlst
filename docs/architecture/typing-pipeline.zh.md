@@ -8,25 +8,25 @@
 
 ```text
 用户命令
-  -> gmlst/cli.py
-  -> gmlst/commands/typing.py
-  -> gmlst/commands/typing_scheme.py
-  -> gmlst/database/cache.py ensure_scheme()
-  -> gmlst/core/pipeline.py run_typing_impl()
-  -> gmlst/readers/sample.py detect_sample() / prepare_sample_inputs()
-  -> gmlst/core/indexing.py 和 gmlst/core/pipeline.py 的索引逻辑
-  -> gmlst/aligners/<backend>.py align()
-  -> gmlst/calling/allele.py call_all_loci()
-  -> gmlst/core/refinement.py 和适配器层
-  -> gmlst/calling/st_lookup.py lookup_st()
-  -> gmlst/commands/typing_output.py 输出 TSV / JSON / pretty
+  -> src/gmlst/cli.py
+  -> src/gmlst/commands/typing.py
+  -> src/gmlst/commands/typing_scheme.py
+  -> src/gmlst/database/cache.py ensure_scheme()
+  -> src/gmlst/core/pipeline.py run_typing_impl()
+  -> src/gmlst/readers/sample.py detect_sample() / prepare_sample_inputs()
+  -> src/gmlst/core/indexing.py 和 src/gmlst/core/pipeline.py 的索引逻辑
+  -> src/gmlst/aligners/<backend>.py align()
+  -> src/gmlst/calling/allele.py call_all_loci()
+  -> src/gmlst/core/refinement.py 和适配器层
+  -> src/gmlst/calling/st_lookup.py lookup_st()
+  -> src/gmlst/commands/typing_output.py 输出 TSV / JSON / pretty
 ```
 
-对于批量样本，`gmlst/commands/typing_runner.py` 会在同一核心流程之外增加样本级并行。
+对于批量样本，`src/gmlst/commands/typing_runner.py` 会在同一核心流程之外增加样本级并行。
 
 ## 核心 pipeline
 
-主运行入口是 `gmlst/core/pipeline.py` 中的 `run_typing_impl()`。
+主运行入口是 `src/gmlst/core/pipeline.py` 中的 `run_typing_impl()`。
 
 从高层看，它的工作顺序如下：
 
@@ -34,7 +34,7 @@
 2. 解析并缓存请求的 scheme
 3. 根据 `cgmlst_mode` 解析 mode override
 4. 构建选定的 aligner，并检查外部依赖
-5. 使用 `gmlst/readers/sample.py` 检测每个样本
+5. 使用 `src/gmlst/readers/sample.py` 检测每个样本
 6. 构建或复用 index
 7. 判断是否启用 prefilter 和 exact-hash shortcut
 8. 对每个样本，或者每个 unresolved locus 集合执行比对
@@ -44,11 +44,11 @@
 
 ### 索引构建与复用
 
-持久化后端 index 保存在 `gmlst/database/cache.py` 的 `DatabaseCache.index_dir()` 下。`gmlst/core/pipeline.py` 只有在需要时，或者 `force_reindex` 启用时才会重建。
+持久化后端 index 保存在 `src/gmlst/database/cache.py` 的 `DatabaseCache.index_dir()` 下。`src/gmlst/core/pipeline.py` 只有在需要时，或者 `force_reindex` 启用时才会重建。
 
 ### Prefilter 与候选缩小
 
-面对大型 cgMLST scheme，pipeline 不一定要对完整 allele 数据库做全量比对。`gmlst/core/pipeline.py`、`gmlst/core/prefilter.py`、`gmlst/kmer_prefilter.py` 和 `gmlst/core/adapters_index_prefilter.py` 支持：
+面对大型 cgMLST scheme，pipeline 不一定要对完整 allele 数据库做全量比对。`src/gmlst/core/pipeline.py`、`src/gmlst/core/prefilter.py`、`src/gmlst/kmer_prefilter.py` 和 `src/gmlst/core/adapters_index_prefilter.py` 支持：
 
 - 面向组装序列的 k-mer 候选缩小
 - minimap2 representative prefilter
@@ -56,13 +56,13 @@
 
 ### Ranking 与 refinement
 
-初始最优命中不一定就是最终答案。`gmlst/core/ranking.py`、`gmlst/core/refinement.py` 和 `gmlst/core/adapters_refinement.py` 会在比对之后进一步修正 call，把后端特有证据重新整合进统一的 calling 结果。
+初始最优命中不一定就是最终答案。`src/gmlst/core/ranking.py`、`src/gmlst/core/refinement.py` 和 `src/gmlst/core/adapters_refinement.py` 会在比对之后进一步修正 call，把后端特有证据重新整合进统一的 calling 结果。
 
 ## FASTA 与 FASTQ 执行路径
 
 ### 输入检测与双端分组
 
-`gmlst/readers/sample.py` 是输入检测的唯一权威来源。
+`src/gmlst/readers/sample.py` 是输入检测的唯一权威来源。
 
 - FASTA 后缀包括 `.fasta`、`.fa`、`.fna`、`.ffn`、`.frn`
 - FASTQ 后缀包括 `.fastq`、`.fq`，可带 `.gz`
@@ -72,7 +72,7 @@
 
 ### FASTA 路径
 
-FASTA 路径拥有更完整的优化能力。在 `gmlst/core/pipeline.py` 中，组装后的基因组可使用：
+FASTA 路径拥有更完整的优化能力。在 `src/gmlst/core/pipeline.py` 中，组装后的基因组可使用：
 
 - exact DNA 和 protein hash 预解析
 - cgMLST prefilter
@@ -91,7 +91,7 @@ FASTQ 支持是刻意收窄的。
 
 ## cgMLST 模式
 
-cgMLST mode 配置由 `gmlst/core_config.py` 加上 `gmlst/core/` 与 `gmlst/core/pipeline.py` 中的 override 逻辑共同驱动。
+cgMLST mode 配置由 `src/gmlst/core_config.py` 加上 `src/gmlst/core/` 与 `src/gmlst/core/pipeline.py` 中的 override 逻辑共同驱动。
 
 用户可见模式包括：
 
@@ -109,15 +109,15 @@ cgMLST mode 配置由 `gmlst/core_config.py` 加上 `gmlst/core/` 与 `gmlst/cor
 
 相关文件：
 
-- `gmlst/core_config.py`
-- `gmlst/core/pipeline.py`
-- `gmlst/calling/chew_policy.py`
-- `gmlst/core/cds.py`
-- `gmlst/core/exact_hash.py`
-- `gmlst/core/adapters_cds.py`
-- `gmlst/core/adapters_exact_hash.py`
+- `src/gmlst/core_config.py`
+- `src/gmlst/core/pipeline.py`
+- `src/gmlst/calling/chew_policy.py`
+- `src/gmlst/core/cds.py`
+- `src/gmlst/core/exact_hash.py`
+- `src/gmlst/core/adapters_cds.py`
+- `src/gmlst/core/adapters_exact_hash.py`
 
-对于 FASTQ cgMLST，`gmlst/commands/typing.py` 会把这些模式统一压回 `fast`。
+对于 FASTQ cgMLST，`src/gmlst/commands/typing.py` 会把这些模式统一压回 `fast`。
 
 ## 实例：一个 MLST 样本
 

@@ -22,7 +22,7 @@ tgmlst 的阶段码从 3 开始编号，避免与 shell 标准的用法错误退
 
 ### `Unknown backend 'X'`
 
-说明你请求的 backend 没有注册到 `gmlst/aligners/__init__.py`。可以先查看支持的后端名称：
+说明你请求的 backend 没有注册到 `src/gmlst/aligners/__init__.py`。可以先查看支持的后端名称：
 
 ```bash
 gmlst typing mlst --help
@@ -31,7 +31,7 @@ gmlst utils check -b blastn
 
 ### `Unknown provider 'X'`
 
-说明 provider 没有注册到 `gmlst/database/providers/__init__.py`。
+说明 provider 没有注册到 `src/gmlst/database/providers/__init__.py`。
 
 可以先用下面的命令查看可用 provider：
 

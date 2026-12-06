@@ -79,7 +79,7 @@ pixi run pytest -v
 pixi run internal-docs-check
 ```
 
-如果你修改了 `gmlst/web/frontend/`：
+如果你修改了 `src/gmlst/web/frontend/`：
 
 ```bash
 pixi run visual-ui-build
@@ -120,7 +120,7 @@ pixi run pytest test/test_typing.py -q
 pixi run test                  # 提 PR 前跑完整套件
 
 git status
-git add gmlst/commands/typing.py test/test_typing.py
+git add src/gmlst/commands/typing.py test/test_typing.py
 git commit -m "fix: keep cgmlst FASTQ on kma backend"
 git push -u origin fix/minimap2-fastq-warning
 ```

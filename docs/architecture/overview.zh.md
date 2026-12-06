@@ -23,7 +23,7 @@
                                          |
                                          v
                                 +------------------+
-                                | gmlst/cli.py     |
+                                | src/gmlst/cli.py     |
                                 | Click 入口       |
                                 +--------+---------+
                                          |
@@ -65,11 +65,11 @@ aligner 和 provider 都使用 `Protocol`，而不是复杂的继承树。这样
 
 ### 为什么要标准化后端输出
 
-如果没有 `gmlst/aligners/base.py` 中的 `AlleleMatch`，后续 calling 逻辑就必须充满后端分支判断。标准化之后，`gmlst/calling/` 可以专注于 allele 语义，而不是解析 BLAST、KMA、minimap2 或 nucmer 的原始格式。
+如果没有 `src/gmlst/aligners/base.py` 中的 `AlleleMatch`，后续 calling 逻辑就必须充满后端分支判断。标准化之后，`src/gmlst/calling/` 可以专注于 allele 语义，而不是解析 BLAST、KMA、minimap2 或 nucmer 的原始格式。
 
 ### 为什么把 FASTQ 策略放在 CLI 层
 
-FASTQ cgMLST 的 KMA-first 规则，不是某个通用后端属性，而是产品级策略选择。把它放在 `gmlst/commands/typing.py` 中，行为更清晰，也更方便后续调整。
+FASTQ cgMLST 的 KMA-first 规则，不是某个通用后端属性，而是产品级策略选择。把它放在 `src/gmlst/commands/typing.py` 中，行为更清晰，也更方便后续调整。
 
 ### 为什么缓存 catalog 和 index
 
@@ -99,13 +99,13 @@ Click 为项目提供了统一的选项解析、命令分组、Shell 友好的�
 
 | 步骤 | 层 | 代码路径 |
 | --- | --- | --- |
-| 1. 解析 `typing mlst -s ...` | CLI | `gmlst/cli.py` → `gmlst/commands/typing.py` |
-| 2. 解析 `saureus_1`（缺失时下载） | CLI + 基础设施 | `gmlst/commands/typing_scheme.py` → `gmlst/database/cache.py` |
-| 3. 检测 FASTA 并规划索引 | 基础设施 | `gmlst/readers/sample.py`、`gmlst/core/indexing.py` |
-| 4. 比对等位基因 | 基础设施 | `gmlst/aligners/blastn.py`（MLST 默认） |
-| 5. 将命中转为调用 | 领域 | `gmlst/calling/allele.py` |
-| 6. 判定 ST | 领域 | `gmlst/calling/st_lookup.py` |
-| 7. 渲染 TSV | 展示 | `gmlst/commands/typing_output.py` |
+| 1. 解析 `typing mlst -s ...` | CLI | `src/gmlst/cli.py` → `src/gmlst/commands/typing.py` |
+| 2. 解析 `saureus_1`（缺失时下载） | CLI + 基础设施 | `src/gmlst/commands/typing_scheme.py` → `src/gmlst/database/cache.py` |
+| 3. 检测 FASTA 并规划索引 | 基础设施 | `src/gmlst/readers/sample.py`、`src/gmlst/core/indexing.py` |
+| 4. 比对等位基因 | 基础设施 | `src/gmlst/aligners/blastn.py`（MLST 默认） |
+| 5. 将命中转为调用 | 领域 | `src/gmlst/calling/allele.py` |
+| 6. 判定 ST | 领域 | `src/gmlst/calling/st_lookup.py` |
+| 7. 渲染 TSV | 展示 | `src/gmlst/commands/typing_output.py` |
 
 依赖不允许反向：`calling/` 不导入 Click，`aligners/` 也不了解方案与缓存布局。
 保持这种单向依赖，才能让 CLI 保持轻薄、让领域层可独立测试。

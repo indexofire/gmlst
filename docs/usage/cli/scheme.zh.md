@@ -32,7 +32,7 @@ gmlst scheme list -p local -a -f json
 ```
 
 ### 注意事项
-- `scheme list` 会按 `gmlst/data/blocked_schemes.json` 过滤被隐藏的方案。
+- `scheme list` 会按 `src/gmlst/data/blocked_schemes.json` 过滤被隐藏的方案。
 - `scheme_type` 是搜索/展示分类。标准种级 MLST 为 `mlst`；只针对某个/某些基因型或谱系的 MLST-like 方案（如 ST3/ST4、O1/O139 面板）为 `other` + `compute_type: mlst`，因此 `-t mlst` 只显示标准 MLST，而 `gmlst typing mlst -s <scheme>` 仍可运行。非分型面板（毒力、耐药、血清群 PCR）为 `other`，没有 `compute_type`。
 - `--name` 使用正则表达式，写错表达式会直接报错。
 
@@ -290,7 +290,7 @@ gmlst scheme update-fingerprints --missing-only
 `typing` 省略 `-s`/`-n` 时的指纹库查找优先级：
 
 1. `<缓存>/species_fingerprints.json.gz`（用户构建，最新）
-2. `gmlst/data/species_fingerprints.json.gz`（随包分发）
+2. `src/gmlst/data/species_fingerprints.json.gz`（随包分发）
 3. 交互式提示是否立即构建（仅 TTY）
 
 ### 注意事项

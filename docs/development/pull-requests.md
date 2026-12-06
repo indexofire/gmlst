@@ -32,7 +32,7 @@ pixi run test
 pixi run internal-docs-check
 ```
 
-If the PR touches `gmlst/web/frontend/`, also run:
+If the PR touches `src/gmlst/web/frontend/`, also run:
 
 ```bash
 pixi run visual-ui-build

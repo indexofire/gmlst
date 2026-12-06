@@ -18,18 +18,18 @@ Providers are the data sources behind `gmlst scheme list`, `gmlst scheme downloa
 
 | Provider | Code path | Upstream URL | Main scheme types | Override env var |
 |---|---|---|---|---|
-| PubMLST | `gmlst/database/providers/bigsdb.py` | `https://rest.pubmlst.org/db` | MLST, some cgMLST, some wgMLST | `GMLST_PUBMLST_BASE_URL` |
-| Pasteur | `gmlst/database/providers/bigsdb.py` | `https://bigsdb.pasteur.fr/api/db` | MLST, some cgMLST, some wgMLST | `GMLST_PASTEUR_BASE_URL` |
-| Enterobase | `gmlst/database/providers/enterobase.py` | `https://enterobase.warwick.ac.uk/schemes` | MLST, cgMLST, wgMLST, rMLST | none |
-| cgMLST.org | `gmlst/database/providers/cgmlst.py` | `https://www.cgmlst.org/ncs/1000` | cgMLST | none |
-| Local | `gmlst/commands/scheme.py` + `gmlst/database/cache.py` | local cache only | custom MLST/cgMLST/wgMLST | `GMLST_CACHE_DIR` for cache root |
-| Private BIGSdb | `gmlst/database/providers/bigsdb.py` via registry | user-supplied BIGSdb URL | depends on host | `GMLST_PRIVATE_BIGSDB_URL` |
+| PubMLST | `src/gmlst/database/providers/bigsdb.py` | `https://rest.pubmlst.org/db` | MLST, some cgMLST, some wgMLST | `GMLST_PUBMLST_BASE_URL` |
+| Pasteur | `src/gmlst/database/providers/bigsdb.py` | `https://bigsdb.pasteur.fr/api/db` | MLST, some cgMLST, some wgMLST | `GMLST_PASTEUR_BASE_URL` |
+| Enterobase | `src/gmlst/database/providers/enterobase.py` | `https://enterobase.warwick.ac.uk/schemes` | MLST, cgMLST, wgMLST, rMLST | none |
+| cgMLST.org | `src/gmlst/database/providers/cgmlst.py` | `https://www.cgmlst.org/ncs/1000` | cgMLST | none |
+| Local | `src/gmlst/commands/scheme.py` + `src/gmlst/database/cache.py` | local cache only | custom MLST/cgMLST/wgMLST | `GMLST_CACHE_DIR` for cache root |
+| Private BIGSdb | `src/gmlst/database/providers/bigsdb.py` via registry | user-supplied BIGSdb URL | depends on host | `GMLST_PRIVATE_BIGSDB_URL` |
 
 ## Shared provider architecture
 
 ### Provider interface
 
-All provider implementations follow the `Provider` `Protocol` in `gmlst/database/providers/base.py`. Each provider must define:
+All provider implementations follow the `Provider` `Protocol` in `src/gmlst/database/providers/base.py`. Each provider must define:
 
 - `name`
 - `label`
@@ -41,7 +41,7 @@ All provider implementations follow the `Provider` `Protocol` in `gmlst/database
 
 ### Registry and runtime selection
 
-`gmlst/database/providers/__init__.py` creates the runtime registry. `gmlst/database/cache.py` calls `get_provider()` from that registry whenever it needs to list, download, or update schemes.
+`src/gmlst/database/providers/__init__.py` creates the runtime registry. `src/gmlst/database/cache.py` calls `get_provider()` from that registry whenever it needs to list, download, or update schemes.
 
 ### Catalog caching
 
@@ -51,21 +51,21 @@ Provider catalogs are cached as JSON in:
 ~/.local/share/gmlst/_catalog/<provider>.json
 ```
 
-The cache manager in `gmlst/database/cache.py` also rewrites names if necessary so scheme names remain globally unique across providers.
+The cache manager in `src/gmlst/database/cache.py` also rewrites names if necessary so scheme names remain globally unique across providers.
 
 ## PubMLST
 
 ### Summary
 
 - Provider key: `pubmlst`
-- Registry path: `gmlst/database/providers/__init__.py`
-- Implementation: `gmlst/database/providers/bigsdb.py`
+- Registry path: `src/gmlst/database/providers/__init__.py`
+- Implementation: `src/gmlst/database/providers/bigsdb.py`
 - Default base URL: `https://rest.pubmlst.org/db`
 - Override: `GMLST_PUBMLST_BASE_URL`
 
 ### API model
 
-PubMLST is accessed through the BIGSdb REST interface implemented by `BigSdbProvider` in `gmlst/database/providers/bigsdb.py`.
+PubMLST is accessed through the BIGSdb REST interface implemented by `BigSdbProvider` in `src/gmlst/database/providers/bigsdb.py`.
 
 The provider flow is:
 
@@ -78,11 +78,11 @@ The provider flow is:
 
 ### Scheme coverage
 
-PubMLST is the main source for classic MLST coverage and includes many organism-specific schemes. Scheme display types are inferred in `gmlst/database/providers/bigsdb.py` from BIGSdb descriptions; lineage/genotype-scoped MLST-like schemes are `other` with `compute_type: mlst`, and non-typing panels are `other` without a compute type.
+PubMLST is the main source for classic MLST coverage and includes many organism-specific schemes. Scheme display types are inferred in `src/gmlst/database/providers/bigsdb.py` from BIGSdb descriptions; lineage/genotype-scoped MLST-like schemes are `other` with `compute_type: mlst`, and non-typing panels are `other` without a compute type.
 
 ### Naming behavior
 
-Within the provider, `BigSdbProvider.list_schemes()` generates short names from normalized organism names. Global uniqueness is then enforced by `DatabaseCache.save_catalog()` in `gmlst/database/cache.py`.
+Within the provider, `BigSdbProvider.list_schemes()` generates short names from normalized organism names. Global uniqueness is then enforced by `DatabaseCache.save_catalog()` in `src/gmlst/database/cache.py`.
 
 ### Authentication notes
 
@@ -117,8 +117,8 @@ All PubMLST requests will include the `X-API-Key` header automatically. Without 
 ### Summary
 
 - Provider key: `pasteur`
-- Registry path: `gmlst/database/providers/__init__.py`
-- Implementation: `gmlst/database/providers/bigsdb.py`
+- Registry path: `src/gmlst/database/providers/__init__.py`
+- Implementation: `src/gmlst/database/providers/bigsdb.py`
 - Default base URL: `https://bigsdb.pasteur.fr/api/db`
 - Override: `GMLST_PASTEUR_BASE_URL`
 
@@ -128,11 +128,11 @@ Pasteur uses the same `BigSdbProvider` implementation as PubMLST. The code path 
 
 ### Scheme coverage
 
-Pasteur provides MLST and some larger schemes. Classification into `mlst`, `cgmlst`, and `wgmlst` is still done by `gmlst/database/providers/bigsdb.py` based on scheme description keywords.
+Pasteur provides MLST and some larger schemes. Classification into `mlst`, `cgmlst`, and `wgmlst` is still done by `src/gmlst/database/providers/bigsdb.py` based on scheme description keywords.
 
 ### Name mapping
 
-`gmlst/database/providers/bigsdb.py` loads organism name mappings from `gmlst/data/organism_mapping.json` so catalog entries can use consistent organism labels across providers.
+`src/gmlst/database/providers/bigsdb.py` loads organism name mappings from `src/gmlst/data/organism_mapping.json` so catalog entries can use consistent organism labels across providers.
 
 ### Authentication notes
 
@@ -206,12 +206,12 @@ After this, all Pasteur requests will include the `X-API-Key` header automatical
 ### Summary
 
 - Provider key: `enterobase`
-- Implementation: `gmlst/database/providers/enterobase.py`
+- Implementation: `src/gmlst/database/providers/enterobase.py`
 - Base URL: `https://enterobase.warwick.ac.uk/schemes`
 
 ### Delivery model
 
-Enterobase is not implemented through BIGSdb in this project. Instead, `gmlst/database/providers/enterobase.py` uses direct HTTP downloads from the Enterobase open scheme directory at `https://enterobase.warwick.ac.uk/schemes/`.
+Enterobase is not implemented through BIGSdb in this project. Instead, `src/gmlst/database/providers/enterobase.py` uses direct HTTP downloads from the Enterobase open scheme directory at `https://enterobase.warwick.ac.uk/schemes/`.
 
 ### Scheme discovery
 
@@ -255,7 +255,7 @@ Enterobase uses a **completely different authentication system** from PubMLST/Pa
   - rMLST allele data is copyrighted by University of Oxford and **cannot be downloaded**
   - Commercial use requires explicit licensing from University of Warwick
 
-`gmlst/commands/scheme.py` exposes a `--token` option with `ENTEROBASE_TOKEN` as an environment fallback. The token is passed through the cache layer to the Enterobase provider, which includes it as `Authorization: Basic <token>` in all HTTP requests (directory listings, locus counts, and file downloads).
+`src/gmlst/commands/scheme.py` exposes a `--token` option with `ENTEROBASE_TOKEN` as an environment fallback. The token is passed through the cache layer to the Enterobase provider, which includes it as `Authorization: Basic <token>` in all HTTP requests (directory listings, locus counts, and file downloads).
 
 > **Note**: Some Enterobase scheme directories (e.g. `Vibrio.Lan7Gene`) return HTTP 403 even without authentication requirements — this is a server-side restriction on specific directories. In such cases, use the equivalent scheme from another provider (e.g. PubMLST).
 
@@ -264,13 +264,13 @@ Enterobase uses a **completely different authentication system** from PubMLST/Pa
 ### Summary
 
 - Provider key: `cgmlst`
-- Implementation: `gmlst/database/providers/cgmlst.py`
-- Catalog definitions: `gmlst/database/providers/cgmlst_schemes.py`
+- Implementation: `src/gmlst/database/providers/cgmlst.py`
+- Catalog definitions: `src/gmlst/database/providers/cgmlst_schemes.py`
 - Base URL: `https://www.cgmlst.org/ncs/1000`
 
 ### Delivery model
 
-`gmlst/database/providers/cgmlst.py` does not use a REST catalog API. Instead it uses a pre-defined local catalog in `gmlst/database/providers/cgmlst_schemes.py`, then downloads a bulk ZIP from the schema page and extracts locus FASTA files.
+`src/gmlst/database/providers/cgmlst.py` does not use a REST catalog API. Instead it uses a pre-defined local catalog in `src/gmlst/database/providers/cgmlst_schemes.py`, then downloads a bulk ZIP from the schema page and extracts locus FASTA files.
 
 ### Scheme coverage
 
@@ -284,7 +284,7 @@ After extraction, the provider checks the reported locus count from the schema s
 
 ### What it is
 
-The `local` provider is not implemented as a remote provider class. It is a local catalog namespace managed through `gmlst/commands/scheme.py` and stored by `gmlst/database/cache.py`.
+The `local` provider is not implemented as a remote provider class. It is a local catalog namespace managed through `src/gmlst/commands/scheme.py` and stored by `src/gmlst/database/cache.py`.
 
 ### Where data lives
 
@@ -302,11 +302,11 @@ Each local scheme directory contains:
 
 ### How local schemes are created
 
-`gmlst scheme create` in `gmlst/commands/scheme.py` builds local schemes from extracted novel alleles and profiles. Metadata helpers live in `gmlst/novel/service.py`.
+`gmlst scheme create` in `src/gmlst/commands/scheme.py` builds local schemes from extracted novel alleles and profiles. Metadata helpers live in `gmlst/novel/service.py`.
 
 ### Listing local schemes
 
-Local schemes are included when catalog lookups include `local`, for example in `gmlst/commands/typing_scheme.py` and parts of `gmlst/commands/scheme.py`.
+Local schemes are included when catalog lookups include `local`, for example in `src/gmlst/commands/typing_scheme.py` and parts of `src/gmlst/commands/scheme.py`.
 
 ## Private BIGSdb
 
@@ -316,7 +316,7 @@ Private BIGSdb support lets `gmlst` talk to a self-hosted BIGSdb instance withou
 
 ### Configuration
 
-`gmlst/database/providers/__init__.py` creates the provider dynamically when:
+`src/gmlst/database/providers/__init__.py` creates the provider dynamically when:
 
 - `GMLST_PRIVATE_BIGSDB_URL` is set
 
@@ -327,13 +327,13 @@ Optional related variables are:
 
 ### Behavior
 
-The private provider still uses `BigSdbProvider` from `gmlst/database/providers/bigsdb.py`. That means it inherits the same scheme discovery, type classification, and download flow as PubMLST and Pasteur.
+The private provider still uses `BigSdbProvider` from `src/gmlst/database/providers/bigsdb.py`. That means it inherits the same scheme discovery, type classification, and download flow as PubMLST and Pasteur.
 
 ## Provider-specific notes
 
 ### Download backends
 
-`gmlst/database/download.py` supports multiple download tools. The provider layer can use:
+`src/gmlst/database/download.py` supports multiple download tools. The provider layer can use:
 
 - `aria2c` (default, with retry: `--max-tries=5 --retry-wait=3`)
 - `curl`
@@ -345,7 +345,7 @@ Command-level options can select the tool explicitly, and provider code passes t
 
 ### Parallel downloads
 
-Providers that download many locus files, especially BIGSdb and Enterobase, use batch download helpers from `gmlst/database/providers/base.py` and `gmlst/database/download.py`. The CLI can pass `-x` or `--connections` (default: 4) to control connection count. Per-server connections are capped at 2 to avoid triggering upstream rate limits (HTTP 429).
+Providers that download many locus files, especially BIGSdb and Enterobase, use batch download helpers from `src/gmlst/database/providers/base.py` and `src/gmlst/database/download.py`. The CLI can pass `-x` or `--connections` (default: 4) to control connection count. Per-server connections are capped at 2 to avoid triggering upstream rate limits (HTTP 429).
 
 ### Catalog lifecycle
 
@@ -354,15 +354,15 @@ Catalogs are the central index that connects scheme names to provider data. The 
 1. **Discovery**: Each provider's `list_schemes()` queries its upstream source:
    - PubMLST/Pasteur: BIGSdb REST API (`GET /db` → schemes → loci)
    - Enterobase: dynamic HTTP scrape of `/schemes/` directory index
-   - cgMLST.org: static catalog in `gmlst/database/providers/cgmlst_schemes.py`
-2. **Blocking**: Schemes listed in `gmlst/data/blocked_schemes.json` are filtered out during `save_catalog()`, so the cached catalog JSON never contains blocked entries. Blocking matches both `scheme_name` and `extra.directory`.
+   - cgMLST.org: static catalog in `src/gmlst/database/providers/cgmlst_schemes.py`
+2. **Blocking**: Schemes listed in `src/gmlst/data/blocked_schemes.json` are filtered out during `save_catalog()`, so the cached catalog JSON never contains blocked entries. Blocking matches both `scheme_name` and `extra.directory`.
 3. **Caching**: `DatabaseCache.save_catalog()` writes `_catalog/<provider>.json` with globally unique scheme names (cross-provider suffix de-duplication).
 4. **Display**: `gmlst scheme list` reads from the cached catalog JSON. No network calls during listing.
 5. **Refresh**: `gmlst scheme update --force` re-runs `list_schemes()` for all providers and overwrites the catalog JSON. This is the only way to pick up newly added upstream schemes.
 
 ### Global uniqueness of scheme names
 
-Provider names are not enough by themselves because several providers can host schemes for the same organism. `DatabaseCache.save_catalog()` in `gmlst/database/cache.py` normalizes names within one provider and then bumps suffixes across providers to keep names unique. For Enterobase, the directory name (e.g. `Salmonella.Achtman7GeneMLST`) is used directly as the scheme name, so there is no ambiguity between the catalog and the download path.
+Provider names are not enough by themselves because several providers can host schemes for the same organism. `DatabaseCache.save_catalog()` in `src/gmlst/database/cache.py` normalizes names within one provider and then bumps suffixes across providers to keep names unique. For Enterobase, the directory name (e.g. `Salmonella.Achtman7GeneMLST`) is used directly as the scheme name, so there is no ambiguity between the catalog and the download path.
 
 ### Enterobase auth model
 
@@ -383,7 +383,7 @@ The `/schemes/` directory is updated daily by an Enterobase automated script. Al
 
 ## Blocked schemes
 
-Blocked schemes are controlled through `gmlst/data/blocked_schemes.json` and loaded by `_load_blocked_schemes()` in both `gmlst/commands/common.py` (CLI layer) and `gmlst/database/cache.py` (data layer).
+Blocked schemes are controlled through `src/gmlst/data/blocked_schemes.json` and loaded by `_load_blocked_schemes()` in both `src/gmlst/commands/common.py` (CLI layer) and `src/gmlst/database/cache.py` (data layer).
 
 Filtering is applied at two layers:
 

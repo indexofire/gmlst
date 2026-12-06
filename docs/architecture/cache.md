@@ -4,7 +4,7 @@ Where schemes, catalogs, and indexes live, how the cache root is resolved, and w
 
 ## Cache management
 
-`gmlst/database/cache.py` is the core cache manager. The cache root is resolved in order: explicit parameter, `GMLST_CACHE_DIR` env var, `$CONDA_PREFIX/share/gmlst` (conda), `$VIRTUAL_ENV/.cache/gmlst` (venv), or `~/.cache/gmlst` as fallback. Each conda or virtualenv environment gets its own isolated cache by default.
+`src/gmlst/database/cache.py` is the core cache manager. The cache root is resolved in order: explicit parameter, `GMLST_CACHE_DIR` env var, `$CONDA_PREFIX/share/gmlst` (conda), `$VIRTUAL_ENV/.cache/gmlst` (venv), or `~/.cache/gmlst` as fallback. Each conda or virtualenv environment gets its own isolated cache by default.
 
 Typical layout:
 
@@ -25,7 +25,7 @@ Typical layout:
 
 ### Offline operation
 
-Once a scheme and its indexes are cached, typing can reuse them without re-downloading provider content. The built-in catalog files under `gmlst/data/catalogs/` can also be copied into cache as defaults when no local catalog exists yet.
+Once a scheme and its indexes are cached, typing can reuse them without re-downloading provider content. The built-in catalog files under `src/gmlst/data/catalogs/` can also be copied into cache as defaults when no local catalog exists yet.
 
 ## Resolving the cache root
 

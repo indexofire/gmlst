@@ -18,18 +18,18 @@ provider 是 `gmlst scheme list`、`gmlst scheme download` 和 `gmlst scheme upd
 
 | Provider | 代码路径 | 上游 URL | 主要 scheme 类型 | 覆盖环境变量 |
 |---|---|---|---|---|
-| PubMLST | `gmlst/database/providers/bigsdb.py` | `https://rest.pubmlst.org/db` | MLST，部分 cgMLST，部分 wgMLST | `GMLST_PUBMLST_BASE_URL` |
-| Pasteur | `gmlst/database/providers/bigsdb.py` | `https://bigsdb.pasteur.fr/api/db` | MLST，部分 cgMLST，部分 wgMLST | `GMLST_PASTEUR_BASE_URL` |
-| Enterobase | `gmlst/database/providers/enterobase.py` | `https://enterobase.warwick.ac.uk/schemes` | MLST，cgMLST，wgMLST，rMLST | 无 |
-| cgMLST.org | `gmlst/database/providers/cgmlst.py` | `https://www.cgmlst.org/ncs/1000` | cgMLST | 无 |
-| Local | `gmlst/commands/scheme.py` + `gmlst/database/cache.py` | 仅本地缓存 | 自定义 MLST/cgMLST/wgMLST | 缓存根目录由 `GMLST_CACHE_DIR` 控制 |
-| Private BIGSdb | 通过注册表使用 `gmlst/database/providers/bigsdb.py` | 用户自定义 BIGSdb URL | 取决于部署站点 | `GMLST_PRIVATE_BIGSDB_URL` |
+| PubMLST | `src/gmlst/database/providers/bigsdb.py` | `https://rest.pubmlst.org/db` | MLST，部分 cgMLST，部分 wgMLST | `GMLST_PUBMLST_BASE_URL` |
+| Pasteur | `src/gmlst/database/providers/bigsdb.py` | `https://bigsdb.pasteur.fr/api/db` | MLST，部分 cgMLST，部分 wgMLST | `GMLST_PASTEUR_BASE_URL` |
+| Enterobase | `src/gmlst/database/providers/enterobase.py` | `https://enterobase.warwick.ac.uk/schemes` | MLST，cgMLST，wgMLST，rMLST | 无 |
+| cgMLST.org | `src/gmlst/database/providers/cgmlst.py` | `https://www.cgmlst.org/ncs/1000` | cgMLST | 无 |
+| Local | `src/gmlst/commands/scheme.py` + `src/gmlst/database/cache.py` | 仅本地缓存 | 自定义 MLST/cgMLST/wgMLST | 缓存根目录由 `GMLST_CACHE_DIR` 控制 |
+| Private BIGSdb | 通过注册表使用 `src/gmlst/database/providers/bigsdb.py` | 用户自定义 BIGSdb URL | 取决于部署站点 | `GMLST_PRIVATE_BIGSDB_URL` |
 
 ## 共享 provider 架构
 
 ### Provider 接口
 
-所有 provider 都遵循 `gmlst/database/providers/base.py` 中定义的 `Provider` `Protocol`。每个 provider 都需要定义：
+所有 provider 都遵循 `src/gmlst/database/providers/base.py` 中定义的 `Provider` `Protocol`。每个 provider 都需要定义：
 
 - `name`
 - `label`
@@ -41,7 +41,7 @@ provider 是 `gmlst scheme list`、`gmlst scheme download` 和 `gmlst scheme upd
 
 ### 注册与运行时选择
 
-`gmlst/database/providers/__init__.py` 创建运行时注册表。`gmlst/database/cache.py` 通过 `get_provider()` 按名称获取具体 provider，并完成列表、下载、更新等动作。
+`src/gmlst/database/providers/__init__.py` 创建运行时注册表。`src/gmlst/database/cache.py` 通过 `get_provider()` 按名称获取具体 provider，并完成列表、下载、更新等动作。
 
 ### Catalog 缓存
 
@@ -51,21 +51,21 @@ provider catalog 会被缓存为：
 ~/.local/share/gmlst/_catalog/<provider>.json
 ```
 
-`gmlst/database/cache.py` 还会在写入 catalog 时重写名称，确保不同 provider 之间的 scheme 名称全局唯一。
+`src/gmlst/database/cache.py` 还会在写入 catalog 时重写名称，确保不同 provider 之间的 scheme 名称全局唯一。
 
 ## PubMLST
 
 ### 基本信息
 
 - provider key: `pubmlst`
-- 注册位置: `gmlst/database/providers/__init__.py`
-- 实现位置: `gmlst/database/providers/bigsdb.py`
+- 注册位置: `src/gmlst/database/providers/__init__.py`
+- 实现位置: `src/gmlst/database/providers/bigsdb.py`
 - 默认 base URL: `https://rest.pubmlst.org/db`
 - 覆盖变量: `GMLST_PUBMLST_BASE_URL`
 
 ### API 模型
 
-PubMLST 通过 `gmlst/database/providers/bigsdb.py` 中的 `BigSdbProvider` 访问 BIGSdb REST 接口。
+PubMLST 通过 `src/gmlst/database/providers/bigsdb.py` 中的 `BigSdbProvider` 访问 BIGSdb REST 接口。
 
 其流程为：
 
@@ -78,11 +78,11 @@ PubMLST 通过 `gmlst/database/providers/bigsdb.py` 中的 `BigSdbProvider` 访�
 
 ### Scheme 覆盖范围
 
-PubMLST 是经典 MLST 最主要的来源，同时也包含不少 cgMLST 与 wgMLST 项目。`gmlst/database/providers/bigsdb.py` 会根据 BIGSdb 的描述文字推断展示类型；只针对某个/某些基因型或谱系的 MLST-like 方案为 `other` + `compute_type: mlst`，非分型面板为 `other` 且没有 compute type。
+PubMLST 是经典 MLST 最主要的来源，同时也包含不少 cgMLST 与 wgMLST 项目。`src/gmlst/database/providers/bigsdb.py` 会根据 BIGSdb 的描述文字推断展示类型；只针对某个/某些基因型或谱系的 MLST-like 方案为 `other` + `compute_type: mlst`，非分型面板为 `other` 且没有 compute type。
 
 ### 命名行为
 
-在 provider 内部，`BigSdbProvider.list_schemes()` 会先基于标准化物种名生成短名称。之后 `gmlst/database/cache.py` 中的 `DatabaseCache.save_catalog()` 再负责跨 provider 的全局唯一命名。
+在 provider 内部，`BigSdbProvider.list_schemes()` 会先基于标准化物种名生成短名称。之后 `src/gmlst/database/cache.py` 中的 `DatabaseCache.save_catalog()` 再负责跨 provider 的全局唯一命名。
 
 ### 认证说明
 
@@ -117,8 +117,8 @@ source ~/.config/gmlst/env.sh
 ### 基本信息
 
 - provider key: `pasteur`
-- 注册位置: `gmlst/database/providers/__init__.py`
-- 实现位置: `gmlst/database/providers/bigsdb.py`
+- 注册位置: `src/gmlst/database/providers/__init__.py`
+- 实现位置: `src/gmlst/database/providers/bigsdb.py`
 - 默认 base URL: `https://bigsdb.pasteur.fr/api/db`
 - 覆盖变量: `GMLST_PASTEUR_BASE_URL`
 
@@ -128,11 +128,11 @@ Pasteur 与 PubMLST 共用 `BigSdbProvider` 实现，因为两个站点都提供
 
 ### Scheme 覆盖范围
 
-Pasteur 提供 MLST，以及部分更大的 scheme。`gmlst/database/providers/bigsdb.py` 仍然会根据描述关键词把它们归类为 `mlst`、`cgmlst` 或 `wgmlst`。
+Pasteur 提供 MLST，以及部分更大的 scheme。`src/gmlst/database/providers/bigsdb.py` 仍然会根据描述关键词把它们归类为 `mlst`、`cgmlst` 或 `wgmlst`。
 
 ### 名称映射
 
-`gmlst/database/providers/bigsdb.py` 会从 `gmlst/data/organism_mapping.json` 读取物种名映射，以便不同 provider 的 catalog 使用更一致的物种标签。
+`src/gmlst/database/providers/bigsdb.py` 会从 `src/gmlst/data/organism_mapping.json` 读取物种名映射，以便不同 provider 的 catalog 使用更一致的物种标签。
 
 ### 认证说明
 
@@ -206,12 +206,12 @@ gmlst config get GMLST_PASTEUR_API_KEY
 ### 基本信息
 
 - provider key: `enterobase`
-- 实现位置: `gmlst/database/providers/enterobase.py`
+- 实现位置: `src/gmlst/database/providers/enterobase.py`
 - base URL: `https://enterobase.warwick.ac.uk/schemes`
 
 ### 交付模型
 
-在本项目里，Enterobase 不是通过 BIGSdb 实现的。`gmlst/database/providers/enterobase.py` 直接从 Enterobase 开放 scheme 目录 `https://enterobase.warwick.ac.uk/schemes/` 进行 HTTP 下载。
+在本项目里，Enterobase 不是通过 BIGSdb 实现的。`src/gmlst/database/providers/enterobase.py` 直接从 Enterobase 开放 scheme 目录 `https://enterobase.warwick.ac.uk/schemes/` 进行 HTTP 下载。
 
 ### Scheme 发现
 
@@ -255,7 +255,7 @@ Enterobase 使用的认证体系与 PubMLST/Pasteur BIGSdb **完全不同**，�
   - rMLST allele 数据受牛津大学版权保护，**不可下载**
   - 商业使用需获得华威大学明确授权
 
-`gmlst/commands/scheme.py` 暴露了 `--token` 选项，并支持 `ENTEROBASE_TOKEN` 环境变量回退。token 会经由缓存层传给 Enterobase provider，并以 `Authorization: Basic <token>` 请求头附加到所有 HTTP 请求上（目录列表、locus 计数和文件下载）。
+`src/gmlst/commands/scheme.py` 暴露了 `--token` 选项，并支持 `ENTEROBASE_TOKEN` 环境变量回退。token 会经由缓存层传给 Enterobase provider，并以 `Authorization: Basic <token>` 请求头附加到所有 HTTP 请求上（目录列表、locus 计数和文件下载）。
 
 > **注意**：部分 Enterobase scheme 目录（如 `Vibrio.Lan7Gene`）即使无认证要求也返回 HTTP 403 —— 这是服务器对特定目录的限制。此时请改用其他 provider 的等价 scheme（如 PubMLST）。
 
@@ -264,13 +264,13 @@ Enterobase 使用的认证体系与 PubMLST/Pasteur BIGSdb **完全不同**，�
 ### 基本信息
 
 - provider key: `cgmlst`
-- 实现位置: `gmlst/database/providers/cgmlst.py`
-- catalog 定义: `gmlst/database/providers/cgmlst_schemes.py`
+- 实现位置: `src/gmlst/database/providers/cgmlst.py`
+- catalog 定义: `src/gmlst/database/providers/cgmlst_schemes.py`
 - base URL: `https://www.cgmlst.org/ncs/1000`
 
 ### 交付模型
 
-`gmlst/database/providers/cgmlst.py` 不使用 REST catalog API。它先读取 `gmlst/database/providers/cgmlst_schemes.py` 中定义的本地 catalog，再从 schema 页面下载批量 ZIP 并提取 locus FASTA。
+`src/gmlst/database/providers/cgmlst.py` 不使用 REST catalog API。它先读取 `src/gmlst/database/providers/cgmlst_schemes.py` 中定义的本地 catalog，再从 schema 页面下载批量 ZIP 并提取 locus FASTA。
 
 ### Scheme 覆盖范围
 
@@ -284,7 +284,7 @@ Enterobase 使用的认证体系与 PubMLST/Pasteur BIGSdb **完全不同**，�
 
 ### 它是什么
 
-`local` provider 不是一个远程 provider 类。它是由 `gmlst/commands/scheme.py` 管理、由 `gmlst/database/cache.py` 存储的本地 catalog 命名空间。
+`local` provider 不是一个远程 provider 类。它是由 `src/gmlst/commands/scheme.py` 管理、由 `src/gmlst/database/cache.py` 存储的本地 catalog 命名空间。
 
 ### 数据存放位置
 
@@ -302,11 +302,11 @@ Enterobase 使用的认证体系与 PubMLST/Pasteur BIGSdb **完全不同**，�
 
 ### 本地 scheme 如何创建
 
-`gmlst/commands/scheme.py` 中的 `gmlst scheme create` 会使用 novel allele 与 novel profile 数据创建本地 scheme。元数据辅助逻辑位于 `gmlst/novel/service.py`。
+`src/gmlst/commands/scheme.py` 中的 `gmlst scheme create` 会使用 novel allele 与 novel profile 数据创建本地 scheme。元数据辅助逻辑位于 `gmlst/novel/service.py`。
 
 ### 如何列出本地 scheme
 
-当 catalog 查询包含 `local` 时，本地 scheme 会被纳入检索范围，例如 `gmlst/commands/typing_scheme.py` 和 `gmlst/commands/scheme.py` 的部分路径。
+当 catalog 查询包含 `local` 时，本地 scheme 会被纳入检索范围，例如 `src/gmlst/commands/typing_scheme.py` 和 `src/gmlst/commands/scheme.py` 的部分路径。
 
 ## Private BIGSdb
 
@@ -316,7 +316,7 @@ private BIGSdb 支持让 `gmlst` 可以连接自建 BIGSdb 实例，而不需要
 
 ### 配置方式
 
-`gmlst/database/providers/__init__.py` 会在以下条件满足时动态创建 provider：
+`src/gmlst/database/providers/__init__.py` 会在以下条件满足时动态创建 provider：
 
 - 设置了 `GMLST_PRIVATE_BIGSDB_URL`
 
@@ -327,13 +327,13 @@ private BIGSdb 支持让 `gmlst` 可以连接自建 BIGSdb 实例，而不需要
 
 ### 行为
 
-private provider 仍然复用 `gmlst/database/providers/bigsdb.py` 中的 `BigSdbProvider`。因此它继承了与 PubMLST、Pasteur 相同的 scheme 发现、类型分类和下载流程。
+private provider 仍然复用 `src/gmlst/database/providers/bigsdb.py` 中的 `BigSdbProvider`。因此它继承了与 PubMLST、Pasteur 相同的 scheme 发现、类型分类和下载流程。
 
 ## Provider 特定说明
 
 ### 下载后端
 
-`gmlst/database/download.py` 支持多种下载工具，provider 层可使用：
+`src/gmlst/database/download.py` 支持多种下载工具，provider 层可使用：
 
 - `aria2c`（默认，带重试：`--max-tries=5 --retry-wait=3`）
 - `curl`
@@ -345,7 +345,7 @@ private provider 仍然复用 `gmlst/database/providers/bigsdb.py` 中的 `BigSd
 
 ### 并行下载
 
-需要下载大量 locus 文件的 provider，尤其是 BIGSdb 和 Enterobase，会通过 `gmlst/database/providers/base.py` 和 `gmlst/database/download.py` 中的 batch helper 进行并行下载。CLI 可通过 `-x` 或 `--connections`（默认 4）控制连接数。每台服务器的连接数上限为 2，以避免触发上游限流（HTTP 429）。
+需要下载大量 locus 文件的 provider，尤其是 BIGSdb 和 Enterobase，会通过 `src/gmlst/database/providers/base.py` 和 `src/gmlst/database/download.py` 中的 batch helper 进行并行下载。CLI 可通过 `-x` 或 `--connections`（默认 4）控制连接数。每台服务器的连接数上限为 2，以避免触发上游限流（HTTP 429）。
 
 ### Catalog 生命周期
 
@@ -354,15 +354,15 @@ catalog 是连接 scheme 名称与 provider 数据的中枢索引，完整生命
 1. **发现**：各 provider 的 `list_schemes()` 查询自己的上游源：
    - PubMLST/Pasteur：BIGSdb REST API（`GET /db` → schemes → loci）
    - Enterobase：动态抓取 `/schemes/` 目录索引
-   - cgMLST.org：`gmlst/database/providers/cgmlst_schemes.py` 中的静态 catalog
-2. **屏蔽**：`gmlst/data/blocked_schemes.json` 列出的 scheme 会在 `save_catalog()` 时被过滤，缓存 catalog JSON 中永远不会出现被屏蔽条目。匹配同时作用于 `scheme_name` 和 `extra.directory`。
+   - cgMLST.org：`src/gmlst/database/providers/cgmlst_schemes.py` 中的静态 catalog
+2. **屏蔽**：`src/gmlst/data/blocked_schemes.json` 列出的 scheme 会在 `save_catalog()` 时被过滤，缓存 catalog JSON 中永远不会出现被屏蔽条目。匹配同时作用于 `scheme_name` 和 `extra.directory`。
 3. **缓存**：`DatabaseCache.save_catalog()` 写入 `_catalog/<provider>.json`，并保证 scheme 名称全局唯一（跨 provider 后缀去重）。
 4. **展示**：`gmlst scheme list` 直接读取缓存的 catalog JSON，列表时不发生网络请求。
 5. **刷新**：`gmlst scheme update --force` 重新为所有 provider 执行 `list_schemes()` 并覆盖 catalog JSON。这是获取上游新增 scheme 的唯一方式。
 
 ### Scheme 名称全局唯一
 
-仅靠 provider 名称还不够，因为多个 provider 可能都包含同一物种的 scheme。`gmlst/database/cache.py` 中的 `DatabaseCache.save_catalog()` 会先在单个 provider 内标准化名称，再在 provider 之间继续增加数字后缀，保证名称全局唯一。
+仅靠 provider 名称还不够，因为多个 provider 可能都包含同一物种的 scheme。`src/gmlst/database/cache.py` 中的 `DatabaseCache.save_catalog()` 会先在单个 provider 内标准化名称，再在 provider 之间继续增加数字后缀，保证名称全局唯一。
 
 ### Enterobase 认证模型
 
@@ -383,7 +383,7 @@ Enterobase 有两条数据访问路径：
 
 ## Blocked schemes
 
-blocked scheme 由 `gmlst/data/blocked_schemes.json` 控制，由 `gmlst/commands/common.py`（CLI 层）和 `gmlst/database/cache.py`（数据层）中的 `_load_blocked_schemes()` 读取。
+blocked scheme 由 `src/gmlst/data/blocked_schemes.json` 控制，由 `src/gmlst/commands/common.py`（CLI 层）和 `src/gmlst/database/cache.py`（数据层）中的 `_load_blocked_schemes()` 读取。
 
 过滤在两层生效：
 

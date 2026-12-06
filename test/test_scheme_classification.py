@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+import gmlst
 from gmlst.commands.typing_scheme import (
     resolve_scheme_type,
     validate_scheme_mode,
@@ -47,7 +48,7 @@ def test_classification(description: str, display: str, compute: str) -> None:
 
 
 def test_package_catalogs_have_no_mislabelled_mlst() -> None:
-    root = Path(__file__).resolve().parents[1] / "gmlst" / "data" / "catalogs"
+    root = Path(gmlst.__file__).resolve().parent / "data" / "catalogs"
     for provider in ("pubmlst", "pasteur"):
         data = json.loads((root / f"{provider}.json").read_text())
         for scheme in data["schemes"]:
@@ -59,7 +60,7 @@ def test_package_catalogs_have_no_mislabelled_mlst() -> None:
 
 
 def test_lineage_scoped_mlst_is_other_with_mlst_compute() -> None:
-    root = Path(__file__).resolve().parents[1] / "gmlst" / "data" / "catalogs"
+    root = Path(gmlst.__file__).resolve().parent / "data" / "catalogs"
     data = json.loads((root / "pubmlst.json").read_text())
     by_name = {s["scheme_name"]: s for s in data["schemes"]}
     for name in ("blastocystis_1", "blastocystis_2", "vcholerae_2"):
@@ -68,7 +69,7 @@ def test_lineage_scoped_mlst_is_other_with_mlst_compute() -> None:
 
 
 def test_non_typing_pasteur_panel_is_other_without_compute() -> None:
-    root = Path(__file__).resolve().parents[1] / "gmlst" / "data" / "catalogs"
+    root = Path(gmlst.__file__).resolve().parent / "data" / "catalogs"
     data = json.loads((root / "pasteur.json").read_text())
     by_name = {s["scheme_name"]: s for s in data["schemes"]}
     for name in ("bpertussis_2", "lmonocytogenes_4", "kpneumoniae_20"):

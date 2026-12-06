@@ -30,7 +30,7 @@ pixi run test
 pixi run internal-docs-check
 ```
 
-如果 PR 涉及 `gmlst/web/frontend/`，还应运行：
+如果 PR 涉及 `src/gmlst/web/frontend/`，还应运行：
 
 ```bash
 pixi run visual-ui-build

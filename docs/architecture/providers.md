@@ -6,7 +6,7 @@ The `Provider` protocol, the runtime registry, and the catalog naming rules that
 
 ### Provider protocol
 
-`gmlst/database/providers/base.py` defines the `Provider` `Protocol`. Like the aligner contract, this is a structural interface.
+`src/gmlst/database/providers/base.py` defines the `Provider` `Protocol`. Like the aligner contract, this is a structural interface.
 
 Each provider must expose:
 
@@ -16,7 +16,7 @@ Each provider must expose:
 - `download_scheme()`
 - `update_scheme()`
 
-Each listed scheme is represented as `SchemeInfo` from `gmlst/database/providers/base.py`, which carries:
+Each listed scheme is represented as `SchemeInfo` from `src/gmlst/database/providers/base.py`, which carries:
 
 - `scheme_name`
 - `display_name`
@@ -29,18 +29,18 @@ Each listed scheme is represented as `SchemeInfo` from `gmlst/database/providers
 
 ### Provider registry
 
-`gmlst/database/providers/__init__.py` builds the runtime registry. It always registers:
+`src/gmlst/database/providers/__init__.py` builds the runtime registry. It always registers:
 
-- `pubmlst` via `gmlst/database/providers/bigsdb.py`
-- `pasteur` via `gmlst/database/providers/bigsdb.py`
-- `enterobase` via `gmlst/database/providers/enterobase.py`
-- `cgmlst` via `gmlst/database/providers/cgmlst.py`
+- `pubmlst` via `src/gmlst/database/providers/bigsdb.py`
+- `pasteur` via `src/gmlst/database/providers/bigsdb.py`
+- `enterobase` via `src/gmlst/database/providers/enterobase.py`
+- `cgmlst` via `src/gmlst/database/providers/cgmlst.py`
 
 If `GMLST_PRIVATE_BIGSDB_URL` is set, the registry also creates a private BIGSdb provider entry at runtime.
 
 ### Catalog management and global uniqueness
 
-`gmlst/database/cache.py` manages cached provider catalogs under `_catalog/`. It also guarantees that scheme names stay globally unique across providers.
+`src/gmlst/database/cache.py` manages cached provider catalogs under `_catalog/`. It also guarantees that scheme names stay globally unique across providers.
 
 This logic has two layers:
 

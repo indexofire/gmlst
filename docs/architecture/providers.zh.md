@@ -6,7 +6,7 @@
 
 ### Provider 协议
 
-`gmlst/database/providers/base.py` 定义了 `Provider` `Protocol`。和 aligner 一样，它也是结构化接口。
+`src/gmlst/database/providers/base.py` 定义了 `Provider` `Protocol`。和 aligner 一样，它也是结构化接口。
 
 每个 provider 需要暴露：
 
@@ -16,7 +16,7 @@
 - `download_scheme()`
 - `update_scheme()`
 
-每个 scheme 用 `gmlst/database/providers/base.py` 中的 `SchemeInfo` 表示，字段包括：
+每个 scheme 用 `src/gmlst/database/providers/base.py` 中的 `SchemeInfo` 表示，字段包括：
 
 - `scheme_name`
 - `display_name`
@@ -29,18 +29,18 @@
 
 ### Provider 注册表
 
-`gmlst/database/providers/__init__.py` 构建运行时注册表，固定包含：
+`src/gmlst/database/providers/__init__.py` 构建运行时注册表，固定包含：
 
-- `pubmlst`，实现位于 `gmlst/database/providers/bigsdb.py`
-- `pasteur`，实现位于 `gmlst/database/providers/bigsdb.py`
-- `enterobase`，实现位于 `gmlst/database/providers/enterobase.py`
-- `cgmlst`，实现位于 `gmlst/database/providers/cgmlst.py`
+- `pubmlst`，实现位于 `src/gmlst/database/providers/bigsdb.py`
+- `pasteur`，实现位于 `src/gmlst/database/providers/bigsdb.py`
+- `enterobase`，实现位于 `src/gmlst/database/providers/enterobase.py`
+- `cgmlst`，实现位于 `src/gmlst/database/providers/cgmlst.py`
 
 如果设置了 `GMLST_PRIVATE_BIGSDB_URL`，注册表还会动态添加一个私有 BIGSdb provider。
 
 ### Catalog 管理和全局唯一命名
 
-`gmlst/database/cache.py` 负责 `_catalog/` 下的 provider catalog 缓存，并保证不同 provider 之间的 scheme 名称全局唯一。
+`src/gmlst/database/cache.py` 负责 `_catalog/` 下的 provider catalog 缓存，并保证不同 provider 之间的 scheme 名称全局唯一。
 
 这里有两层逻辑：
 

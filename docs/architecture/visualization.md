@@ -8,15 +8,15 @@ The visualization stack has two main layers.
 
 ### Backend layer
 
-- `gmlst/visual/cli.py` exposes export and server commands.
-- `gmlst/visual/app.py` creates the Flask app and validates JSON payloads.
-- `gmlst/visual/mst.py` computes distances, mismatch loci, aggregate nodes, and MST edges from typing output tables.
+- `src/gmlst/visual/cli.py` exposes export and server commands.
+- `src/gmlst/visual/app.py` creates the Flask app and validates JSON payloads.
+- `src/gmlst/visual/mst.py` computes distances, mismatch loci, aggregate nodes, and MST edges from typing output tables.
 
 ### Frontend layer
 
-- `gmlst/web/frontend/` contains the Vue 3 + Vite source
-- `gmlst/web/templates/` contains HTML templates used by Flask
-- `gmlst/web/static/` contains built assets served by Flask
+- `src/gmlst/web/frontend/` contains the Vue 3 + Vite source
+- `src/gmlst/web/templates/` contains HTML templates used by Flask
+- `src/gmlst/web/static/` contains built assets served by Flask
 
 The visual stack is intentionally decoupled from the typing pipeline. It consumes exported TSV or JSON-like payloads instead of calling the alignment pipeline directly.
 

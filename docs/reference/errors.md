@@ -20,7 +20,7 @@ The tgmlst stage codes start at 3 so they never collide with the shell-standard 
 
 ### `Unknown backend 'X'`
 
-You requested a backend that is not registered in `gmlst/aligners/__init__.py`. Check supported backend names:
+You requested a backend that is not registered in `src/gmlst/aligners/__init__.py`. Check supported backend names:
 
 ```bash
 gmlst typing mlst --help
@@ -29,7 +29,7 @@ gmlst utils check -b blastn
 
 ### `Unknown provider 'X'`
 
-The provider is not registered in `gmlst/database/providers/__init__.py`.
+The provider is not registered in `src/gmlst/database/providers/__init__.py`.
 
 Check available providers with:
 

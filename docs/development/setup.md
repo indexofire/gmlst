@@ -17,9 +17,9 @@ You do not need to start with a large feature. Useful first contributions includ
 
 - improving a doc in `docs/`
 - adding a focused test in `test/`
-- fixing an error message in `gmlst/commands/`
-- improving provider parsing in `gmlst/database/providers/`
-- improving backend normalization in `gmlst/aligners/`
+- fixing an error message in `src/gmlst/commands/`
+- improving provider parsing in `src/gmlst/database/providers/`
+- improving backend normalization in `src/gmlst/aligners/`
 
 ## Development Environment Setup
 
@@ -103,16 +103,16 @@ Useful starting points by task:
 
 | Contribution target | Start here |
 | --- | --- |
-| Top-level CLI registration | `gmlst/cli.py` |
-| Typing commands | `gmlst/commands/typing.py` (tgmlst: `typing_schemefree.py`, `--guess`: `typing_guess_run.py`) |
-| Scheme commands | `gmlst/commands/scheme.py` (`update`: `scheme_update.py`, `update-fingerprints`: `scheme_fingerprints.py`) |
-| Utility commands | `gmlst/commands/utils.py` |
-| Visual commands | `gmlst/visual/cli.py` |
-| Backend protocol | `gmlst/aligners/base.py` |
-| Backend registry | `gmlst/aligners/__init__.py` |
-| Provider protocol | `gmlst/database/providers/base.py` |
-| Provider registry | `gmlst/database/providers/__init__.py` |
-| Cache and catalog naming | `gmlst/database/cache.py` |
+| Top-level CLI registration | `src/gmlst/cli.py` |
+| Typing commands | `src/gmlst/commands/typing.py` (tgmlst: `typing_schemefree.py`, `--guess`: `typing_guess_run.py`) |
+| Scheme commands | `src/gmlst/commands/scheme.py` (`update`: `scheme_update.py`, `update-fingerprints`: `scheme_fingerprints.py`) |
+| Utility commands | `src/gmlst/commands/utils.py` |
+| Visual commands | `src/gmlst/visual/cli.py` |
+| Backend protocol | `src/gmlst/aligners/base.py` |
+| Backend registry | `src/gmlst/aligners/__init__.py` |
+| Provider protocol | `src/gmlst/database/providers/base.py` |
+| Provider registry | `src/gmlst/database/providers/__init__.py` |
+| Cache and catalog naming | `src/gmlst/database/cache.py` |
 | Typing architecture notes | `docs/architecture/typing-pipeline.md` |
 | CLI behavior reference | `docs/usage/cli/index.md` |
 

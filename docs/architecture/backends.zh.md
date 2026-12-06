@@ -6,7 +6,7 @@
 
 ### Protocol 模式
 
-`gmlst/aligners/base.py` 定义了 `Aligner` `Protocol`。在 Python 里，`Protocol` 表示结构化接口。实现类不一定要继承某个基类，只要满足接口要求即可。
+`src/gmlst/aligners/base.py` 定义了 `Aligner` `Protocol`。在 Python 里，`Protocol` 表示结构化接口。实现类不一定要继承某个基类，只要满足接口要求即可。
 
 在本项目中，每个 aligner 都必须提供以下能力：
 
@@ -16,11 +16,11 @@
 - `index(allele_fastas, index_dir)`
 - `align(sample, index_path, loci, input_type)`
 
-这样 `gmlst/core/pipeline.py` 只需要在一开始选定后端，后续就能用统一方式调用。
+这样 `src/gmlst/core/pipeline.py` 只需要在一开始选定后端，后续就能用统一方式调用。
 
 ### `AlleleMatch` 标准化
 
-`gmlst/aligners/base.py` 还定义了 `AlleleMatch` 和 `AlignmentResult`。
+`src/gmlst/aligners/base.py` 还定义了 `AlleleMatch` 和 `AlignmentResult`。
 
 每个后端都必须把自己的原生输出转换成 `AlleleMatch`，其中包括：
 
@@ -37,10 +37,10 @@
 
 ### 后端实现
 
-- `gmlst/aligners/blastn.py` 面向 BLAST+，偏 FASTA 工作流。
-- `gmlst/aligners/kma.py` 支持 FASTA 和 FASTQ，也是 cgMLST FASTQ 的优先路径。
-- `gmlst/aligners/minimap2.py` 支持 FASTA 和 FASTQ，并提供 representative 与 hash-prefilter 相关优化。
-- `gmlst/aligners/nucmer.py` 基于 MUMmer4，面向 FASTA 比对。
+- `src/gmlst/aligners/blastn.py` 面向 BLAST+，偏 FASTA 工作流。
+- `src/gmlst/aligners/kma.py` 支持 FASTA 和 FASTQ，也是 cgMLST FASTQ 的优先路径。
+- `src/gmlst/aligners/minimap2.py` 支持 FASTA 和 FASTQ，并提供 representative 与 hash-prefilter 相关优化。
+- `src/gmlst/aligners/nucmer.py` 基于 MUMmer4，面向 FASTA 比对。
 
 ## 最小后端骨架
 
@@ -111,7 +111,7 @@ class MyToolAligner:
 
 ## 引擎切换
 
-`gmlst/gseek_engine.py` 会把注册表中的每个后端包装成 `GseekAligner`。
+`src/gmlst/gseek_engine.py` 会把注册表中的每个后端包装成 `GseekAligner`。
 `get_aligner()` 在每次调用时读取 `GMLST_ENGINE`：
 
 | 模式 | 行为 |

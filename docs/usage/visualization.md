@@ -331,13 +331,13 @@ Backend routes:
 Frontend source:
 
 ```text
-gmlst/web/frontend/
+src/gmlst/web/frontend/
 ```
 
 Built assets:
 
 ```text
-gmlst/web/static/visual/dist/
+src/gmlst/web/static/visual/dist/
 ```
 
 In short:
@@ -349,11 +349,11 @@ In short:
 MST implementation files:
 
 ```text
-gmlst/visual/mst.py            Public API: build_mst_from_tsv
-gmlst/visual/mst_shared.py     Parsing, distances, validation, shared helpers
-gmlst/visual/mst_edmonds.py    Edmonds arborescence + subtree recrafting
-gmlst/visual/mst_grapetree.py  GrapeTree v2 (composite metric) + classic (Kruskal)
-gmlst/visual/mst_summary.py    Compact summary for agent/context consumption
+src/gmlst/visual/mst.py            Public API: build_mst_from_tsv
+src/gmlst/visual/mst_shared.py     Parsing, distances, validation, shared helpers
+src/gmlst/visual/mst_edmonds.py    Edmonds arborescence + subtree recrafting
+src/gmlst/visual/mst_grapetree.py  GrapeTree v2 (composite metric) + classic (Kruskal)
+src/gmlst/visual/mst_summary.py    Compact summary for agent/context consumption
 ```
 
 ## Building Frontend
@@ -369,9 +369,9 @@ pixi run visual-ui-build
 Direct npm alternative:
 
 ```bash
-npm --prefix gmlst/web/frontend run build
+npm --prefix src/gmlst/web/frontend run build
 ```
 
 Use the pixi task when you want the project-managed environment. Use the direct npm command when you are working specifically on the frontend stack.
 
-Users who only want the visualization server do not need to build the frontend manually, because the application serves prebuilt assets from `gmlst/web/static/visual/dist/`.
+Users who only want the visualization server do not need to build the frontend manually, because the application serves prebuilt assets from `src/gmlst/web/static/visual/dist/`.

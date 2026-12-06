@@ -75,25 +75,25 @@ def download_scheme(
 
 Good places to copy from:
 
-- `gmlst/commands/scheme.py`
-- `gmlst/visual/cli.py`
-- `gmlst/database/providers/base.py`
+- `src/gmlst/commands/scheme.py`
+- `src/gmlst/visual/cli.py`
+- `src/gmlst/database/providers/base.py`
 
 ### CLI patterns
 
 The project uses Click. Keep command functions thin.
 
-- define groups and options in `gmlst/commands/` or the feature-local module such as `gmlst/visual/cli.py`
+- define groups and options in `src/gmlst/commands/` or the feature-local module such as `src/gmlst/visual/cli.py`
 - keep orchestration in command files
-- keep domain logic in library modules such as `gmlst/core/`, `gmlst/database/`, `gmlst/calling/`, `gmlst/visual/mst.py`
-- register top-level groups in `gmlst/cli.py`
+- keep domain logic in library modules such as `src/gmlst/core/`, `src/gmlst/database/`, `src/gmlst/calling/`, `src/gmlst/visual/mst.py`
+- register top-level groups in `src/gmlst/cli.py`
 
 Examples to follow:
 
-- typing group: `gmlst/commands/typing.py`
-- scheme group: `gmlst/commands/scheme.py`
-- utils group: `gmlst/commands/utils.py`
-- visual group: `gmlst/visual/cli.py`
+- typing group: `src/gmlst/commands/typing.py`
+- scheme group: `src/gmlst/commands/scheme.py`
+- utils group: `src/gmlst/commands/utils.py`
+- visual group: `src/gmlst/visual/cli.py`
 
 ## Error handling example
 

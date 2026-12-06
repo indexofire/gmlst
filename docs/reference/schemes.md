@@ -68,7 +68,7 @@ gmlst scheme download -s saureus_1 --cache-dir /tmp/gmlst-cache
 
 ### A scheme is missing from `scheme list`
 
-It may be blocked by `gmlst/data/blocked_schemes.json`.
+It may be blocked by `src/gmlst/data/blocked_schemes.json`.
 
 That file is used to hide or reject selected schemes in list, show, download, and update flows. If you are maintaining the project and need to change block policy, edit that JSON file carefully.
 

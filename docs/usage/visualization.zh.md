@@ -303,13 +303,13 @@ STN1	n1	7	3	9	4	2	1
 前端源码目录：
 
 ```text
-gmlst/web/frontend/
+src/gmlst/web/frontend/
 ```
 
 构建后的静态资源目录：
 
 ```text
-gmlst/web/static/visual/dist/
+src/gmlst/web/static/visual/dist/
 ```
 
 整体上可以理解为：
@@ -321,11 +321,11 @@ gmlst/web/static/visual/dist/
 MST 实现文件：
 
 ```text
-gmlst/visual/mst.py            公共 API: build_mst_from_tsv
-gmlst/visual/mst_shared.py     解析、距离计算、验证、共享辅助函数
-gmlst/visual/mst_edmonds.py    Edmonds 有向生成树 + 子树重排
-gmlst/visual/mst_grapetree.py  GrapeTree v2（复合指标）+ classic（Kruskal）
-gmlst/visual/mst_summary.py    面向智能体/context 的紧凑摘要
+src/gmlst/visual/mst.py            公共 API: build_mst_from_tsv
+src/gmlst/visual/mst_shared.py     解析、距离计算、验证、共享辅助函数
+src/gmlst/visual/mst_edmonds.py    Edmonds 有向生成树 + 子树重排
+src/gmlst/visual/mst_grapetree.py  GrapeTree v2（复合指标）+ classic（Kruskal）
+src/gmlst/visual/mst_summary.py    面向智能体/context 的紧凑摘要
 ```
 
 ## 构建前端
@@ -341,7 +341,7 @@ pixi run visual-ui-build
 也可以直接使用 npm：
 
 ```bash
-npm --prefix gmlst/web/frontend run build
+npm --prefix src/gmlst/web/frontend run build
 ```
 
-如果只是普通用户使用可视化功能，并不需要手动构建前端，因为程序会直接使用 `gmlst/web/static/visual/dist/` 中的预构建资源。
+如果只是普通用户使用可视化功能，并不需要手动构建前端，因为程序会直接使用 `src/gmlst/web/static/visual/dist/` 中的预构建资源。

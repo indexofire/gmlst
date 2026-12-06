@@ -25,7 +25,7 @@
 
 145 物种（PubMLST + Pasteur + Enterobase + cgmlst.org 联合目录中的 MLST 方案持有者）。
 
-完整物种列表包含在打包的数据库文件中：`gmlst/data/species_fingerprints.json.gz`（随包分发）。
+完整物种列表包含在打包的数据库文件中：`src/gmlst/data/species_fingerprints.json.gz`（随包分发）。
 
 ### 未覆盖物种
 
@@ -51,7 +51,7 @@
 | 位置 | 路径 | 用途 |
 |---|---|---|
 | 用户构建 | `<缓存>/species_fingerprints.json.gz` | 最新数据 |
-| 随包分发 | `gmlst/data/species_fingerprints.json.gz` | 安装即用（~1 MB）|
+| 随包分发 | `src/gmlst/data/species_fingerprints.json.gz` | 安装即用（~1 MB）|
 | 格式 | zlib 压缩 JSON | 80 MB 原始 → ~1 MB 压缩 |
 
 ## 查找顺序
@@ -59,7 +59,7 @@
 `typing` 省略 `-s`/`-n` 时的优先级：
 
 1. `<缓存>/species_fingerprints.json.gz`（用户构建）
-2. `gmlst/data/species_fingerprints.json.gz`（随包分发）
+2. `src/gmlst/data/species_fingerprints.json.gz`（随包分发）
 3. 交互式提示是否立即构建（仅 TTY，拒绝则 exit 2）
 
 ## 重建

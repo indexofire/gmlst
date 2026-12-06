@@ -4,7 +4,7 @@ Step-by-step recipes for new alignment backends, data providers, and CLI command
 
 ## Adding a New Alignment Backend
 
-The alignment layer uses a protocol pattern. Start with `gmlst/aligners/base.py`.
+The alignment layer uses a protocol pattern. Start with `src/gmlst/aligners/base.py`.
 
 ### What the protocol requires
 
@@ -20,21 +20,21 @@ The important design rule is this: backend-specific output should be normalized 
 
 ### Step-by-step
 
-1. Create a new module in `gmlst/aligners/`, for example `gmlst/aligners/mybackend.py`.
-2. Implement a class such as `MyBackendAligner` that matches the `Aligner` protocol in `gmlst/aligners/base.py`.
+1. Create a new module in `src/gmlst/aligners/`, for example `src/gmlst/aligners/mybackend.py`.
+2. Implement a class such as `MyBackendAligner` that matches the `Aligner` protocol in `src/gmlst/aligners/base.py`.
 3. Normalize hits into `AlleleMatch` records.
 4. Return a full `AlignmentResult` with `sample_id`, `matches`, `failed_loci`, backend name, and runtime.
-5. Add the backend to `_REGISTRY` in `gmlst/aligners/__init__.py`.
-6. If the backend should be CLI-selectable, make sure it is exposed through `AVAILABLE_BACKENDS`, which Click choices in `gmlst/commands/typing.py` and `gmlst/commands/utils.py` already use.
+5. Add the backend to `_REGISTRY` in `src/gmlst/aligners/__init__.py`.
+6. If the backend should be CLI-selectable, make sure it is exposed through `AVAILABLE_BACKENDS`, which Click choices in `src/gmlst/commands/typing.py` and `src/gmlst/commands/utils.py` already use.
 7. Add tests under `test/`.
 8. Update docs if user-visible behavior changes.
 
 ### Good examples to copy
 
-- `gmlst/aligners/blastn.py`
-- `gmlst/aligners/minimap2.py`
-- `gmlst/aligners/kma.py`
-- `gmlst/aligners/nucmer.py`
+- `src/gmlst/aligners/blastn.py`
+- `src/gmlst/aligners/minimap2.py`
+- `src/gmlst/aligners/kma.py`
+- `src/gmlst/aligners/nucmer.py`
 
 ### Questions to answer before opening a PR
 
@@ -46,7 +46,7 @@ The important design rule is this: backend-specific output should be normalized 
 
 ## Adding a New Data Provider
 
-Provider integrations follow the same protocol-style idea. Start with `gmlst/database/providers/base.py`.
+Provider integrations follow the same protocol-style idea. Start with `src/gmlst/database/providers/base.py`.
 
 ### What the protocol requires
 
@@ -62,25 +62,25 @@ The shared metadata container is `SchemeInfo`.
 
 ### Step-by-step
 
-1. Create `gmlst/database/providers/<provider>.py`.
+1. Create `src/gmlst/database/providers/<provider>.py`.
 2. Implement a provider class that matches the `Provider` protocol.
 3. Return `SchemeInfo` objects from `list_schemes()`.
 4. Download allele FASTA files and profile files into the target directory in `download_scheme()`.
 5. Implement `update_scheme()` so existing local content can be refreshed.
-6. Register the provider in `gmlst/database/providers/__init__.py`.
+6. Register the provider in `src/gmlst/database/providers/__init__.py`.
 7. Verify scheme listing, download, and update flows through `gmlst scheme list`, `gmlst scheme download`, and `gmlst scheme update`.
 8. Add tests.
 9. Update docs.
 
 ### Important cache and naming rule
 
-Do not bypass catalog naming logic in `gmlst/database/cache.py`. `DatabaseCache.save_catalog()` normalizes names within a provider and then ensures global uniqueness across providers. If you add a provider, reuse the cache layer instead of assigning ad hoc final names yourself.
+Do not bypass catalog naming logic in `src/gmlst/database/cache.py`. `DatabaseCache.save_catalog()` normalizes names within a provider and then ensures global uniqueness across providers. If you add a provider, reuse the cache layer instead of assigning ad hoc final names yourself.
 
 ### Good examples to copy
 
-- `gmlst/database/providers/bigsdb.py`
-- `gmlst/database/providers/enterobase.py`
-- `gmlst/database/providers/cgmlst.py`
+- `src/gmlst/database/providers/bigsdb.py`
+- `src/gmlst/database/providers/enterobase.py`
+- `src/gmlst/database/providers/cgmlst.py`
 
 ### Useful manual checks
 
@@ -98,12 +98,12 @@ Most CLI work fits into an existing group.
 
 ### Existing top-level groups
 
-- `typing`, defined in `gmlst/commands/typing.py`
-- `scheme`, defined in `gmlst/commands/scheme.py`
-- `utils`, defined in `gmlst/commands/utils.py`
-- `visual`, defined in `gmlst/visual/cli.py`
+- `typing`, defined in `src/gmlst/commands/typing.py`
+- `scheme`, defined in `src/gmlst/commands/scheme.py`
+- `utils`, defined in `src/gmlst/commands/utils.py`
+- `visual`, defined in `src/gmlst/visual/cli.py`
 
-These are registered in `gmlst/cli.py`.
+These are registered in `src/gmlst/cli.py`.
 
 ### Step-by-step
 
@@ -127,7 +127,7 @@ These are registered in `gmlst/cli.py`.
     check_dependencies, index, align)
 [ ] native output normalised into AlleleMatch (identity in %, coverage 0-1)
 [ ] AlignmentResult.failed_loci populated for loci without hits
-[ ] registered in gmlst/aligners/__init__.py
+[ ] registered in src/gmlst/aligners/__init__.py
 [ ] added to CLI choices via AVAILABLE_BACKENDS
 [ ] unit test with a tiny allele set
 ```
@@ -139,7 +139,7 @@ These are registered in `gmlst/cli.py`.
 [ ] list_schemes() returns SchemeInfo objects
 [ ] download_scheme() writes <locus>.tfa, the profile table, and .meta.json
 [ ] update_scheme() returns True when content changed
-[ ] registered in gmlst/database/providers/__init__.py
+[ ] registered in src/gmlst/database/providers/__init__.py
 [ ] never assigns final names itself (DatabaseCache does that)
 [ ] manual check: scheme list / download / update
 ```

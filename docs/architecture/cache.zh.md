@@ -4,7 +4,7 @@
 
 ## 缓存管理
 
-`gmlst/database/cache.py` 是核心缓存管理器。缓存根目录按以下顺序解析：显式参数、`GMLST_CACHE_DIR` 环境变量、`$CONDA_PREFIX/share/gmlst`（conda 环境）、`$VIRTUAL_ENV/.cache/gmlst`（virtualenv）、`~/.cache/gmlst`（默认回退）。每个 conda 或 virtualenv 环境默认拥有独立的缓存。
+`src/gmlst/database/cache.py` 是核心缓存管理器。缓存根目录按以下顺序解析：显式参数、`GMLST_CACHE_DIR` 环境变量、`$CONDA_PREFIX/share/gmlst`（conda 环境）、`$VIRTUAL_ENV/.cache/gmlst`（virtualenv）、`~/.cache/gmlst`（默认回退）。每个 conda 或 virtualenv 环境默认拥有独立的缓存。
 
 典型目录结构如下：
 
@@ -25,7 +25,7 @@
 
 ### 离线运行
 
-一旦 scheme 及其 index 已缓存，typing 就可以在不重新下载 provider 数据的情况下复用它们。`gmlst/data/catalogs/` 下的内置 catalog 也会在本地 catalog 不存在时复制到缓存中作为默认值。
+一旦 scheme 及其 index 已缓存，typing 就可以在不重新下载 provider 数据的情况下复用它们。`src/gmlst/data/catalogs/` 下的内置 catalog 也会在本地 catalog 不存在时复制到缓存中作为默认值。
 
 ## 缓存根目录的解析顺序
 

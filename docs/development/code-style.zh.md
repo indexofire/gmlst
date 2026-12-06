@@ -75,25 +75,25 @@ def download_scheme(
 
 可以参考这些文件中的写法：
 
-- `gmlst/commands/scheme.py`
-- `gmlst/visual/cli.py`
-- `gmlst/database/providers/base.py`
+- `src/gmlst/commands/scheme.py`
+- `src/gmlst/visual/cli.py`
+- `src/gmlst/database/providers/base.py`
 
 ### CLI 模式
 
 项目使用 Click，命令函数应尽量保持轻量。
 
-- group 和 option 定义放在 `gmlst/commands/`，或像 `gmlst/visual/cli.py` 这样和功能放在一起
+- group 和 option 定义放在 `src/gmlst/commands/`，或像 `src/gmlst/visual/cli.py` 这样和功能放在一起
 - 命令层负责参数解析和流程编排
-- 业务逻辑放到 `gmlst/core/`、`gmlst/database/`、`gmlst/calling/`、`gmlst/visual/mst.py` 等模块
-- 顶层 group 在 `gmlst/cli.py` 注册
+- 业务逻辑放到 `src/gmlst/core/`、`src/gmlst/database/`、`src/gmlst/calling/`、`src/gmlst/visual/mst.py` 等模块
+- 顶层 group 在 `src/gmlst/cli.py` 注册
 
 建议参考：
 
-- typing group：`gmlst/commands/typing.py`
-- scheme group：`gmlst/commands/scheme.py`
-- utils group：`gmlst/commands/utils.py`
-- visual group：`gmlst/visual/cli.py`
+- typing group：`src/gmlst/commands/typing.py`
+- scheme group：`src/gmlst/commands/scheme.py`
+- utils group：`src/gmlst/commands/utils.py`
+- visual group：`src/gmlst/visual/cli.py`
 
 ## 错误处理示例
 

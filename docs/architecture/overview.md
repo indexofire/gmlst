@@ -23,7 +23,7 @@ The main design goals are:
                                          |
                                          v
                                 +------------------+
-                                | gmlst/cli.py     |
+                                | src/gmlst/cli.py     |
                                 | Click entrypoint |
                                 +--------+---------+
                                          |
@@ -65,11 +65,11 @@ The aligner and provider systems both use `Protocol` instead of deep inheritance
 
 ### Why normalize backend output
 
-Without `AlleleMatch` in `gmlst/aligners/base.py`, each downstream calling path would need backend-specific conditionals. Normalization keeps `gmlst/calling/` focused on allele semantics instead of parsing BLAST, KMA, minimap2, or nucmer output formats.
+Without `AlleleMatch` in `src/gmlst/aligners/base.py`, each downstream calling path would need backend-specific conditionals. Normalization keeps `src/gmlst/calling/` focused on allele semantics instead of parsing BLAST, KMA, minimap2, or nucmer output formats.
 
 ### Why keep FASTQ policy in the CLI layer
 
-The FASTQ cgMLST KMA-first rule is not a generic backend property. It is a product-level policy choice. Keeping it in `gmlst/commands/typing.py` makes the behavior visible and easier to change without rewriting backend modules.
+The FASTQ cgMLST KMA-first rule is not a generic backend property. It is a product-level policy choice. Keeping it in `src/gmlst/commands/typing.py` makes the behavior visible and easier to change without rewriting backend modules.
 
 ### Why cache catalogs and indexes
 
@@ -99,13 +99,13 @@ Click gives the project consistent option parsing, grouped commands, shell-frien
 
 | Step | Layer | Code path |
 | --- | --- | --- |
-| 1. parse `typing mlst -s ...` | CLI | `gmlst/cli.py` → `gmlst/commands/typing.py` |
-| 2. resolve `saureus_1` (download if missing) | CLI + infrastructure | `gmlst/commands/typing_scheme.py` → `gmlst/database/cache.py` |
-| 3. detect FASTA and plan indexes | infrastructure | `gmlst/readers/sample.py`, `gmlst/core/indexing.py` |
-| 4. align alleles | infrastructure | `gmlst/aligners/blastn.py` (MLST default) |
-| 5. turn hits into calls | domain | `gmlst/calling/allele.py` |
-| 6. assign the ST | domain | `gmlst/calling/st_lookup.py` |
-| 7. render TSV | presentation | `gmlst/commands/typing_output.py` |
+| 1. parse `typing mlst -s ...` | CLI | `src/gmlst/cli.py` → `src/gmlst/commands/typing.py` |
+| 2. resolve `saureus_1` (download if missing) | CLI + infrastructure | `src/gmlst/commands/typing_scheme.py` → `src/gmlst/database/cache.py` |
+| 3. detect FASTA and plan indexes | infrastructure | `src/gmlst/readers/sample.py`, `src/gmlst/core/indexing.py` |
+| 4. align alleles | infrastructure | `src/gmlst/aligners/blastn.py` (MLST default) |
+| 5. turn hits into calls | domain | `src/gmlst/calling/allele.py` |
+| 6. assign the ST | domain | `src/gmlst/calling/st_lookup.py` |
+| 7. render TSV | presentation | `src/gmlst/commands/typing_output.py` |
 
 No layer reaches upwards: `calling/` does not import Click, and `aligners/`
 knows nothing about schemes or cache layout. Keeping that direction one-way is

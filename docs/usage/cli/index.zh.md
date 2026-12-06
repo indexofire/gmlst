@@ -92,7 +92,7 @@ gmlst typing -s schemefree sample.fna
 物种自动检测说明：
 
 - 唯一检测且同类型方案有多个时，唯一已缓存候选自动选择；否则列出候选（标注已缓存项）供交互选择
-- 每物种的偏好顺序随包内置（`gmlst/data/scheme_preferences.json`），同时驱动 `--guess` 与自动检测
+- 每物种的偏好顺序随包内置（`src/gmlst/data/scheme_preferences.json`），同时驱动 `--guess` 与自动检测
 
 `cgmlst` 预过滤选项：
 
@@ -624,7 +624,7 @@ gmlst visual web --open-browser
 
 - 后端：Flask 路由（`/`、`/health`、`/api/mst`）
 - 前端：Vue 3 应用，由 Vite 构建并以静态资源方式提供
-  （`gmlst/web/frontend` -> `gmlst/web/static/visual/dist`）
+  （`src/gmlst/web/frontend` -> `src/gmlst/web/static/visual/dist`）
 
 功能：
 
@@ -649,7 +649,7 @@ gmlst 写入 stdout 或输出文件的每个 JSON 文档都包裹在带版本号
 
 TSV/CSV/text/jsonl 输出不使用信封。
 
-信封常量（定义在 `gmlst/schema_versions.py`）：
+信封常量（定义在 `src/src/gmlst/schema_versions.py`）：
 
 | 常量 | 适用范围 |
 | --- | --- |

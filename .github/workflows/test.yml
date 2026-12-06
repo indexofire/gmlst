@@ -29,12 +29,12 @@ jobs:
 
     - name: Lint with ruff
       run: |
-        ruff check gmlst/
-        ruff format --check gmlst/
+        ruff check src/gmlst/
+        ruff format --check src/gmlst/
 
     - name: Type check with pyright
       run: |
-        pyright gmlst/
+        pyright src/gmlst/
 
     - name: Test with pytest (coverage)
       run: |
@@ -51,19 +51,19 @@ jobs:
       with:
         node-version: '20'
         cache: 'npm'
-        cache-dependency-path: gmlst/web/frontend/package-lock.json
+        cache-dependency-path: src/gmlst/web/frontend/package-lock.json
 
     - name: Install frontend dependencies
       run: npm ci
-      working-directory: gmlst/web/frontend
+      working-directory: src/gmlst/web/frontend
 
     - name: Build frontend
       run: npm run build
-      working-directory: gmlst/web/frontend
+      working-directory: src/gmlst/web/frontend
 
     - name: Run frontend tests
       run: npm test
-      working-directory: gmlst/web/frontend
+      working-directory: src/gmlst/web/frontend
 
     - name: Verify static assets
       run: |
@@ -82,15 +82,15 @@ jobs:
       with:
         node-version: '20'
         cache: 'npm'
-        cache-dependency-path: gmlst/web/frontend/package-lock.json
+        cache-dependency-path: src/gmlst/web/frontend/package-lock.json
 
     - name: Install frontend dependencies
       run: npm ci
-      working-directory: gmlst/web/frontend
+      working-directory: src/gmlst/web/frontend
 
     - name: Build frontend
       run: npm run build
-      working-directory: gmlst/web/frontend
+      working-directory: src/gmlst/web/frontend
 
     - name: Set up Python
       uses: actions/setup-python@v6

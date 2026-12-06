@@ -8,15 +8,15 @@ Flask 后端、MST 计算与 Vue 前端，以及让可视化与分型流水线�
 
 ### 后端层
 
-- `gmlst/visual/cli.py` 暴露导出和服务命令
-- `gmlst/visual/app.py` 创建 Flask 应用并校验 JSON payload
-- `gmlst/visual/mst.py` 从 typing 输出表中计算 distance、mismatch loci、聚合节点和 MST edge
+- `src/gmlst/visual/cli.py` 暴露导出和服务命令
+- `src/gmlst/visual/app.py` 创建 Flask 应用并校验 JSON payload
+- `src/gmlst/visual/mst.py` 从 typing 输出表中计算 distance、mismatch loci、聚合节点和 MST edge
 
 ### 前端层
 
-- `gmlst/web/frontend/` 存放 Vue 3 + Vite 前端源码
-- `gmlst/web/templates/` 存放 Flask 使用的 HTML 模板
-- `gmlst/web/static/` 存放构建后的静态资源
+- `src/gmlst/web/frontend/` 存放 Vue 3 + Vite 前端源码
+- `src/gmlst/web/templates/` 存放 Flask 使用的 HTML 模板
+- `src/gmlst/web/static/` 存放构建后的静态资源
 
 可视化模块与 typing pipeline 是解耦的。它消费导出的 TSV 或 JSON 风格 payload，而不是直接调用比对流程。
 

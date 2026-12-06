@@ -73,7 +73,7 @@ full list and per-platform notes.
 ## Project layout
 
 ```text
-gmlst/
+src/gmlst/
   cli.py            Click entry point
   commands/         typing, scheme, utils, config, visual commands
   core/             pipeline, prefilter, exact hash, refinement, ranking

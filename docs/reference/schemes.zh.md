@@ -68,7 +68,7 @@ gmlst scheme download -s saureus_1 --cache-dir /tmp/gmlst-cache
 
 ### `scheme list` 里缺少某个方案
 
-它可能被 `gmlst/data/blocked_schemes.json` 屏蔽了。
+它可能被 `src/gmlst/data/blocked_schemes.json` 屏蔽了。
 
 这个文件会影响 list、show、download、update 等流程。如果你是项目维护者，需要调整屏蔽策略，请谨慎编辑这个 JSON。
 

@@ -32,8 +32,8 @@ echo "[1/9] Bumping version to $VERSION..."
 python scripts/bump_version.py "$VERSION"
 
 echo "[2/9] Building frontend..."
-npm --prefix gmlst/web/frontend ci
-npm --prefix gmlst/web/frontend run build
+npm --prefix src/gmlst/web/frontend ci
+npm --prefix src/gmlst/web/frontend run build
 
 echo "[3/9] Building package..."
 rm -rf dist/

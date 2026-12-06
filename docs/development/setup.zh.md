@@ -17,9 +17,9 @@
 
 - 改进 `docs/` 下的文档
 - 在 `test/` 下补一个回归测试
-- 优化 `gmlst/commands/` 中的报错信息
-- 改进 `gmlst/database/providers/` 中的 provider 解析逻辑
-- 改进 `gmlst/aligners/` 中的后端结果归一化
+- 优化 `src/gmlst/commands/` 中的报错信息
+- 改进 `src/gmlst/database/providers/` 中的 provider 解析逻辑
+- 改进 `src/gmlst/aligners/` 中的后端结果归一化
 
 ## 开发环境搭建
 
@@ -103,16 +103,16 @@ docs/                  # 用户和开发者文档
 
 | 贡献目标 | 入口文件 |
 | --- | --- |
-| 顶层 CLI 注册 | `gmlst/cli.py` |
-| typing 命令 | `gmlst/commands/typing.py`（tgmlst：`typing_schemefree.py`，`--guess`：`typing_guess_run.py`） |
-| scheme 命令 | `gmlst/commands/scheme.py`（`update`：`scheme_update.py`，`update-fingerprints`：`scheme_fingerprints.py`） |
-| utils 命令 | `gmlst/commands/utils.py` |
-| visual 命令 | `gmlst/visual/cli.py` |
-| 后端协议 | `gmlst/aligners/base.py` |
-| 后端注册表 | `gmlst/aligners/__init__.py` |
-| provider 协议 | `gmlst/database/providers/base.py` |
-| provider 注册表 | `gmlst/database/providers/__init__.py` |
-| 缓存与 catalog 命名 | `gmlst/database/cache.py` |
+| 顶层 CLI 注册 | `src/gmlst/cli.py` |
+| typing 命令 | `src/gmlst/commands/typing.py`（tgmlst：`typing_schemefree.py`，`--guess`：`typing_guess_run.py`） |
+| scheme 命令 | `src/gmlst/commands/scheme.py`（`update`：`scheme_update.py`，`update-fingerprints`：`scheme_fingerprints.py`） |
+| utils 命令 | `src/gmlst/commands/utils.py` |
+| visual 命令 | `src/gmlst/visual/cli.py` |
+| 后端协议 | `src/gmlst/aligners/base.py` |
+| 后端注册表 | `src/gmlst/aligners/__init__.py` |
+| provider 协议 | `src/gmlst/database/providers/base.py` |
+| provider 注册表 | `src/gmlst/database/providers/__init__.py` |
+| 缓存与 catalog 命名 | `src/gmlst/database/cache.py` |
 | typing 架构说明 | `docs/architecture/typing-pipeline.md` |
 | CLI 行为参考 | `docs/usage/cli/index.md` |
 

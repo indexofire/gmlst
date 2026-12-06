@@ -8,14 +8,14 @@ Novel allele handling spans the typing and scheme commands.
 
 ### During typing
 
-`gmlst/novel/service.py` collects novel alleles and novel profiles from typing results. Writers from `gmlst/novel/writer.py` persist:
+`src/gmlst/novel/service.py` collects novel alleles and novel profiles from typing results. Writers from `src/gmlst/novel/writer.py` persist:
 
 - per-locus `*_novel.fasta`
 - `profiles_novel.txt`
 
 ### During custom scheme creation
 
-`gmlst/commands/scheme.py` uses those files to build local schemes named `custom_<n>` under the `local` namespace. Metadata is assembled with helpers from `gmlst/novel/service.py` and stored as `.meta.json` next to the allele FASTA and profile files.
+`src/gmlst/commands/scheme.py` uses those files to build local schemes named `custom_<n>` under the `local` namespace. Metadata is assembled with helpers from `src/gmlst/novel/service.py` and stored as `.meta.json` next to the allele FASTA and profile files.
 
 This makes novel discovery part of a repeatable loop:
 
@@ -28,17 +28,17 @@ typing result
 
 ## Scheme-free typing, tgMLST
 
-Scheme-free typing lives in `gmlst/schemefree/` and is separate from downloaded provider-backed schemes.
+Scheme-free typing lives in `src/gmlst/schemefree/` and is separate from downloaded provider-backed schemes.
 
-The main entry is `SchemeFreeTyper` in `gmlst/schemefree/typing_engine.py`. It coordinates:
+The main entry is `SchemeFreeTyper` in `src/gmlst/schemefree/typing_engine.py`. It coordinates:
 
-1. optional assembly for FASTQ via `gmlst/schemefree/assembly_engine.py`
-2. gene prediction via `gmlst/core/gene_predictor.py`
-3. clustering via `gmlst/schemefree/cluster_engine.py`
-4. allele hashing via `gmlst/schemefree/hasher.py`
-5. scheme import and export via `gmlst/schemefree/io_handler.py`
+1. optional assembly for FASTQ via `src/gmlst/schemefree/assembly_engine.py`
+2. gene prediction via `src/gmlst/core/gene_predictor.py`
+3. clustering via `src/gmlst/schemefree/cluster_engine.py`
+4. allele hashing via `src/gmlst/schemefree/hasher.py`
+5. scheme import and export via `src/gmlst/schemefree/io_handler.py`
 
-This path is exposed from `gmlst/commands/typing.py` and does not depend on the provider cache model used by classic MLST and cgMLST typing.
+This path is exposed from `src/gmlst/commands/typing.py` and does not depend on the provider cache model used by classic MLST and cgMLST typing.
 
 ## End-to-end novel allele loop
 
@@ -95,10 +95,10 @@ gmlst typing tgmlst other.fna --load-scheme tgmlst_scheme.json --format json
 
 | Step | Module |
 | --- | --- |
-| Novel collection during typing | `gmlst/novel/service.py` |
-| Sequence and profile writers | `gmlst/novel/writer.py` |
-| Custom scheme creation | `gmlst/commands/scheme_custom.py` |
-| Gene prediction | `gmlst/core/gene_predictor.py` |
-| Clustering | `gmlst/schemefree/cluster_engine.py` |
-| Hashing | `gmlst/schemefree/hasher.py` |
-| tgmlst orchestration | `gmlst/schemefree/typing_engine.py` |
+| Novel collection during typing | `src/gmlst/novel/service.py` |
+| Sequence and profile writers | `src/gmlst/novel/writer.py` |
+| Custom scheme creation | `src/gmlst/commands/scheme_custom.py` |
+| Gene prediction | `src/gmlst/core/gene_predictor.py` |
+| Clustering | `src/gmlst/schemefree/cluster_engine.py` |
+| Hashing | `src/gmlst/schemefree/hasher.py` |
+| tgmlst orchestration | `src/gmlst/schemefree/typing_engine.py` |

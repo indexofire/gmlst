@@ -79,7 +79,7 @@ If you changed docs structure or internal docs rules:
 pixi run internal-docs-check
 ```
 
-If you changed the visual frontend in `gmlst/web/frontend/`:
+If you changed the visual frontend in `src/gmlst/web/frontend/`:
 
 ```bash
 pixi run visual-ui-build
@@ -120,7 +120,7 @@ pixi run pytest test/test_typing.py -q
 pixi run test                  # full suite before the PR
 
 git status
-git add gmlst/commands/typing.py test/test_typing.py
+git add src/gmlst/commands/typing.py test/test_typing.py
 git commit -m "fix: keep cgmlst FASTQ on kma backend"
 git push -u origin fix/minimap2-fastq-warning
 ```

@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import gmlst
 from gmlst.config_registry import CONFIG_REGISTRY
 
-_PKG = Path(__file__).resolve().parents[1] / "gmlst"
+_PKG = Path(gmlst.__file__).resolve().parent
 _VAR = re.compile(r"""["'](GMLST_[A-Z0-9_]+|ENTEROBASE_TOKEN)["']""")
 _EXCLUDED_FILES = {"config_registry.py"}
 # Read dynamically: bigsdb.py builds f"GMLST_{provider}_API_KEY".

@@ -25,7 +25,7 @@ The catalog groups schemes by exact `organism` string, and some organisms appear
 
 145 species (MLST scheme holders in the combined PubMLST + Pasteur + Enterobase + cgmlst.org catalog).
 
-The full species list is included in the bundled database file. See `gmlst/data/species_fingerprints.json.gz` (included in the package).
+The full species list is included in the bundled database file. See `src/gmlst/data/species_fingerprints.json.gz` (included in the package).
 
 ### Not Covered
 
@@ -51,7 +51,7 @@ Organisms without any MLST scheme in the catalog, including:
 | Location | Path | Purpose |
 |---|---|---|
 | User-built | `<cache>/species_fingerprints.json.gz` | Freshest data (via `update-fingerprints`) |
-| Bundled | `gmlst/data/species_fingerprints.json.gz` | Ships with package (~1 MB) |
+| Bundled | `src/gmlst/data/species_fingerprints.json.gz` | Ships with package (~1 MB) |
 | Format | zlib-compressed JSON | 80 MB raw → ~1 MB compressed |
 
 ## Lookup Order
@@ -59,7 +59,7 @@ Organisms without any MLST scheme in the catalog, including:
 When `typing` omits `-s`/`-n`:
 
 1. `<cache>/species_fingerprints.json.gz` (user-built)
-2. `gmlst/data/species_fingerprints.json.gz` (bundled)
+2. `src/gmlst/data/species_fingerprints.json.gz` (bundled)
 3. Interactive prompt to build now (TTY only, declines to exit 2)
 
 ## Regeneration

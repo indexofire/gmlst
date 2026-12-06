@@ -70,20 +70,20 @@ Issues = "https://github.com/indexofire/gmlst/issues"
 Changelog = "https://github.com/indexofire/gmlst/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
-packages = ["gmlst"]
+packages = ["src/gmlst"]
 package-data = { "gmlst" = ["data/catalogs/*.json", "data/*.json", "data/*.json.gz", "web/templates/**/*.html", "web/static/**/*"] }
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/gmlst",
+    "/src/gmlst",
     "/README.md",
     "/LICENSE",
     "/CHANGELOG.md",
 ]
-packages = ["gmlst"]
 
 
 [tool.ruff]
+src = ["src", "test"]
 line-length = 88
 target-version = "py312"
 
@@ -97,6 +97,7 @@ indent-style = "space"
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
+pythonpath = ["src"]
 addopts = "-v"
 
 [tool.coverage.run]

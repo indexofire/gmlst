@@ -37,8 +37,8 @@ tmp/
 build/
 *.whl
 *.tar.gz
-gmlst/web/frontend/node_modules/
-gmlst/web/frontend/.vite/
+src/gmlst/web/frontend/node_modules/
+src/gmlst/web/frontend/.vite/
 
 # Logs
 *.log

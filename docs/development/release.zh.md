@@ -8,7 +8,7 @@
 
 - `pixi.toml`，workspace 版本
 - `pyproject.toml`，Python 包版本
-- `gmlst/__init__.py`，运行时版本号，前提是当前发布流程使用这里
+- `src/gmlst/__init__.py`，运行时版本号，前提是当前发布流程使用这里
 - `CHANGELOG.md`，发布说明
 
 ### 常见发布清单
@@ -25,7 +25,7 @@
 ```bash
 pixi run check
 pixi run test
-git add pyproject.toml pixi.toml CHANGELOG.md gmlst/__init__.py
+git add pyproject.toml pixi.toml CHANGELOG.md src/gmlst/__init__.py
 git commit -m "chore: prepare release v0.1.0"
 git tag v0.1.0
 ```
@@ -36,7 +36,7 @@ git tag v0.1.0
 
 ```bash
 # 1. 在各处同步版本号
-grep -n "version" pyproject.toml pixi.toml gmlst/__init__.py
+grep -n "version" pyproject.toml pixi.toml src/gmlst/__init__.py
 
 # 2. 更新 CHANGELOG.md（[Unreleased] -> [x.y.z]）
 
@@ -46,7 +46,7 @@ pixi run test
 pixi run mkdocs build --strict
 
 # 4. 提交并打标签
-git add pyproject.toml pixi.toml gmlst/__init__.py CHANGELOG.md pixi.lock
+git add pyproject.toml pixi.toml src/gmlst/__init__.py CHANGELOG.md pixi.lock
 git commit -m "release: gmlst x.y.z"
 git tag vx.y.z
 git push origin main --tags

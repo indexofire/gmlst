@@ -7,7 +7,7 @@ Agent guidance for this repository. Read this before writing or editing any code
 ## Project Overview
 
 - **Language**: Python 3.12 (CLI tool with Flask web visualization)
-- **Frontend**: Vue 3 + Vite + D3 (in `gmlst/web/frontend/`)
+- **Frontend**: Vue 3 + Vite + D3 (in `src/gmlst/web/frontend/`)
 - **Package manager**: [pixi](https://pixi.sh) — manages environments, tasks, and dependencies via `pixi.toml`
 - **Linter + Formatter**: [ruff](https://docs.astral.sh/ruff/)
 - **Testing**: pytest (540+ tests in `test/`)
@@ -51,17 +51,17 @@ Check `pixi.toml` for the canonical task definitions — prefer `pixi run <task>
 ## Frontend Build
 
 ```bash
-# Build frontend assets (Vue + Vite → gmlst/web/static/visual/dist/)
+# Build frontend assets (Vue + Vite → src/gmlst/web/static/visual/dist/)
 pixi run visual-ui-build
 
 # Or directly
-npm --prefix gmlst/web/frontend run build
+npm --prefix src/gmlst/web/frontend run build
 
 # Frontend dev server
-npm --prefix gmlst/web/frontend run dev
+npm --prefix src/gmlst/web/frontend run dev
 ```
 
-Built assets are served by Flask from `gmlst/web/static/visual/dist/`.
+Built assets are served by Flask from `src/gmlst/web/static/visual/dist/`.
 
 ---
 
@@ -196,7 +196,7 @@ except Exception:
 
 ### File & Module Organization
 ```
-gmlst/
+src/gmlst/
 ├── __init__.py           # Public API exports only
 ├── __main__.py           # Entry point: calls main()
 ├── cli.py                # Click commands / argument parsing

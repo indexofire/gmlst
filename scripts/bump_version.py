@@ -8,7 +8,7 @@ Example:
     python scripts/bump_version.py 0.2.0
 
 Files updated:
-    - gmlst/__init__.py          (__version__)
+    - src/gmlst/__init__.py        (__version__)
     - pyproject.toml             (project.version)
     - pixi.toml                  (workspace.version)
     - recipes/gmlst/meta.yaml    ({% set version = "..." %})
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 FILES_WITH_VERSION: list[tuple[Path, str, str]] = [
     (
-        ROOT / "gmlst" / "__init__.py",
+        ROOT / "src" / "gmlst" / "__init__.py",
         r'__version__ = "[^"]+"',
         '__version__ = "{version}"',
     ),

@@ -6,18 +6,18 @@ How Click commands are registered, how `typing` dispatch works, and which polici
 
 ### Top-level command registration
 
-`gmlst/cli.py` registers four top-level groups:
+`src/gmlst/cli.py` registers four top-level groups:
 
 - `typing`
 - `scheme`
 - `utils`
 - `visual`
 
-`gmlst/__main__.py` makes the same entrypoint available through `python -m gmlst`.
+`src/gmlst/__main__.py` makes the same entrypoint available through `python -m gmlst`.
 
 ### Typing command dispatch
 
-Typing commands are implemented in `gmlst/commands/typing.py`. This module handles:
+Typing commands are implemented in `src/gmlst/commands/typing.py`. This module handles:
 
 - sample preparation
 - scheme type detection
@@ -26,20 +26,20 @@ Typing commands are implemented in `gmlst/commands/typing.py`. This module handl
 - streaming versus final output
 - optional novel allele/profile extraction
 
-`gmlst/commands/typing_runner.py` adds sample-level parallel execution. When `--max-workers` is used, it forces per-sample backend threads to `1` and fans work out across samples.
+`src/gmlst/commands/typing_runner.py` adds sample-level parallel execution. When `--max-workers` is used, it forces per-sample backend threads to `1` and fans work out across samples.
 
 ### Scheme command responsibilities
 
-`gmlst/commands/scheme.py` handles:
+`src/gmlst/commands/scheme.py` handles:
 
 - catalog listing and refresh
 - downloads and updates
-- blocked scheme filtering via `gmlst/commands/common.py`
+- blocked scheme filtering via `src/gmlst/commands/common.py`
 - local custom scheme creation and update under the `local` provider namespace
 
 ### FASTQ cgMLST policy at the command layer
 
-The command layer owns one important policy decision. For cgMLST runs with FASTQ input, the backend is KMA-first. If the user selects `minimap2`, `gmlst/commands/typing.py` detects FASTQ samples and switches to `kma`, then forces `cgmlst_mode=fast`.
+The command layer owns one important policy decision. For cgMLST runs with FASTQ input, the backend is KMA-first. If the user selects `minimap2`, `src/gmlst/commands/typing.py` detects FASTQ samples and switches to `kma`, then forces `cgmlst_mode=fast`.
 
 This keeps FASTQ cgMLST behavior explicit and avoids pretending that FASTA-only chew-style optimization branches apply to raw reads.
 

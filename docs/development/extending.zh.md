@@ -4,7 +4,7 @@
 
 ## 添加新的比对后端
 
-比对层使用 protocol 模式。入口定义在 `gmlst/aligners/base.py`。
+比对层使用 protocol 模式。入口定义在 `src/gmlst/aligners/base.py`。
 
 ### 这个协议要求什么
 
@@ -20,21 +20,21 @@
 
 ### 操作步骤
 
-1. 在 `gmlst/aligners/` 下新建模块，例如 `gmlst/aligners/mybackend.py`。
-2. 实现一个类，例如 `MyBackendAligner`，并满足 `gmlst/aligners/base.py` 中的 `Aligner` protocol。
+1. 在 `src/gmlst/aligners/` 下新建模块，例如 `src/gmlst/aligners/mybackend.py`。
+2. 实现一个类，例如 `MyBackendAligner`，并满足 `src/gmlst/aligners/base.py` 中的 `Aligner` protocol。
 3. 把命中结果归一化成 `AlleleMatch`。
 4. 返回完整的 `AlignmentResult`，包含 `sample_id`、`matches`、`failed_loci`、后端名和运行时间。
-5. 在 `gmlst/aligners/__init__.py` 的 `_REGISTRY` 中注册后端。
-6. 如果这个后端需要让 CLI 直接可选，确保它通过 `AVAILABLE_BACKENDS` 暴露出来。`gmlst/commands/typing.py` 和 `gmlst/commands/utils.py` 的 Click 选项会直接使用这个列表。
+5. 在 `src/gmlst/aligners/__init__.py` 的 `_REGISTRY` 中注册后端。
+6. 如果这个后端需要让 CLI 直接可选，确保它通过 `AVAILABLE_BACKENDS` 暴露出来。`src/gmlst/commands/typing.py` 和 `src/gmlst/commands/utils.py` 的 Click 选项会直接使用这个列表。
 7. 在 `test/` 下补测试。
 8. 如果用户可见行为发生变化，补文档。
 
 ### 可以参考的实现
 
-- `gmlst/aligners/blastn.py`
-- `gmlst/aligners/minimap2.py`
-- `gmlst/aligners/kma.py`
-- `gmlst/aligners/nucmer.py`
+- `src/gmlst/aligners/blastn.py`
+- `src/gmlst/aligners/minimap2.py`
+- `src/gmlst/aligners/kma.py`
+- `src/gmlst/aligners/nucmer.py`
 
 ### 提交 PR 前建议确认
 
@@ -46,7 +46,7 @@
 
 ## 添加新的数据提供方
 
-Provider 集成也采用类似的 protocol 风格。入口在 `gmlst/database/providers/base.py`。
+Provider 集成也采用类似的 protocol 风格。入口在 `src/gmlst/database/providers/base.py`。
 
 ### 这个协议要求什么
 
@@ -62,25 +62,25 @@ Provider 集成也采用类似的 protocol 风格。入口在 `gmlst/database/pr
 
 ### 操作步骤
 
-1. 新建 `gmlst/database/providers/<provider>.py`。
+1. 新建 `src/gmlst/database/providers/<provider>.py`。
 2. 实现一个 provider 类，满足 `Provider` protocol。
 3. 在 `list_schemes()` 中返回 `SchemeInfo` 列表。
 4. 在 `download_scheme()` 中把 allele FASTA 和 profile 文件下载到目标目录。
 5. 实现 `update_scheme()`，支持本地已有数据刷新。
-6. 在 `gmlst/database/providers/__init__.py` 中注册 provider。
+6. 在 `src/gmlst/database/providers/__init__.py` 中注册 provider。
 7. 用 `gmlst scheme list`、`gmlst scheme download`、`gmlst scheme update` 验证整个流程。
 8. 添加测试。
 9. 更新文档。
 
 ### 重要的缓存和命名规则
 
-不要绕过 `gmlst/database/cache.py` 中的 catalog 命名逻辑。`DatabaseCache.save_catalog()` 会先在 provider 内部做命名归一化，再确保跨 provider 全局唯一。如果你新增 provider，应复用现有 cache 层，而不是自己直接定最终 `scheme_name`。
+不要绕过 `src/gmlst/database/cache.py` 中的 catalog 命名逻辑。`DatabaseCache.save_catalog()` 会先在 provider 内部做命名归一化，再确保跨 provider 全局唯一。如果你新增 provider，应复用现有 cache 层，而不是自己直接定最终 `scheme_name`。
 
 ### 可以参考的实现
 
-- `gmlst/database/providers/bigsdb.py`
-- `gmlst/database/providers/enterobase.py`
-- `gmlst/database/providers/cgmlst.py`
+- `src/gmlst/database/providers/bigsdb.py`
+- `src/gmlst/database/providers/enterobase.py`
+- `src/gmlst/database/providers/cgmlst.py`
 
 ### 建议手动检查的命令
 
@@ -98,12 +98,12 @@ pixi run gmlst scheme update -s saureus_1
 
 ### 当前顶层命令组
 
-- `typing`，定义在 `gmlst/commands/typing.py`
-- `scheme`，定义在 `gmlst/commands/scheme.py`
-- `utils`，定义在 `gmlst/commands/utils.py`
-- `visual`，定义在 `gmlst/visual/cli.py`
+- `typing`，定义在 `src/gmlst/commands/typing.py`
+- `scheme`，定义在 `src/gmlst/commands/scheme.py`
+- `utils`，定义在 `src/gmlst/commands/utils.py`
+- `visual`，定义在 `src/gmlst/visual/cli.py`
 
-这些 group 都在 `gmlst/cli.py` 注册。
+这些 group 都在 `src/gmlst/cli.py` 注册。
 
 ### 操作步骤
 
@@ -126,7 +126,7 @@ pixi run gmlst scheme update -s saureus_1
 [ ] 类满足 Aligner 协议（name、supports_fastq、check_dependencies、index、align）
 [ ] 原生输出标准化为 AlleleMatch（identity 为百分比，coverage 为 0-1）
 [ ] 无命中的 locus 填入 AlignmentResult.failed_loci
-[ ] 在 gmlst/aligners/__init__.py 中注册
+[ ] 在 src/gmlst/aligners/__init__.py 中注册
 [ ] 通过 AVAILABLE_BACKENDS 暴露给 CLI 选项
 [ ] 使用小型 allele 集合的单元测试
 ```
@@ -138,7 +138,7 @@ pixi run gmlst scheme update -s saureus_1
 [ ] list_schemes() 返回 SchemeInfo 对象
 [ ] download_scheme() 写入 <locus>.tfa、profile 表与 .meta.json
 [ ] 内容变化时 update_scheme() 返回 True
-[ ] 在 gmlst/database/providers/__init__.py 中注册
+[ ] 在 src/gmlst/database/providers/__init__.py 中注册
 [ ] 不自行分配最终名称（交给 DatabaseCache）
 [ ] 手动验证：scheme list / download / update
 ```
