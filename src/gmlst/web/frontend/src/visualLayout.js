@@ -207,24 +207,26 @@ export function aggregateGraph(nodes, edges) {
   }
 
   const aggNodes = [];
-  let groupId = 0;
   for (const members of groupByKey.values()) {
     const first = members[0];
     const label =
       members.length === 1
         ? first.label
         : `${first.label} (+${members.length - 1})`;
+    // Keep the representative id and carry its fields (cluster_id, meta,
+    // profile_key, ...). Renumbering to 0..n-1 broke cluster filters and
+    // every dataset-keyed override (colours, hide, table selection).
     const aggNode = {
-      id: groupId,
+      ...first,
+      id: first.id,
       label,
       meta: first.meta || {},
       member_count: members.length,
     };
     aggNodes.push(aggNode);
     for (const member of members) {
-      nodeToGroup.set(member.id, groupId);
+      nodeToGroup.set(member.id, first.id);
     }
-    groupId += 1;
   }
 
   const edgeMap = new Map();

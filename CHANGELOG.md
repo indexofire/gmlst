@@ -16,6 +16,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as exact full-length matches. A backend skips when its binaries are missing. Verified
   against gseek 0.10.3 and 0.10.6.
 
+### Fixed
+
+- **Packed MST correctness.** Distance is `0.01 × loci` (not a full
+  distance) when two profiles share no comparable locus, matching the
+  string path. eBURST histograms now mirror the reference exactly below
+  the 32-bin cap (distance `d` → bin `d+1`, truncation, diagonal
+  excluded) and fold longer distances into the last bin instead of
+  dropping them; this changes tie-breaking and topology for the better
+  on cgMLST data. Above the locus-list cutoff the 20 longest edges keep
+  their locus names so CLI summaries and Compare remain useful.
+- **Fast parser parity.** Uses `csv.reader`, so quoted delimiters and
+  embedded newlines work; blank lines no longer disable metadata
+  auto-detection; a single free-text column is kept as a locus exactly
+  like the string path; ragged rows are tolerated. `profile_scale`
+  ignores blank lines and metadata columns, so guards no longer
+  over-count. Non-classic methods reject oversized cell counts before
+  parsing (edmonds 1M, v2 2M cells) and the pre-parse node guard respects
+  `aggregate_profiles=True`.
+- **Locus diff at large sizes.** `/api/locus-diff` and the CLI stream the
+  table and keep only the two requested profiles, and accept the 50M-cell
+  MST limit instead of the 2M payload limit.
+- **Graph layout.** Leaf angles no longer map the last leaf onto the
+  first; GrapeTree children fan relative to their parent (planar on the
+  demo trees, 0 crossings); radial root edges use the child angle instead
+  of `atan2(0,0)`; zero-weight chains and separate components get a
+  radial floor/offset instead of collapsing onto the centre; the view is
+  fitted after a rebuild/session restore rather than against the previous
+  bounds.
+- **Graph state.** A new dataset clears collapse/hide/custom colours/
+  legend/search/selection state; Reset session clears tables and cached
+  layouts; sessions keep the MST when the last view was matrix/heatmap,
+  restore hidden nodes/custom colours and the new view scales, labels and
+  branch-mode options; restoring a session applies its theme.
+- **Graph UI details.** Search highlights the displayed label field (not
+  just the sample ID); auto-hidden labels re-enable on smaller graphs and
+  the edge-label toggle rebuilds labels; aggregate nodes keep their
+  representative id and `cluster_id` (cluster filtering no longer blanks
+  the graph) and null edges are filtered before cluster access; fit
+  accounts for label width; legend hover uses the actual node classes;
+  heatmap exports include all rows/loci rather than the display subset;
+  pie filtering is O(V); edge-label collision detection is skipped above
+  1500 nodes; node-size/drag redraws are coalesced; sortable headers are
+  keyboard accessible.
+
 ## [0.6.3] - 2026-11-19
 
 ### Added

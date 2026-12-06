@@ -38,7 +38,6 @@ import {
   getDescendants,
   graphBounds,
   grapetreeGap,
-  greedyRadialLayout,
   LAYOUT_CENTER_X,
   LAYOUT_CENTER_Y,
   LAYOUT_MAX_RADIUS,
@@ -707,6 +706,14 @@ export default {
     window.addEventListener("beforeunload", this._beforeUnload);
   },
   beforeUnmount() {
+    if (this._redrawRaf) {
+      cancelAnimationFrame(this._redrawRaf);
+      this._redrawRaf = null;
+    }
+    if (this._debounceTimer) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
     this.detachCanvasListeners();
     window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("mouseup", this.onMouseUp);
@@ -878,12 +885,16 @@ export default {
         (e) => idSet.has(String(e.source)) && idSet.has(String(e.target)),
       );
       const nodeMap = new Map(nodes.map((n) => [String(n.id), n]));
-      return relevant.map((e) => ({
-        a: nodeMap.get(String(e.source))?.label || "?",
-        b: nodeMap.get(String(e.target))?.label || "?",
-        weight: e.weight,
-        loci: (e.mismatch_loci || []).join(", "),
-      }));
+      return relevant.map((e) => {
+        const loci = (e.mismatch_loci || []).join(", ");
+        const count = Number(e.mismatch_count ?? (e.mismatch_loci || []).length);
+        return {
+          a: nodeMap.get(String(e.source))?.label || "?",
+          b: nodeMap.get(String(e.target))?.label || "?",
+          weight: e.weight,
+          loci: loci || (count > 0 ? "omitted for large trees — use Compare loci" : ""),
+        };
+      });
     },
     shapeIndexFor(value) {
       const str = String(value);
@@ -1370,11 +1381,14 @@ export default {
       // Use the drawn node bounds instead of graphGroup.getBBox(): measuring
       // a 600-node MST with hundreds of text labels takes ~6s in Chromium.
       const bounds = this._graphBounds;
+      const rightPad = this.showNodeLabels
+        ? Math.max(12, Number(this._graphLabelWidth) || 0)
+        : 12;
       const bbox = bounds
         ? {
             x: bounds.minX - 12,
             y: bounds.minY - 12,
-            width: bounds.maxX - bounds.minX + 24,
+            width: bounds.maxX - bounds.minX + 12 + rightPad,
             height: bounds.maxY - bounds.minY + 24,
           }
         : this.graphGroup.getBBox();
@@ -1476,7 +1490,7 @@ export default {
       svg.querySelectorAll(".legend-hover-ring-dynamic").forEach((el) => el.remove());
       const value = this.hoveredLegendValue;
       if (!value || !this.colorBy) return;
-      const groups = svg.querySelectorAll(".node-group, .pie-node-group");
+      const groups = svg.querySelectorAll(".node, .pie-node");
       for (const g of groups) {
         const legendVal = g.getAttribute("data-legend-value");
         const dimmed = g.getAttribute("data-dimmed") === "1";
@@ -1495,14 +1509,9 @@ export default {
       }
     },
     toggleEdgeLabels() {
-      const svg = this.$refs.svg;
-      if (!svg) return;
-      const labels = svg.querySelectorAll(".edge-label");
-      labels.forEach((el) => {
-        el.style.display = this.showEdgeLabels && el.getAttribute("data-overlap-hidden") !== "1"
-          ? ""
-          : "none";
-      });
+      // Labels may never have been built (auto-hidden large graphs), so a
+      // show/hide pass is not enough: redraw when the flag changes.
+      this.redrawFromLastData();
     },
     applySuggestedColor(field) {
       this.colorBy = field;
@@ -1665,11 +1674,18 @@ export default {
       if (this.edgeLengthModeAuto && this.graphSource) {
         this.edgeLengthMode = this._autoEdgeLengthMode(this.graphSource);
       }
-      this.fitView();
+      if (this.theme && this.theme !== "auto") {
+        document.documentElement.setAttribute("data-theme", this.theme);
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+      }
       if (this.lastData) {
         this.$nextTick(() => {
           this.redrawFromLastData();
+          this.$nextTick(() => this.fitView());
         });
+      } else {
+        this.clearSvg();
       }
     },
     _drawScaleBar(svg) {
@@ -1899,6 +1915,7 @@ export default {
 
       const parent = new Map();
       const depth = new Map();
+      const hop = new Map();
       const componentByNode = new Map();
       const children = new Map(nodes.map((node) => [node.id, []]));
       const componentRoots = [];
@@ -1938,6 +1955,7 @@ export default {
         const queue = [startId];
         parent.set(startId, -1);
         depth.set(startId, 0);
+        hop.set(startId, 0);
         componentByNode.set(startId, componentIndex);
         while (queue.length) {
           const current = queue.shift();
@@ -1952,6 +1970,7 @@ export default {
               next.id,
               (depth.get(current) || 0) + unitFor(next.weight),
             );
+            hop.set(next.id, (hop.get(current) || 0) + 1);
             componentByNode.set(next.id, componentIndex);
             children.get(current)?.push(next.id);
             queue.push(next.id);
@@ -2050,9 +2069,9 @@ export default {
         // *relative to its parent* at `radius(parent) + radius(child) +
         // gap(weight)`, so every edge of the same allele distance has the
         // same outline-to-outline length regardless of where it points.
-        // Directions follow the tidy-tree leaf order, which spreads leaves
-        // across the full circle instead of packing them into a narrow
-        // wedge.
+        // Children fan out around the parent's incoming direction, with the
+        // angular space split by subtree leaf counts (planar by construction
+        // for the demo trees).
         const nodeRadiusById = new Map(
           nodes.map((node) => [
             node.id,
@@ -2061,23 +2080,8 @@ export default {
               this._autoNodeScale,
           ]),
         );
-        // Gap between the two node outlines; the slider is a linear
-        // multiplier on the 500-unit link scale.
         const gapScale = Math.max(0.2, Number(this.edgeLengthScale) / 50);
         const gapOf = (weight) => unitFor(weight) * gapScale;
-        d3.tree().nodeSize([58, 1]).separation(separation)(hierarchy);
-        const tidyNodes = hierarchy
-          .descendants()
-          .filter((item) => item.data.id !== "__root__");
-        const tidyXs = tidyNodes.map((item) => item.x);
-        const minTidyX = Math.min(...tidyXs);
-        const spanTidyX = Math.max(...tidyXs) - minTidyX || 1;
-        const tidyAngle = new Map(
-          tidyNodes.map((item) => [
-            item.data.id,
-            ((item.x - minTidyX) / spanTidyX) * 2 * Math.PI - Math.PI / 2,
-          ]),
-        );
         const graphPositions = new Map();
         const edgeDistance = (parentItem, childId) => {
           const parentRadius = nodeRadiusById.get(parentItem.data.id) ?? 0;
@@ -2089,22 +2093,69 @@ export default {
           );
         };
 
+        const leafCount = new Map();
+        const countStack = [[hierarchy, false]];
+        while (countStack.length > 0) {
+          const frame = countStack[countStack.length - 1];
+          const [item, expanded] = frame;
+          const kids = item.children || [];
+          if (!expanded && kids.length > 0) {
+            frame[1] = true;
+            for (const kid of kids) {
+              countStack.push([kid, false]);
+            }
+            continue;
+          }
+          let leaves = 0;
+          for (const kid of kids) {
+            leaves += leafCount.get(kid.data.id) || 1;
+          }
+          leafCount.set(item.data.id, leaves || 1);
+          countStack.pop();
+        }
+
         const placeTree = (rootItem, rootOrigin) => {
           graphPositions.set(rootItem.data.id, rootOrigin);
-          const pending = [[rootItem, rootOrigin]];
+          const pending = [[rootItem, rootOrigin, 0, Math.PI, true]];
           while (pending.length > 0) {
-            const [item, origin] = pending.pop();
-            for (const kid of item.children || []) {
+            const [item, origin, direction, halfWidth, isRoot] =
+              pending.pop();
+            const kids = item.children || [];
+            if (kids.length === 0) {
+              continue;
+            }
+            const weights = kids.map(
+              (kid) => leafCount.get(kid.data.id) || 1,
+            );
+            const total = weights.reduce((sum, value) => sum + value, 0) || 1;
+            let consumed = 0;
+            kids.forEach((kid, index) => {
+              const share = weights[index] / total;
+              const offsetAngle =
+                -halfWidth + 2 * halfWidth * (consumed + share / 2);
+              consumed += share;
+              const childDirection = isRoot
+                ? offsetAngle
+                : direction + offsetAngle;
               const childId = kid.data.id;
-              const direction = tidyAngle.get(childId) ?? 0;
               const distance = edgeDistance(item, childId);
               const childOrigin = [
-                origin[0] + Math.cos(direction) * distance,
-                origin[1] + Math.sin(direction) * distance,
+                origin[0] + Math.cos(childDirection) * distance,
+                origin[1] + Math.sin(childDirection) * distance,
               ];
               graphPositions.set(childId, childOrigin);
-              pending.push([kid, childOrigin]);
-            }
+              const childHalfWidth =
+                kids.length === 1
+                  ? halfWidth
+                  : Math.max(0.05, share * halfWidth);
+              pending.push([
+                kid,
+                childOrigin,
+                childDirection,
+                childHalfWidth,
+                false,
+              ]);
+            });
           }
         };
 
@@ -2146,21 +2197,39 @@ export default {
         ...radialDescendants.map((node) => depth.get(node.data.id) || 0),
         1,
       );
+      const radialMaxHop = Math.max(
+        ...radialDescendants.map((node) => hop.get(node.data.id) || 0),
+        1,
+      );
+      const radialComponentCount = componentRoots.length;
+      const radialOffset = (componentIndex) =>
+        radialComponentCount > 1
+          ? (componentIndex - (radialComponentCount - 1) / 2) *
+            LAYOUT_MAX_RADIUS *
+            2.2 *
+            layoutScale
+          : 0;
       this._edgeUnitPx =
         (LAYOUT_MAX_RADIUS * layoutScale) / radialMaxDepth;
       const radialXs = radialDescendants.map((node) => node.x);
       const radialMinX = Math.min(...radialXs);
-      const radialSpanX = Math.max(...radialXs) - radialMinX || 1;
+      // +1 keeps the last leaf strictly inside the circle instead of
+      // landing on the first leaf's angle (2π).
+      const radialSpanX = Math.max(...radialXs) - radialMinX + 1;
       const radialPositions = new Map();
       radialDescendants.forEach((node) => {
+        const id = node.data.id;
         const angle =
           ((node.x - radialMinX) / radialSpanX) * 2 * Math.PI - Math.PI / 2;
+        const weighted = (depth.get(id) || 0) / radialMaxDepth;
+        // A tiny per-hop floor keeps zero-weight chains and isolated
+        // components from collapsing onto the exact centre.
+        const hopFloor = 0.04 * ((hop.get(id) || 0) / radialMaxHop);
         const radius =
-          ((depth.get(node.data.id) || 0) / radialMaxDepth) *
-          LAYOUT_MAX_RADIUS *
-          layoutScale;
-        radialPositions.set(node.data.id, [
-          LAYOUT_CENTER_X + radius * Math.cos(angle),
+          Math.max(weighted, hopFloor) * LAYOUT_MAX_RADIUS * layoutScale;
+        const component = componentByNode.get(id) || 0;
+        radialPositions.set(id, [
+          LAYOUT_CENTER_X + radialOffset(component) + radius * Math.cos(angle),
           LAYOUT_CENTER_Y + radius * Math.sin(angle),
         ]);
       });
@@ -2336,13 +2405,18 @@ export default {
               ? layoutData.componentByNode.get(this.inspectedItem.nodeId) ===
                 layoutData.componentByNode.get(node.id)
               : true;
-          const nodeLabel = String(node.label || "");
+          const rawLabel = String(node.label || "").toLowerCase();
+          const shownLabel = String(this.nodeLabelText(node) || "").toLowerCase();
+          const labelMatches =
+            rawLabel.includes(searchQuery) || shownLabel.includes(searchQuery);
           const legendValue = colorValueForNode(node, this.colorBy);
           const legendSelect = this._legendSelectValue
             ? legendValue === this._legendSelectValue
             : true;
-          const searchMatch = (hasSearch ? nodeLabel.toLowerCase().includes(searchQuery) : true) && legendSelect;
-          const searchDimmed = (hasSearch ? !nodeLabel.toLowerCase().includes(searchQuery) : false) || (this._legendSelectValue ? legendValue !== this._legendSelectValue : false);
+          const searchMatch = (hasSearch ? labelMatches : true) && legendSelect;
+          const searchDimmed =
+            (hasSearch ? !labelMatches : false) ||
+            (this._legendSelectValue ? legendValue !== this._legendSelectValue : false);
           const legendDimmed = hiddenValues.size > 0 && this.colorBy
             ? hiddenValues.has(legendValue)
             : false;
@@ -2399,13 +2473,13 @@ export default {
             legendDimmed: Boolean(sourceNode.legendDimmed || targetNode.legendDimmed),
           };
         })
+        .filter(Boolean)
         .filter(
           (edge) =>
             !this.clusterFilter ||
             (String(edge.sourceClusterId) === String(this.clusterFilter) &&
               String(edge.targetClusterId) === String(this.clusterFilter)),
-        )
-        .filter(Boolean);
+        );
       const edgeWeightGraph = this.filterRenderedGraph(renderedNodes, renderedEdges, layoutData);
       const weightExtent = d3.extent(edgeWeightGraph.edges, (edge) => Number(edge.weight) || 0);
       const minEdgeWeight = weightExtent[0] ?? 0;
@@ -2607,6 +2681,8 @@ export default {
         selectedNode,
         highlightedEdgeKeys,
         parentMap: layoutData.parent,
+        componentByNode: layoutData.componentByNode,
+        componentCount: layoutData.componentCount,
         edgeShade,
         edgeWeightSpan,
         minEdgeWeight,
@@ -2774,39 +2850,93 @@ export default {
         // (straight chords mix in the tangential displacement, which made
         // 1-allele and 500-allele branches look alike); the circular arc is
         // layout scaffolding drawn thin and muted.
-        const centre = { x: LAYOUT_CENTER_X, y: LAYOUT_CENTER_Y };
-        const polar = (point) => ({
-          angle: Math.atan2(point[1] - centre.y, point[0] - centre.x),
-          radius: Math.hypot(point[0] - centre.x, point[1] - centre.y),
+        const radialScale = Math.max(
+          0.2,
+          Number(this.edgeLengthScale) / 50,
+        );
+        const componentCount = context.componentCount || 1;
+        const componentByNode = context.componentByNode || new Map();
+        const componentOffset = (component) =>
+          componentCount > 1
+            ? (component - (componentCount - 1) / 2) *
+              LAYOUT_MAX_RADIUS *
+              2.2 *
+              radialScale
+            : 0;
+        const componentOf = (id) => componentByNode.get(id) || 0;
+        const centreFor = (component) => ({
+          x: LAYOUT_CENTER_X + componentOffset(component),
+          y: LAYOUT_CENTER_Y,
         });
-        const toXY = (angle, radius) => [
-          centre.x + radius * Math.cos(angle),
-          centre.y + radius * Math.sin(angle),
-        ];
         const parentMap = context.parentMap || new Map();
         const orientedRadial = finalGraph.edges.map((edge) => {
+          const sourceComponent = componentOf(edge.source);
+          const targetComponent = componentOf(edge.target);
+          if (sourceComponent !== targetComponent) {
+            return { edge, straight: true, delta: 0 };
+          }
+          const centre = centreFor(sourceComponent);
+          const polar = (point) => ({
+            angle: Math.atan2(point[1] - centre.y, point[0] - centre.x),
+            radius: Math.hypot(point[0] - centre.x, point[1] - centre.y),
+          });
+          const toXY = (angle, radius) => [
+            centre.x + radius * Math.cos(angle),
+            centre.y + radius * Math.sin(angle),
+          ];
           const forward = parentMap.get(edge.target) === edge.source;
-          const parentPolar = polar(forward ? edge.sourcePoint : edge.targetPoint);
-          const childPolar = polar(forward ? edge.targetPoint : edge.sourcePoint);
+          const parentPolar = polar(
+            forward ? edge.sourcePoint : edge.targetPoint,
+          );
+          const childPolar = polar(
+            forward ? edge.targetPoint : edge.sourcePoint,
+          );
+          // The root sits at radius 0, where atan2(0, 0) is meaningless:
+          // orient its branch along the child's angle instead.
+          const parentAngle =
+            parentPolar.radius < 1e-6
+              ? childPolar.angle
+              : parentPolar.angle;
           const delta = Math.atan2(
-            Math.sin(childPolar.angle - parentPolar.angle),
-            Math.cos(childPolar.angle - parentPolar.angle),
+            Math.sin(childPolar.angle - parentAngle),
+            Math.cos(childPolar.angle - parentAngle),
           );
           return {
             edge,
             parentPolar,
             childPolar,
+            parentAngle,
             delta,
-            radialFrom: toXY(parentPolar.angle, parentPolar.radius),
-            radialTo: toXY(parentPolar.angle, childPolar.radius),
-            arcFrom: toXY(parentPolar.angle, childPolar.radius),
+            radialFrom: toXY(parentAngle, parentPolar.radius),
+            radialTo: toXY(parentAngle, childPolar.radius),
+            arcFrom: toXY(parentAngle, childPolar.radius),
             arcTo: toXY(childPolar.angle, childPolar.radius),
           };
         });
 
         edgeGroup
+          .selectAll("line.edge-cross-component")
+          .data(orientedRadial.filter((item) => item.straight))
+          .enter()
+          .append("line")
+          .attr("class", "edge-cross-component")
+          .attr("x1", (item) => item.edge.sourcePoint[0])
+          .attr("y1", (item) => item.edge.sourcePoint[1])
+          .attr("x2", (item) => item.edge.targetPoint[0])
+          .attr("y2", (item) => item.edge.targetPoint[1])
+          .attr("stroke", gtheme.edgeWeak)
+          .attr("stroke-width", 0.8)
+          .attr("stroke-dasharray", "3 4")
+          .attr("stroke-opacity", 0.6)
+          .style("pointer-events", "none");
+
+        edgeGroup
           .selectAll("path.edge-arc")
-          .data(orientedRadial.filter((item) => Math.abs(item.delta) > 1e-4))
+          .data(
+            orientedRadial.filter(
+              (item) => !item.straight && Math.abs(item.delta) > 1e-4,
+            ),
+          )
           .enter()
           .append("path")
           .attr("class", "edge-arc")
@@ -2825,7 +2955,9 @@ export default {
           .selectAll("path.edge-branch-radial")
           .data(
             orientedRadial.filter(
-              (item) => item.childPolar.radius - item.parentPolar.radius > 0.5,
+              (item) =>
+                !item.straight &&
+                item.childPolar.radius - item.parentPolar.radius > 0.5,
             ),
           )
           .enter()
@@ -2880,7 +3012,27 @@ export default {
             const y = (parentPoint[1] + childPoint[1]) / 2;
             return `translate(${x}, ${y - 8})`;
           }
-          const centreX = LAYOUT_CENTER_X;
+          const componentByNode = context.componentByNode || new Map();
+          const componentCount = context.componentCount || 1;
+          const sourceComponent = componentByNode.get(edge.source) || 0;
+          const targetComponent = componentByNode.get(edge.target) || 0;
+          if (sourceComponent !== targetComponent) {
+            const x = (parentPoint[0] + childPoint[0]) / 2;
+            const y = (parentPoint[1] + childPoint[1]) / 2;
+            return `translate(${x}, ${y - 8})`;
+          }
+          const radialScale = Math.max(
+            0.2,
+            Number(this.edgeLengthScale) / 50,
+          );
+          const offset =
+            componentCount > 1
+              ? (sourceComponent - (componentCount - 1) / 2) *
+                LAYOUT_MAX_RADIUS *
+                2.2 *
+                radialScale
+              : 0;
+          const centreX = LAYOUT_CENTER_X + offset;
           const centreY = LAYOUT_CENTER_Y;
           const parentRadius = Math.hypot(
             parentPoint[0] - centreX,
@@ -2891,10 +3043,11 @@ export default {
             childPoint[1] - centreY,
           );
           const midRadius = (parentRadius + childRadius) / 2;
-          const angle = Math.atan2(
-            parentPoint[1] - centreY,
-            parentPoint[0] - centreX,
-          );
+          // Root edges start at the centre; their label follows the child.
+          const angle =
+            parentRadius < 1e-6
+              ? Math.atan2(childPoint[1] - centreY, childPoint[0] - centreX)
+              : Math.atan2(parentPoint[1] - centreY, parentPoint[0] - centreX);
           const x = centreX + midRadius * Math.cos(angle);
           const y = centreY + midRadius * Math.sin(angle);
           return `translate(${x}, ${y - 8})`;
@@ -2935,6 +3088,11 @@ export default {
         .attr("text-anchor", "middle")
         .text((edge) => edge.weight);
       edgeLabelGroup.attr("data-overlap-hidden", (edge) => {
+        // Collision detection is O(edges x nodes); skip it on large graphs
+        // and let the user zoom instead of freezing the redraw.
+        if (finalGraph.nodes.length > 1500) {
+          return "0";
+        }
         const labelX = edge.midX;
         const labelY = edge.midY;
         for (const node of finalGraph.nodes) {
@@ -3033,7 +3191,8 @@ export default {
         const breakdown = n.meta_breakdown?.[this.colorBy];
         return breakdown && Object.keys(breakdown).length > 1;
       });
-      const circleNodes = finalGraph.nodes.filter((n) => !pieNodes.includes(n));
+      const pieSet = new Set(pieNodes);
+      const circleNodes = finalGraph.nodes.filter((n) => !pieSet.has(n));
       const createNodeGroups = (selection, baseClass, useSelectedFilter = false) => {
         const groups = selection
           .enter()
@@ -3294,7 +3453,7 @@ export default {
                 }
               }
               this.nodePositionOverrides = overrides;
-              this.redrawFromLastData();
+              this.scheduleRedraw();
             }),
         );
     },
@@ -3307,6 +3466,16 @@ export default {
       this._syncGraphState(prepared);
       const { finalGraph } = prepared;
       this._graphBounds = graphBounds(finalGraph.nodes);
+      this._graphLabelWidth = this.showNodeLabels
+        ? finalGraph.nodes.reduce(
+            (widest, node) =>
+              Math.max(
+                widest,
+                String(this.nodeLabelText(node) || "").length * 7 + 16,
+              ),
+            0,
+          )
+        : 0;
       const { svg, graph, ...scaffold } = this._createGraphScaffold();
       const context = this._buildRenderContext(prepared, scaffold);
       this._renderEdgeGroup(graph, finalGraph, context);
@@ -3350,6 +3519,16 @@ export default {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = setTimeout(() => this.redrawFromLastData(), 50);
     },
+    scheduleRedraw() {
+      // Coalesce high-frequency drag/slider events into one redraw per frame.
+      if (this._redrawRaf) {
+        return;
+      }
+      this._redrawRaf = requestAnimationFrame(() => {
+        this._redrawRaf = null;
+        this.redrawFromLastData();
+      });
+    },
     _resetViewState(data, view) {
       this.analysisView = view;
       this.lastData = data;
@@ -3364,6 +3543,33 @@ export default {
       this.compareRightLabel = "";
       this.locusDiff = null;
       this.suggestedColorFields = data.suggested_color_fields || [];
+      // Node ids and category values are dataset-specific: never carry
+      // collapse/hide/colour/search state across a new result.
+      this.manualRootId = null;
+      this.nodePositionOverrides = {};
+      this.collapsedNodes = {};
+      this._hiddenNodeIds = {};
+      this._customNodeColors = {};
+      this.hiddenLegendValues = {};
+      this._legendSelectValue = "";
+      this.hoveredLegendValue = null;
+      this.nodeSearchQuery = "";
+      this.nodeSearchActive = false;
+      this.multiSelectedNodeIds = [];
+      this.inspectedItem = null;
+      this.showComparePanel = false;
+      this.timelineField = "";
+      this.timelineValue = 0;
+      if (
+        this.nodeLabelField &&
+        this.nodeLabelField !== "cluster_id" &&
+        !this.metadataFields.includes(this.nodeLabelField)
+      ) {
+        this.nodeLabelField = "";
+      }
+      if (this.shapeBy && !this.metadataFields.includes(this.shapeBy)) {
+        this.shapeBy = "";
+      }
       if (
         this.colorBy &&
         this.colorBy !== "cluster_id" &&
@@ -3392,20 +3598,26 @@ export default {
         if (this.edgeLengthModeAuto) {
           this.edgeLengthMode = this._autoEdgeLengthMode(data);
         }
-        this.manualRootId = null;
-        this.nodePositionOverrides = {};
         if ((data.nodes || []).length > 1500) {
           // Thousands of SVG text labels are unreadable and slow; keep the
           // graph responsive and let the user opt back in.
+          if (this.showNodeLabels || this.showEdgeLabels) {
+            this._autoLabelsDisabled = true;
+          }
           this.showNodeLabels = false;
           this.showEdgeLabels = false;
+        } else if (this._autoLabelsDisabled) {
+          this.showNodeLabels = true;
+          this.showEdgeLabels = true;
+          this._autoLabelsDisabled = false;
         }
         this.clusterSummary = data.cluster_summary || [];
         this.heatmapLocusQuery = "";
         this.edgeWeightThreshold = this.maxWeight ? Number(this.maxWeight) : 0;
-        this.fitView();
         await this.$nextTick();
         this.redrawFromLastData();
+        await this.$nextTick();
+        this.fitView();
         this.buildError = "";
         this.setStatus(
           "ok",
@@ -3503,6 +3715,29 @@ export default {
       this.compareResultRows = [];
       this.compareStatusFilter = "";
       this.clusterSummary = [];
+      this.tableRows = [];
+      this.metadataFields = [];
+      this.suggestedColorFields = [];
+      this.currentLayout = null;
+      this.currentRenderedGraph = null;
+      this.currentEdgeWeightGraph = null;
+      this.currentCollapseSourceGraph = null;
+      this.legendItems = [];
+      this.collapsedNodes = {};
+      this._hiddenNodeIds = {};
+      this._customNodeColors = {};
+      this.hiddenLegendValues = {};
+      this._legendSelectValue = "";
+      this.hoveredLegendValue = null;
+      this.nodeSearchQuery = "";
+      this.nodeSearchActive = false;
+      this.multiSelectedNodeIds = [];
+      this.inspectedItem = null;
+      this.showComparePanel = false;
+      this.manualRootId = null;
+      this.nodePositionOverrides = {};
+      this.timelineField = "";
+      this.timelineValue = 0;
       this.buildError = "";
       this.analysisView = "graph";
       this.statsLine = "";
@@ -3866,8 +4101,13 @@ export default {
       this.compareRightLabel = next.right;
     },
     exportHeatmapTsv() {
-      const lociView = this.filteredHeatmapLociView;
-      const labels = this.filteredHeatmapView.labels;
+      const base = this.filteredHeatmapBaseView;
+      const lociView = filterAlleleHeatmapLoci(
+        base.loci,
+        base.cells,
+        this.heatmapLocusQuery,
+      );
+      const labels = base.labels;
       if (!labels.length || !lociView.loci.length) {
         this.setStatus("error", "Build or filter an allele heatmap before exporting TSV");
         return;
@@ -3878,8 +4118,13 @@ export default {
       this.setStatus("ok", "Heatmap TSV exported");
     },
     exportHeatmapJson() {
-      const lociView = this.filteredHeatmapLociView;
-      const labels = this.filteredHeatmapView.labels;
+      const base = this.filteredHeatmapBaseView;
+      const lociView = filterAlleleHeatmapLoci(
+        base.loci,
+        base.cells,
+        this.heatmapLocusQuery,
+      );
+      const labels = base.labels;
       if (!labels.length || !lociView.loci.length) {
         this.setStatus("error", "Build or filter an allele heatmap before exporting JSON");
         return;
@@ -4266,7 +4511,7 @@ export default {
                   max="2"
                   step="0.1"
                   v-model.number="nodeScale"
-                  @input="redrawFromLastData"
+                  @input="debouncedRedraw"
                 />
               </template>
 
@@ -4655,12 +4900,16 @@ export default {
                     :key="column.key"
                     class="sortable"
                     :class="{ sorted: tableSortKey === column.key }"
+                    tabindex="0"
+                    role="button"
                     :aria-sort="
                       tableSortKey === column.key
                         ? (tableSortDirection === 'asc' ? 'ascending' : 'descending')
                         : 'none'
                     "
                     @click="toggleTableSort(column.key)"
+                    @keydown.enter="toggleTableSort(column.key)"
+                    @keydown.space.prevent="toggleTableSort(column.key)"
                   >
                     {{ column.label }}
                     <span

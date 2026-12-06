@@ -217,3 +217,87 @@ def test_fast_mst_mismatch_loci_are_locus_names() -> None:
     for edge in edges:
         assert set(edge["mismatch_loci"]) <= locus_names
         assert set(edge["asymmetric_mismatch_loci"]) <= locus_names
+
+
+def test_packed_distance_with_no_comparable_loci_matches_reference() -> None:
+    tsv = "\n".join(
+        [
+            "FILE\tA\tB\tC\tD",
+            "S1\t-\t-\t-\t-",
+            "S2\t1\t1\t1\t1",
+            "S3\t1\t1\t2\t2",
+        ]
+    )
+    table = parse_packed_table(tsv, None)
+    metadata_by_sample, extra = _parse_metadata_text(None)
+    nodes, loci, _fields = _parse_rows(
+        tsv,
+        metadata_by_sample=metadata_by_sample,
+        extra_metadata_fields=extra,
+    )
+    from gmlst.visual.mst_grapetree import _normalized_symmetric_distance
+
+    expected = np.asarray(_normalized_symmetric_distance(nodes, loci))
+    actual = fast_mst._distance_matrix(table.codes)
+    assert np.allclose(actual, expected, atol=1e-5)
+
+
+def test_fast_eburst_weights_match_reference_below_cap() -> None:
+    from gmlst.visual.mst_grapetree import _eburst_weights as reference
+
+    rng = np.random.default_rng(11)
+    n = 24
+    dist = rng.integers(0, 10, size=(n, n)).astype(np.float32)
+    dist = np.maximum(dist, dist.T)
+    np.fill_diagonal(dist, 0)
+    groups = [int(value) for value in rng.integers(1, 4, size=n)]
+
+    fast = fast_mst._eburst_weights(dist, groups)
+    expected = np.asarray(reference(dist.tolist(), groups), dtype=np.float32)
+    assert np.array_equal(fast, expected)
+
+
+def test_packed_parser_handles_quotes_and_blank_lines() -> None:
+    quoted = 'FILE,Note,L1,L2\ns1,"a,b",1,2\ns2,"c",3,4'
+    table = parse_packed_table(quoted, None)
+    assert table.loci == ["L1", "L2"]
+    assert table.labels == ["s1", "s2"]
+
+    blank = "FILE\tClade\tL1\tL2\n\ns1\tclade0\t1\t2\ns2\tclade1\t3\t4"
+    table = parse_packed_table(blank, None)
+    assert table.loci == ["L1", "L2"]
+    assert "Clade" in table.metadata_fields
+
+
+def test_packed_parser_keeps_single_locus_free_text() -> None:
+    tsv = "FILE\tClade\ns1\tclade0\ns2\tclade1"
+    table = parse_packed_table(tsv, None)
+    assert table.loci == ["Clade"]
+
+
+def test_fast_mst_mismatch_loci_order_matches_reference() -> None:
+    tsv = "FILE\tA\tB\tC\nS1\t1\t-\t3\nS2\t2\t1\t4"
+    _nodes, edges, _fields = build_fast_mst(tsv, include_missing=True)
+    metadata_by_sample, extra = _parse_metadata_text(None)
+    parsed, loci, _ = _parse_rows(
+        tsv,
+        metadata_by_sample=metadata_by_sample,
+        extra_metadata_fields=extra,
+    )
+    weight, mismatch = _profile_difference(
+        parsed[0].profile,
+        parsed[1].profile,
+        loci,
+        include_missing=True,
+    )
+    assert edges[0]["weight"] == weight
+    assert edges[0]["mismatch_loci"] == list(mismatch)
+
+
+def test_fast_mst_keeps_loci_for_top_edges_above_the_cutoff() -> None:
+    rows = ["FILE\tL1"] + [f"S{index}\t{index + 1}" for index in range(2501)]
+    nodes, edges, _fields = build_fast_mst("\n".join(rows))
+    assert len(nodes) == 2501
+    kept = [edge for edge in edges if edge["mismatch_loci"]]
+    assert len(kept) == fast_mst.PAYLOAD_LOCI_TOP_EDGES
+    assert all(edge["mismatch_loci"] == ["L1"] for edge in kept)

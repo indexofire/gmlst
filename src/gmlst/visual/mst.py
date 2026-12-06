@@ -53,6 +53,13 @@ MAX_MST_NODES: dict[str, int] = {
     # matrix is n^2 float32 (400 MB at 10k, 900 MB at 15k).
     "grapetree_classic": 15_000,
 }
+# Non-classic backends materialise per-pair/directed-edge structures; keep
+# their input small even when the node count alone would fit.
+MAX_MST_CELLS: dict[str, int] = {
+    "edmonds": 1_000_000,
+    "grapetree_v2": 2_000_000,
+    "grapetree_classic": 50_000_000,
+}
 # A full n x n JSON matrix is quadratic in bytes and browser memory.
 MAX_MATRIX_NODES = 1000
 
@@ -82,10 +89,24 @@ def build_mst_from_tsv(
         )
 
     sample_count, loci_count = profile_scale(tsv_text)
-    limit = MAX_MST_NODES.get(method)
-    if method != "grapetree_classic" and limit is not None and sample_count > limit:
+    cells = sample_count * loci_count
+    cell_cap = MAX_MST_CELLS.get(method)
+    if cell_cap is not None and cells > cell_cap:
         # Reject before parsing a multi-gigabyte string table: only the
-        # packed classic path scales to thousands of samples.
+        # packed classic path scales to millions of cells.
+        raise ValueError(
+            f"too many cells for MST method {method!r}: "
+            f"{cells} > {cell_cap}; use grapetree_classic or fewer samples/loci"
+        )
+    limit = MAX_MST_NODES.get(method)
+    if (
+        method != "grapetree_classic"
+        and not aggregate_profiles
+        and limit is not None
+        and sample_count > limit
+    ):
+        # Without aggregation nothing can shrink the tree, so reject before
+        # parsing. With aggregation the post-parse node count may fit.
         raise ValueError(
             f"too many nodes for MST method {method!r}: "
             f"{sample_count} > {limit}; use grapetree_classic or fewer samples"

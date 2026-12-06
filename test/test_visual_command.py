@@ -2282,7 +2282,7 @@ def test_build_mst_rejects_oversized_non_classic_before_parsing(
 
     monkeypatch.setattr(mst, "_parse_rows", fail_parse)
     with pytest.raises(ValueError, match="too many nodes"):
-        mst.build_mst_from_tsv(tsv, method="edmonds")
+        mst.build_mst_from_tsv(tsv, method="edmonds", aggregate_profiles=False)
 
 
 def test_create_visual_app_api_locus_diff_finds_samples_beyond_peek() -> None:
@@ -2327,3 +2327,63 @@ def test_create_visual_app_api_locus_diff_tolerates_ragged_rows() -> None:
     )
     assert ok.status_code == 200
     assert ok.get_json()["distance"] == 1
+
+
+def test_build_mst_rejects_oversized_cells_for_non_classic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gmlst.visual import mst
+
+    header = "FILE\t" + "\t".join(f"L{i}" for i in range(1001))
+    row = "1\t" * 1000 + "1"
+    rows = [f"s{i}\t{row}" for i in range(1001)]
+    tsv = "\n".join([header, *rows])
+
+    def fail_parse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("oversized method input should be rejected before parsing")
+
+    monkeypatch.setattr(mst, "_parse_rows", fail_parse)
+    with pytest.raises(ValueError, match="too many cells"):
+        mst.build_mst_from_tsv(tsv, method="edmonds")
+
+
+def test_profile_scale_ignores_blank_lines_and_metadata_columns() -> None:
+    from gmlst.visual.mst_shared import profile_scale
+
+    tsv = "\n".join(
+        [
+            "FILE\tSCHEME\tST\tL1",
+            "",
+            "s1\tvpa\t11\t1",
+            "s2\tvpa\t12\t2",
+            "",
+        ]
+    )
+    assert profile_scale(tsv) == (2, 1)
+
+
+def test_api_mst_routes_through_the_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gmlst.visual import mst as mst_module
+
+    monkeypatch.setattr(mst_module, "FAST_PATH_CELLS", 0)
+    monkeypatch.setattr(mst_module, "FAST_PATH_SAMPLES", 0)
+    rows = ["FILE\t" + "\t".join(f"L{i}" for i in range(10))]
+    for index in range(30):
+        rows.append(
+            f"S{index}\t"
+            + "\t".join(str((index + locus) % 4 + 1) for locus in range(10))
+        )
+    tsv = "\n".join(rows)
+
+    app = create_visual_app(title="visual test")
+    client = app.test_client()
+    ok = client.post("/api/mst", json={"tsv": tsv, "aggregate_profiles": False})
+
+    assert ok.status_code == 200
+    payload = ok.get_json()
+    assert len(payload["nodes"]) == 30
+    assert len(payload["edges"]) == 29
+    assert len(payload["table_rows"]) == 30
+    assert payload["layout"]["root_id"] is not None

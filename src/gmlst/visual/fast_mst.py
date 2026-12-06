@@ -12,7 +12,9 @@ contract of :func:`gmlst.visual.mst.build_mst_from_tsv`.
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import logging
 from array import array
 from dataclasses import dataclass
@@ -39,6 +41,9 @@ FAST_PATH_SAMPLES = 2_500
 #: Above this many MST nodes the per-edge mismatch locus lists are omitted
 #: from the payload; the UI queries them on demand.
 PAYLOAD_LOCI_NODES = 2_000
+# Above the cutoff, keep locus lists for the longest edges so the CLI
+# summary and the compare panel still have something useful to show.
+PAYLOAD_LOCI_TOP_EDGES = 20
 
 _NUMBA_BLOCK = 8
 
@@ -120,10 +125,12 @@ def parse_packed_table(
 
     metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
     delimiter = _sniff_delimiter(tsv_text)
-    lines = tsv_text.splitlines()
-    if not lines:
+    reader = csv.reader(io.StringIO(tsv_text), delimiter=delimiter)
+    header = next(reader, None)
+    if not header:
         raise ValueError("TSV must include a header")
-    header = lines[0].split(delimiter)
+    if header[0].startswith("\ufeff"):
+        header[0] = header[0][1:]
     sample_key = _sample_key_for(header)
     sample_index = header.index(sample_key)
     locus_indexes = [
@@ -137,18 +144,23 @@ def parse_packed_table(
     )
 
     # Auto-detect free-text columns hiding among the loci, using a bounded
-    # sample so a 10k-row table is never materialised as dicts.
-    peek: list[dict[str, str]] = []
-    for line in lines[1:21]:
-        cells = line.split(delimiter)
-        peek.append(
-            {
-                header[index]: cells[index] if index < len(cells) else ""
-                for index in range(len(header))
-            }
+    # sample so a 10k-row table is never materialised as dicts. Blank lines
+    # are skipped like csv.DictReader does in the string path. A single locus
+    # is never reclassified (same rule as _parse_rows).
+    peek: list[list[str]] = []
+    for cells in reader:
+        if not cells or not any(cell.strip() for cell in cells):
+            continue
+        peek.append(cells)
+        if len(peek) >= 20:
+            break
+    if len(locus_indexes) > 1:
+        peek_dicts = [dict(zip(header, cells, strict=False)) for cells in peek]
+        auto_meta = _detect_non_allele_columns(
+            peek_dicts, [header[index] for index in locus_indexes]
         )
-    locus_names = [header[index] for index in locus_indexes]
-    auto_meta = _detect_non_allele_columns(peek, locus_names)
+    else:
+        auto_meta = set()
     if auto_meta:
         locus_indexes = [
             index for index in locus_indexes if header[index] not in auto_meta
@@ -175,13 +187,12 @@ def parse_packed_table(
     metadata: list[dict[str, str]] = []
     seen: set[str] = set()
 
-    for line in lines[1:]:
-        cells = line.split(delimiter)
+    def consume(cells: list[str]) -> None:
         if not cells or not any(cell.strip() for cell in cells):
-            continue
+            return
         label = cells[sample_index].strip() if sample_index < len(cells) else ""
         if not label:
-            continue
+            return
         if label in seen:
             raise ValueError(f"Duplicate sample ID: {label!r}")
         seen.add(label)
@@ -209,6 +220,11 @@ def parse_packed_table(
                     raw,
                 )
             columns[locus].append(code)
+
+    for cells in peek:
+        consume(cells)
+    for cells in reader:
+        consume(cells)
 
     if not labels:
         raise ValueError("No sample rows found")
@@ -258,7 +274,10 @@ def _numba_kernel(numba: Any) -> Any:
                             comparable += 1
                             if a != b:
                                 differences += 1
-                    value = (differences + 0.01) * locus_count / (comparable + 0.01)
+                    if comparable > 0:
+                        value = (differences + 0.01) * locus_count / (comparable + 0.01)
+                    else:
+                        value = 0.01 * locus_count
                     out[left, right] = value
                     out[right, left] = value
 
@@ -311,7 +330,11 @@ def _distance_matrix(codes: np.ndarray) -> np.ndarray:
         both = (left_codes[None, :] != 0) & (others != 0)
         differences = ((left_codes[None, :] != others) & both).sum(axis=1)
         comparable = both.sum(axis=1)
-        values = (differences + 0.01) * locus_count / (comparable + 0.01)
+        values = np.where(
+            comparable > 0,
+            (differences + 0.01) * locus_count / (comparable + 0.01),
+            0.01 * locus_count,
+        )
         out[row, row + 1 :] = values
         out[row + 1 :, row] = values
     return out
@@ -324,21 +347,28 @@ def _eburst_weights(
 ) -> np.ndarray:
     """eBURST-style ranks from capped distance histograms.
 
-    The exact implementation uses one bin per observed distance; capping the
-    bins keeps the ranking cheap on 10k-node graphs. Ties are broken by
-    sample size and then array order, deterministically.
+    Mirrors ``mst_grapetree._eburst_weights``: distance ``d`` feeds bin
+    ``d + 1`` (bin 0 is the group size), distances are truncated like
+    ``int()``, the diagonal is excluded, and distances above the cap fold
+    into the last bin instead of being dropped. Histograms are built one row
+    at a time so a 15k-node matrix never needs a second int32 copy.
     """
     n = int(dist.shape[0])
     if n <= 1:
         return np.zeros(n, dtype=np.float32)
-    dist_int = np.rint(dist).astype(np.int32)
-    bins = int(min(max_bins, int(dist_int.max())))
-    counts = np.zeros((bins + 1, n), dtype=np.int32)
+    max_distance = int(float(dist.max()))
+    bins = int(min(max_bins, max_distance))
+    counts = np.zeros((bins + 2, n), dtype=np.int32)
     for index in range(n):
-        counts[:, index] = np.bincount(dist_int[index], minlength=bins + 1)[: bins + 1]
+        values = dist[index].astype(np.int32)
+        np.minimum(values, bins, out=values)
+        # The matrix diagonal is 0; send it past the cap so it is ignored.
+        values[index] = bins + 1
+        histogram = np.bincount(values + 1, minlength=bins + 3)
+        counts[1 : bins + 2, index] = histogram[1 : bins + 2]
     counts[0] = np.asarray(group_sizes, dtype=np.int32)
     keys = [-counts[0]]
-    keys.extend(-counts[bin_index] for bin_index in range(bins, 0, -1))
+    keys.extend(-counts[bin_index] for bin_index in range(bins + 1, 0, -1))
     order = np.lexsort(tuple(keys))
     weights = np.empty(n, dtype=np.float32)
     weights[order] = np.arange(n, dtype=np.float32) / n
@@ -445,13 +475,11 @@ def _edge_payload(
     mismatch_loci: list[str] = []
     asymmetric_loci: list[str] = []
     if with_loci:
-        # The payload carries locus *names*, matching _profile_difference;
-        # allele tokens are not useful to the UI.
-        for locus in np.flatnonzero(differing):
+        # The payload carries locus *names* in locus order, matching
+        # _profile_difference; allele tokens are not useful to the UI.
+        symmetric = differing | one_missing if include_missing else differing
+        for locus in np.flatnonzero(symmetric):
             mismatch_loci.append(table.loci[int(locus)])
-        if include_missing:
-            for locus in np.flatnonzero(one_missing):
-                mismatch_loci.append(table.loci[int(locus)])
         for locus in np.flatnonzero(asymmetric):
             asymmetric_loci.append(table.loci[int(locus)])
 
@@ -566,11 +594,24 @@ def build_fast_mst(
     for index, node in enumerate(nodes):
         node["id"] = index
 
-    edges: list[dict[str, object]] = []
+    edge_specs: list[tuple[int, int, float]] = []
     for child in range(1, len(group_members)):
         parent = int(parents[child])
         if parent < 0:
             continue
+        edge_specs.append((child, parent, float(costs[parent, child])))
+    top_children = (
+        set()
+        if with_loci
+        else {
+            child
+            for child, _parent, _cost in sorted(edge_specs, key=lambda item: -item[2])[
+                :PAYLOAD_LOCI_TOP_EDGES
+            ]
+        }
+    )
+    edges: list[dict[str, object]] = []
+    for child, parent, _cost in edge_specs:
         source_id = payload_index[parent]
         target_id = payload_index[child]
         edge = _edge_payload(
@@ -580,7 +621,7 @@ def build_fast_mst(
             str(nodes[source_id]["label"]),
             str(nodes[target_id]["label"]),
             include_missing=include_missing,
-            with_loci=with_loci,
+            with_loci=with_loci or child in top_children,
         )
         edge["source"] = source_id
         edge["target"] = target_id

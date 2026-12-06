@@ -235,9 +235,16 @@ export function buildSessionJsonPayload(state) {
       view_filter_mode: state.viewFilterMode,
       cluster_filter: state.clusterFilter,
       node_position_overrides: state.nodePositionOverrides,
-      hidden_node_ids: state.hiddenNodeIds,
-      custom_node_colors: state.customNodeColors,
+      hidden_node_ids: state._hiddenNodeIds ?? state.hiddenNodeIds,
+      custom_node_colors: state._customNodeColors ?? state.customNodeColors,
+      node_scale: state.nodeScale,
+      show_node_labels: state.showNodeLabels,
+      node_label_field: state.nodeLabelField,
+      shape_by: state.shapeBy,
+      edge_length_mode_auto: state.edgeLengthModeAuto,
     },
-    response: state.lastData,
+    // Keep the MST even when the last built view was matrix/heatmap; the
+    // graph view is what the session is for.
+    response: state.graphData || state.lastData,
   }
 }

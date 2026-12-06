@@ -168,3 +168,32 @@ test("buildSessionJsonPayload preserves color scheme, theme, table and timeline 
   assert.equal(payload.options.timeline_field, "year");
   assert.equal(payload.options.timeline_value, 2024);
 });
+
+test("buildSessionJsonPayload keeps the MST and internal node overrides", () => {
+  const graphData = {
+    nodes: [{ id: 1 }],
+    edges: [],
+    export: { schema_version: "mst" },
+  };
+  const state = {
+    lastData: { matrix: [] },
+    graphData,
+    _hiddenNodeIds: { 3: true },
+    _customNodeColors: { 4: "#f00" },
+    nodeScale: 1.4,
+    showNodeLabels: false,
+    nodeLabelField: "country",
+    shapeBy: "serovar",
+    edgeLengthModeAuto: false,
+  };
+  const payload = buildSessionJsonPayload(state);
+  assert.equal(payload.response, graphData);
+  assert.equal(payload.schema_version, "gmlst-visual-export-v1");
+  assert.deepEqual(payload.options.hidden_node_ids, { 3: true });
+  assert.deepEqual(payload.options.custom_node_colors, { 4: "#f00" });
+  assert.equal(payload.options.node_scale, 1.4);
+  assert.equal(payload.options.show_node_labels, false);
+  assert.equal(payload.options.node_label_field, "country");
+  assert.equal(payload.options.shape_by, "serovar");
+  assert.equal(payload.options.edge_length_mode_auto, false);
+});

@@ -76,13 +76,25 @@ _MAX_MST_CELLS = 50_000_000
 
 
 def profile_scale(tsv_text: str) -> tuple[int, int]:
-    """Return ``(sample_count, loci_count)`` from a profile TSV header."""
-    lines = tsv_text.strip().splitlines()
+    """Return ``(sample_count, loci_count)`` from a profile TSV header.
+
+    Blank lines are not samples, and metadata columns are not loci: counting
+    them inflated the guards by one per blank line / metadata column.
+    """
+    lines = tsv_text.splitlines()
     if not lines:
         return 0, 0
+    header_line = next((line for line in lines if line.strip()), "")
+    if not header_line:
+        return 0, 0
     delimiter = _sniff_delimiter(tsv_text)
-    header_cols = lines[0].split(delimiter)
-    return max(len(lines) - 1, 0), max(len(header_cols) - 1, 0)
+    header_cols = header_line.split(delimiter)
+    sample_key = _sample_key_for(header_cols)
+    loci_count = sum(
+        1 for name in header_cols if name not in META_COLUMNS and name != sample_key
+    )
+    sample_count = sum(1 for line in lines[1:] if line.strip())
+    return sample_count, loci_count
 
 
 def validate_tsv_scale(
@@ -92,8 +104,7 @@ def validate_tsv_scale(
     view: str = "",
 ) -> None:
     """Reject profile input exceeding sample/locus/combined-cell limits."""
-    lines = tsv_text.strip().splitlines()
-    if not lines:
+    if not tsv_text.strip():
         return
     sample_count, loci_count = profile_scale(tsv_text)
     if sample_count > _MAX_SAMPLE_COUNT:

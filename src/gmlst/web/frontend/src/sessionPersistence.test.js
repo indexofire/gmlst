@@ -88,3 +88,23 @@ test("parseSessionState restores color scheme, theme, table and timeline state",
   assert.equal(state.timelineField, "year");
   assert.equal(state.timelineValue, 2024);
 });
+
+test("parseSessionState restores view options and the graph payload", () => {
+  const response = { nodes: [{ id: 1 }], edges: [] };
+  const state = parseSessionState({
+    options: {
+      node_scale: 1.5,
+      show_node_labels: false,
+      node_label_field: "country",
+      shape_by: "serovar",
+      edge_length_mode_auto: false,
+    },
+    response,
+  });
+  assert.equal(state.nodeScale, 1.5);
+  assert.equal(state.showNodeLabels, false);
+  assert.equal(state.nodeLabelField, "country");
+  assert.equal(state.shapeBy, "serovar");
+  assert.equal(state.edgeLengthModeAuto, false);
+  assert.deepEqual(state.graphData, response);
+});
