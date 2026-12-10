@@ -1,10 +1,16 @@
-"""GrapeTree-compatible MST backends (goeBURST-style v2 and classic Kruskal)."""
+"""GrapeTree-compatible MST backends (MSTreeV2 and classic Kruskal)."""
 
 from __future__ import annotations
 
+import logging
 import math
+import threading
+from enum import StrEnum
+from typing import Any
 
-from gmlst.visual.mst_edmonds import build_edmonds_mst_rootless
+import numpy as np
+
+from gmlst.visual.mst_edmonds import solve_rootless_arborescence
 from gmlst.visual.mst_shared import (
     DirectedEdge,
     MstNode,
@@ -15,266 +21,399 @@ from gmlst.visual.mst_shared import (
     pack_profiles,
 )
 from gmlst.visual.mst_shared import (
-    build_children_map as _build_children_map,
-)
-from gmlst.visual.mst_shared import (
-    collect_descendants as _collect_descendants,
-)
-from gmlst.visual.mst_shared import (
     edge_sort_key as _edge_sort_key,
 )
 
+_NUMBA_MIN_CELLS = 50_000
 
-def _normalized_asymmetric_distance(
-    nodes: list[MstNode],
-    loci: list[str],
-) -> list[list[float]]:
-    n = len(nodes)
-    n_total = len(loci)
-    dist: list[list[float]] = [[0.0] * n for _ in range(n)]
 
-    # Pre-normalize profiles and missing-masks once — the previous inner
-    # loop re-ran is_missing + normalize_allele for every (i, k, j) triple,
-    # which dominated runtime (4M+ calls at n=92).
-    normalized: list[tuple[str, ...]] = []
-    present_masks: list[tuple[bool, ...]] = []
-    presence_counts: list[int] = []
-    for node in nodes:
-        norm = tuple(normalize_allele(v) for v in node.profile)
-        mask = tuple(not is_missing(v) for v in node.profile)
-        normalized.append(norm)
-        present_masks.append(mask)
-        presence_counts.append(sum(mask))
+def _import_numba() -> Any:
+    try:
+        import numba  # noqa: PLC0415 - optional JIT backend loaded lazily
+    except Exception:  # pragma: no cover - only when numba is unavailable
+        return None
+    return numba
 
-    for i in range(n):
-        presence_count = presence_counts[i]
-        if presence_count == 0:
-            continue
-        scale = n_total / presence_count
-        row_i = normalized[i]
-        mask_i = present_masks[i]
-        for k in range(n):
-            if i == k:
-                continue
-            row_k = normalized[k]
-            diffs = 0
-            for j in range(n_total):
-                if not mask_i[j]:
+
+_NUMBA: Any = _import_numba()
+_logger = logging.getLogger(__name__)
+
+
+class _KernelState(StrEnum):
+    UNINITIALIZED = "uninitialized"
+    READY = "ready"
+    COMPILE_FAILED = "compile_failed"
+
+
+_KERNEL_LOCK = threading.Lock()
+_ASYM_KERNEL_STATE: tuple[_KernelState, Any] = (_KernelState.UNINITIALIZED, None)
+
+
+def _compile_asym_kernel(numba: Any) -> Any:
+    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
+    def kernel(
+        codes: np.ndarray,
+        out: np.ndarray,
+        include_missing: bool,
+    ) -> None:
+        n, n_loci = codes.shape
+        for t in numba.prange(n):
+            col_t = codes[t]
+            if include_missing:
+                for s in range(n):
+                    if s == t:
+                        out[s, t] = np.float32(0.0)
+                        continue
+                    row_s = codes[s]
+                    diffs = 0
+                    for k in range(n_loci):
+                        a = row_s[k]
+                        b = col_t[k]
+                        if (a != 0 or b != 0) and a != b:
+                            diffs += 1
+                    out[s, t] = np.float32(diffs)
+            else:
+                present_t = 0
+                for k in range(n_loci):
+                    if col_t[k] != 0:
+                        present_t += 1
+                if present_t == 0:
+                    for s in range(n):
+                        out[s, t] = np.float32(0.0)
                     continue
-                if row_i[j] != row_k[j]:
-                    diffs += 1
-            dist[i][k] = diffs * scale
+                scale = float(n_loci) / float(present_t)
+                for s in range(n):
+                    if s == t:
+                        out[s, t] = np.float32(0.0)
+                        continue
+                    row_s = codes[s]
+                    diffs = 0
+                    for k in range(n_loci):
+                        b = col_t[k]
+                        if b != 0 and row_s[k] != b:
+                            diffs += 1
+                    out[s, t] = np.float32(diffs * scale)
+
+    return kernel
+
+
+def _get_asym_kernel() -> Any:
+    global _ASYM_KERNEL_STATE
+    if _NUMBA is None:
+        return None
+    with _KERNEL_LOCK:
+        state, kernel = _ASYM_KERNEL_STATE
+        if state is _KernelState.READY:
+            return kernel
+        if state is _KernelState.COMPILE_FAILED:
+            return None
+        try:
+            compiled = _compile_asym_kernel(_NUMBA)
+        except Exception:  # pragma: no cover - depends on numba build
+            _ASYM_KERNEL_STATE = (_KernelState.COMPILE_FAILED, None)
+            _logger.warning(
+                "numba asymmetric distance kernel unavailable; using numpy fallback",
+                exc_info=True,
+            )
+            return None
+        _ASYM_KERNEL_STATE = (_KernelState.READY, compiled)
+        return compiled
+
+
+def _encode_v2_profiles(nodes: list[MstNode], n_loci: int) -> np.ndarray:
+    """Encode normalized profiles as int32 codes (0 = missing, sorted 1..K/locus)."""
+    n = len(nodes)
+    codes = np.zeros((n, n_loci), dtype=np.int32)
+    if n == 0 or n_loci == 0:
+        return codes
+
+    for j in range(n_loci):
+        col_tokens: list[str] = []
+        distinct: set[str] = set()
+        for node in nodes:
+            raw = node.profile[j]
+            if is_missing(raw):
+                col_tokens.append("")
+                continue
+            norm = normalize_allele(raw)
+            if not norm or is_missing(norm):
+                col_tokens.append("")
+                continue
+            col_tokens.append(norm)
+            distinct.add(norm)
+        if not distinct:
+            continue
+        code_map = {token: idx for idx, token in enumerate(sorted(distinct), start=1)}
+        for i, token in enumerate(col_tokens):
+            if token:
+                codes[i, j] = code_map[token]
+    return codes
+
+
+def _asymmetric_distance_matrix(
+    codes: np.ndarray,
+    *,
+    include_missing: bool,
+) -> np.ndarray:
+    """GrapeTree-style directional distance matrix ``dist[source, target]``.
+
+    With ``include_missing=False`` (default ``pair_delete``), missing loci in
+    *target* are ignored and differences on target-present loci are scaled by
+    ``n_loci / present(target)`` (matching GrapeTree ``distance_matrix.asymmetric``).
+    """
+    n, n_loci = int(codes.shape[0]), int(codes.shape[1])
+    dist = np.zeros((n, n), dtype=np.float32)
+    if n <= 1 or n_loci == 0:
+        return dist
+
+    if n * n_loci >= _NUMBA_MIN_CELLS and _NUMBA is not None:
+        kernel = _get_asym_kernel()
+        if kernel is not None:
+            try:
+                kernel(codes, dist, include_missing)
+                return dist
+            except Exception:  # pragma: no cover - depends on numba build
+                dist.fill(0.0)
+
+    present = codes != 0
+    if include_missing:
+        for t in range(n):
+            col_t = codes[t]
+            pt = present[t]
+            diffs = np.sum((codes != col_t) & (present | pt), axis=1)
+            dist[:, t] = diffs.astype(np.float32)
+    else:
+        for t in range(n):
+            pt = present[t]
+            ct = int(pt.sum())
+            if ct == 0:
+                continue
+            diffs = np.sum((codes != codes[t]) & pt, axis=1)
+            dist[:, t] = (diffs * (float(n_loci) / float(ct))).astype(np.float32)
+    np.fill_diagonal(dist, 0.0)
     return dist
 
 
 def _harmonic_weights(
-    dist: list[list[float]],
+    dist: np.ndarray,
     group_sizes: list[int],
-) -> list[float]:
-    n = len(dist)
+) -> np.ndarray:
+    """Rank nodes by outgoing harmonic mean distance (primary) and -group size."""
+    n = int(dist.shape[0])
     if n <= 1:
-        return [0.0] * n
+        return np.zeros(n, dtype=np.float64)
 
-    harmonic: list[float] = []
-    for i in range(n):
-        total_inv = sum(1.0 / (dist[i][j] + 0.1) for j in range(n) if j != i)
-        harmonic.append(n / total_inv if total_inv > 0 else float(n))
-
-    indices = sorted(range(n), key=lambda idx: (-group_sizes[idx], harmonic[idx]))
-    weights = [0.0] * n
-    for rank, idx in enumerate(indices):
-        weights[idx] = rank / n
+    harmonic = float(n) / np.sum(1.0 / (dist + 0.1), axis=1)
+    order = np.lexsort((-np.asarray(group_sizes, dtype=np.int64), harmonic))
+    weights = np.empty(n, dtype=np.float64)
+    weights[order] = np.arange(n, dtype=np.float64) / float(n)
     return weights
 
 
-def _get_shortcuts(
-    dist: list[list[float]],
-    weights: list[float],
-    n_nodes: int,
-) -> list[tuple[int, int]]:
-    if n_nodes < 3000:
+def _shortcut_links_and_contract(
+    work: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[list[tuple[int, int, float]], np.ndarray]:
+    """Attach near-identical targets to higher-ranked sources and contract rows."""
+    n = int(work.shape[0])
+    if n < 3000:
         cutoff = 2
-    elif n_nodes < 10000:
+    elif n < 10000:
         cutoff = 5
-    elif n_nodes < 30000:
+    elif n < 30000:
         cutoff = 10
     else:
         cutoff = 20
 
-    shortcuts: list[tuple[int, int]] = []
-    used_targets: set[int] = set()
-    candidates: list[tuple[float, float, int, int]] = []
-    for source in range(n_nodes):
-        for target in range(n_nodes):
-            if source == target:
-                continue
-            if dist[source][target] < cutoff + 1 and weights[source] < weights[target]:
-                candidates.append(
-                    (weights[source], dist[source][target], source, target)
-                )
-
-    candidates.sort()
-    for _, _, source, target in candidates:
-        if target in used_targets:
+    shortcuts: list[tuple[int, int, float]] = []
+    for target in range(n):
+        sources = np.flatnonzero(
+            (work[:, target] < (cutoff + 1)) & (weights < weights[target])
+        )
+        if sources.size == 0:
             continue
-        shortcuts.append((source, target))
-        used_targets.add(target)
-    return shortcuts
+        scores = work[sources, target] + weights[sources]
+        best = int(np.argmin(scores))
+        shortcuts.append((int(sources[best]), target, float(int(scores[best]))))
 
+    for source, target, _score in shortcuts:
+        np.minimum(work[source], work[target], out=work[source])
 
-def _build_gt_v2_edge_lookup(
-    nodes: list[MstNode],
-    dist: list[list[float]],
-    weights: list[float],
-    loci: list[str],
-    *,
-    include_missing: bool,
-) -> dict[tuple[int, int], DirectedEdge]:
-    edge_lookup: dict[tuple[int, int], DirectedEdge] = {}
-    for source, source_node in enumerate(nodes):
-        for target, target_node in enumerate(nodes):
-            if source == target:
-                continue
-            rounded = round(dist[source][target])
-            symmetric_weight, mismatch_loci = _profile_difference(
-                source_node.profile,
-                target_node.profile,
-                loci,
-                include_missing=include_missing,
-            )
-            asymmetric_weight, asymmetric_loci = _asymmetric_profile_difference(
-                source_node.profile,
-                target_node.profile,
-                loci,
-                include_missing=include_missing,
-            )
-            edge_lookup[(source, target)] = DirectedEdge(
-                source=source,
-                target=target,
-                weight=symmetric_weight,
-                asymmetric_weight=asymmetric_weight,
-                combined_weight=rounded + weights[source],
-                source_label=source_node.label,
-                target_label=target_node.label,
-                mismatch_loci=tuple(mismatch_loci),
-                asymmetric_mismatch_loci=tuple(asymmetric_loci),
-            )
-    return edge_lookup
+    shortcut_targets = {target for _, target, _ in shortcuts}
+    presence = np.array(
+        [idx for idx in range(n) if idx not in shortcut_targets],
+        dtype=np.int32,
+    )
+    return shortcuts, presence
 
 
 def _contemporary(
-    asym_forward: float,
-    asym_reverse: float,
-    candidate_dist: float,
-    current_dist: float,
+    a0: float,
+    a1: float,
+    b: float,
+    c: float,
     n_loci: int,
 ) -> bool:
-    if n_loci <= 0 or current_dist <= 0:
+    """GrapeTree 3-taxon contemporary vs serial likelihood-ratio test."""
+    nl = float(n_loci)
+    if nl <= 1.0:
         return True
 
-    p = asym_forward / n_loci
-    q = asym_reverse / n_loci
-    if p <= 0 or p >= 1 or q <= 0 or q >= 1:
+    a0 = max(min(float(a0), nl - 0.5), 0.5)
+    a1 = max(min(float(a1), nl - 0.5), 0.5)
+    b = max(min(float(b), nl - 0.5), 0.5)
+    c = max(min(float(c), nl - 0.5), 0.5)
+    if b >= a0 + c and b >= a1 + c:
+        return False
+    if b == c:
         return True
 
-    s1 = 1 - (1 - p) * (1 - q)
-    s2 = 1 - q
-    if s1 <= 0 or s1 >= 1 or s2 <= 0 or s2 >= 1:
+    s11 = math.sqrt(1.0 - a0 / nl)
+    s12 = (2.0 * nl - b - c) / 2.0 / math.sqrt(nl * (nl - a0))
+    v = 1.0 - ((nl - a1) * (nl - c) / nl + (nl - b)) / 2.0 / nl
+    denom = b - 2.0 * nl * v
+    if denom == 0.0:
         return True
+    s21 = 1.0 + a1 * v / denom
+    s22 = 1.0 + c * v / denom
 
-    null_ll = 0.0
-    alt_ll = 0.0
-    if candidate_dist > 0:
-        null_ll += candidate_dist * math.log(s1) + (n_loci - candidate_dist) * math.log(
-            1 - s1
-        )
-    if current_dist > 0 and candidate_dist > 0:
-        alt_ll += current_dist * math.log(s2) + (n_loci - current_dist) * math.log(
-            1 - s2
-        )
-    return null_ll >= alt_ll
+    eps = 1e-15
+
+    def _slog(x: float) -> float:
+        return math.log(max(x, eps))
+
+    p1 = (
+        a0 * _slog(1.0 - s11 * s11)
+        + (nl - a0) * _slog(s11 * s11)
+        + (b + c) * _slog(1.0 - s11 * s12)
+        + (2.0 * nl - b - c) * _slog(s11 * s12)
+    )
+    p2 = (
+        a1 * _slog(1.0 - s21)
+        + (nl - a1) * _slog(s21)
+        + b * _slog(1.0 - s21 * s22)
+        + (nl - b) * _slog(s21 * s22)
+        + c * _slog(1.0 - s22)
+        + (nl - c) * _slog(s22)
+    )
+    return p1 >= p2
 
 
 def _branch_recraft_v2(
-    nodes: list[MstNode],
-    selected_edges: list[DirectedEdge],
-    edge_lookup: dict[tuple[int, int], DirectedEdge],
-    dist: list[list[float]],
-    weights: list[float],
+    branches: list[tuple[int, int, float]],
+    dist: np.ndarray,
+    weights: np.ndarray,
     n_loci: int,
-) -> list[DirectedEdge]:
-    selected_by_target = {edge.target: edge for edge in selected_edges}
-    ordered_targets = [
-        edge.target
-        for edge in sorted(
-            selected_edges,
-            key=lambda edge: (
-                dist[edge.source][edge.target],
-                weights[edge.source],
-                edge.target_label.lower(),
-                edge.target,
-            ),
-        )
-    ]
+) -> list[tuple[int, int]]:
+    """Incremental component-scoped local branch recrafting (GrapeTree MSTreeV2)."""
+    if not branches:
+        return []
 
-    for target in ordered_targets:
-        current_edge = selected_by_target[target]
-        children = _build_children_map(list(selected_by_target.values()))
-        descendants = _collect_descendants(children, target)
-        current_source = current_edge.source
-        current_dist = dist[current_source][target]
-        current_rank = (
-            weights[current_source],
-            current_dist,
-            nodes[current_source].label.lower(),
-            current_source,
-        )
+    endpoints = {node for u, v, _ in branches for node in (u, v)}
+    group_id: dict[int, int] = {node: node for node in endpoints}
+    groups: dict[int, list[int]] = {node: [node] for node in endpoints}
+    childrens: dict[int, list[int]] = {node: [] for node in endpoints}
 
-        candidate_sources = [
-            source
-            for source in range(len(nodes))
-            if (
-                source != target
-                and source != current_source
-                and source not in descendants
-            )
-        ]
-        candidate_sources.sort(
-            key=lambda source: (
-                weights[source],
-                dist[source][target],
-                nodes[source].label.lower(),
-                source,
-            )
-        )
+    ordered = sorted(
+        branches,
+        key=lambda br: (
+            float(dist[br[0], br[1]]),
+            min(float(weights[br[0]]), float(weights[br[1]])),
+            max(float(weights[br[0]]), float(weights[br[1]])),
+        ),
+    )
 
-        for candidate_source in candidate_sources[:3]:
-            candidate_dist = dist[candidate_source][target]
-            candidate_rank = (
-                weights[candidate_source],
-                candidate_dist,
-                nodes[candidate_source].label.lower(),
-                candidate_source,
-            )
-            if candidate_rank >= current_rank:
-                continue
-            if current_dist > 0 and candidate_dist >= current_dist * 1.5:
-                continue
-            if not _contemporary(
-                dist[current_source][candidate_source],
-                dist[candidate_source][current_source],
-                candidate_dist,
-                current_dist,
-                n_loci,
-            ):
-                continue
-            replacement = edge_lookup.get((candidate_source, target))
-            if replacement is None:
-                continue
-            selected_by_target[target] = replacement
-            break
+    i = 0
+    while i < len(ordered):
+        src, tgt, _brlen = ordered[i]
+        sources = groups[group_id[src]]
+        targets = groups[group_id[tgt]]
+        tried: dict[int, int] = {}
 
-    return sorted(selected_by_target.values(), key=_edge_sort_key)
+        if len(sources) > 1:
+            top_sources = sorted(
+                (float(weights[s]), float(dist[s, tgt]), s) for s in sources
+            )[:3]
+            for _w, d, s in top_sources:
+                if s == src:
+                    break
+                cur_d = float(dist[src, tgt])
+                if d < 1.5 * cur_d and _contemporary(
+                    float(dist[s, src]),
+                    float(dist[src, s]),
+                    d,
+                    cur_d,
+                    n_loci,
+                ):
+                    tried[src] = s
+                    src = s
+                    break
+            while src not in tried:
+                tried[src] = src
+                cur_d = float(dist[src, tgt])
+                mid_nodes = sorted(
+                    (float(weights[s]), float(dist[s, tgt]), s)
+                    for s in childrens[src]
+                    if s not in tried and float(dist[s, tgt]) < 2.0 * cur_d
+                )
+                for w_m, d_m, s_m in mid_nodes:
+                    if d_m < cur_d:
+                        if not _contemporary(
+                            float(dist[src, s_m]),
+                            float(dist[s_m, src]),
+                            cur_d,
+                            d_m,
+                            n_loci,
+                        ):
+                            tried[src] = s_m
+                            src = s_m
+                            break
+                    elif w_m < float(weights[src]) and _contemporary(
+                        float(dist[s_m, src]),
+                        float(dist[src, s_m]),
+                        d_m,
+                        cur_d,
+                        n_loci,
+                    ):
+                        tried[src] = s_m
+                        src = s_m
+                        break
+                    tried[s_m] = src
+
+        if len(targets) > 1:
+            top_targets = sorted(
+                (float(weights[t]), float(dist[src, t]), t) for t in targets
+            )[:3]
+            for _w, d, t in top_targets:
+                if t == tgt:
+                    break
+                cur_d = float(dist[src, tgt])
+                if d < 1.5 * cur_d and _contemporary(
+                    float(dist[t, tgt]),
+                    float(dist[tgt, t]),
+                    d,
+                    cur_d,
+                    n_loci,
+                ):
+                    tried[tgt] = t
+                    tgt = t
+                    break
+
+        brlen = float(dist[src, tgt])
+        ordered[i] = (src, tgt, brlen)
+        if i >= len(ordered) - 1 or ordered[i + 1][2] >= brlen:
+            src_gid = group_id[src]
+            tgt_gid = group_id[tgt]
+            for t_node in targets:
+                group_id[t_node] = src_gid
+            groups[src_gid].extend(groups.pop(tgt_gid, []))
+            childrens[src].append(tgt)
+            childrens[tgt].append(src)
+            i += 1
+        else:
+            ordered[i:] = sorted(ordered[i:], key=lambda br: br[2])
+
+    return [(src, tgt) for src, tgt, _ in ordered]
 
 
 def _to_payload(edges: list[DirectedEdge]) -> list[dict[str, object]]:
@@ -300,74 +439,97 @@ def build_grapetree_v2_mst(
     *,
     include_missing: bool,
 ) -> list[dict[str, object]]:
-    """GrapeTree v2 (goeBURST-style) MST over *nodes*.
+    """GrapeTree v2 (MSTreeV2) MST over *nodes*.
 
-    Uses missingness-scaled asymmetric distances, harmonic tie-break
-    weights, and shortcut pre-attachments for near-identical profiles;
-    the active core is joined with a rootless Edmonds arborescence and
-    branches are recrafted toward higher-ranked sources. Returns
-    payload-style edge dicts.
+    Computes GrapeTree-style directional asymmetric distances over canonically
+    ordered unique profiles, ranks nodes by outgoing harmonic mean distance,
+    contracts near-identical shortcuts before running an iterative rootless
+    Edmonds arborescence, and applies component-scoped local branch recrafting.
     """
-    if len(nodes) <= 1:
+    n = len(nodes)
+    if n <= 1:
         return []
 
-    dist = _normalized_asymmetric_distance(nodes, loci)
-    group_sizes = [len(node.members) for node in nodes]
-    weights = _harmonic_weights(dist, group_sizes)
-    shortcuts = _get_shortcuts(dist, weights, len(nodes))
-    edge_lookup = _build_gt_v2_edge_lookup(
-        nodes,
-        dist,
-        weights,
-        loci,
-        include_missing=include_missing,
-    )
-
-    shortcut_targets = {target for _, target in shortcuts}
-    active_indices = [
-        index for index in range(len(nodes)) if index not in shortcut_targets
-    ]
-    active_position = {
-        original: active for active, original in enumerate(active_indices)
-    }
-    active_nodes = [nodes[index] for index in active_indices]
-    active_edges: list[DirectedEdge] = []
-    for (source, target), edge in edge_lookup.items():
-        if source not in active_position or target not in active_position:
-            continue
-        active_edges.append(
+    n_loci = len(loci)
+    if n_loci == 0:
+        zero_edges = [
             DirectedEdge(
-                source=active_position[source],
-                target=active_position[target],
-                weight=edge.weight,
-                asymmetric_weight=edge.asymmetric_weight,
-                combined_weight=edge.combined_weight,
-                source_label=edge.source_label,
-                target_label=edge.target_label,
-                mismatch_loci=edge.mismatch_loci,
-                asymmetric_mismatch_loci=edge.asymmetric_mismatch_loci,
+                source=0,
+                target=idx,
+                weight=0,
+                asymmetric_weight=0,
+                combined_weight=0.0,
+                source_label=nodes[0].label,
+                target_label=nodes[idx].label,
+                mismatch_loci=(),
+                asymmetric_mismatch_loci=(),
+            )
+            for idx in range(1, n)
+        ]
+        zero_edges.sort(key=_edge_sort_key)
+        return _to_payload(zero_edges)
+
+    codes = _encode_v2_profiles(nodes, n_loci)
+    perm = np.lexsort(codes.T)
+    p_codes = codes[perm]
+    p_sizes = [len(nodes[int(idx)].members) for idx in perm]
+
+    dist = _asymmetric_distance_matrix(p_codes, include_missing=include_missing)
+    weights = _harmonic_weights(dist, p_sizes)
+    work = dist.copy()
+    shortcuts, presence = _shortcut_links_and_contract(work, weights)
+
+    branches: list[tuple[int, int, float]] = []
+    if presence.size > 1:
+        sub = (
+            np.round(work[np.ix_(presence, presence)], 0).astype(np.float64)
+            + weights[presence, None]
+        )
+        np.fill_diagonal(sub, np.inf)
+        for u_sub, v_sub in solve_rootless_arborescence(sub):
+            branches.append(
+                (
+                    int(presence[u_sub]),
+                    int(presence[v_sub]),
+                    float(int(sub[u_sub, v_sub])),
+                )
+            )
+    branches.extend(shortcuts)
+
+    recrafted_pairs = _branch_recraft_v2(branches, dist, weights, n_loci)
+
+    mst_edges: list[DirectedEdge] = []
+    for u_p, v_p in recrafted_pairs:
+        orig_src = int(perm[u_p])
+        orig_tgt = int(perm[v_p])
+        symmetric_weight, mismatch_loci = _profile_difference(
+            nodes[orig_src].profile,
+            nodes[orig_tgt].profile,
+            loci,
+            include_missing=include_missing,
+        )
+        asymmetric_weight, asymmetric_loci = _asymmetric_profile_difference(
+            nodes[orig_src].profile,
+            nodes[orig_tgt].profile,
+            loci,
+            include_missing=include_missing,
+        )
+        combined = float(round(float(dist[u_p, v_p]))) + float(weights[u_p])
+        mst_edges.append(
+            DirectedEdge(
+                source=orig_src,
+                target=orig_tgt,
+                weight=symmetric_weight,
+                asymmetric_weight=asymmetric_weight,
+                combined_weight=combined,
+                source_label=nodes[orig_src].label,
+                target_label=nodes[orig_tgt].label,
+                mismatch_loci=tuple(mismatch_loci),
+                asymmetric_mismatch_loci=tuple(asymmetric_loci),
             )
         )
 
-    mst_edges: list[DirectedEdge] = []
-    if len(active_nodes) > 1:
-        active_mst_edges = build_edmonds_mst_rootless(active_nodes, active_edges)
-        for edge in active_mst_edges:
-            original_source = active_indices[edge.source]
-            original_target = active_indices[edge.target]
-            mst_edges.append(edge_lookup[(original_source, original_target)])
-
-    for source, target in shortcuts:
-        mst_edges.append(edge_lookup[(source, target)])
-
-    mst_edges = _branch_recraft_v2(
-        nodes,
-        mst_edges,
-        edge_lookup,
-        dist,
-        weights,
-        len(loci),
-    )
+    mst_edges.sort(key=_edge_sort_key)
     return _to_payload(mst_edges)
 
 

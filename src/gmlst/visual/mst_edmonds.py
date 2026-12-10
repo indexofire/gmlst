@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from collections import deque
+from enum import StrEnum
+from typing import Any
+
+import numpy as np
 
 from gmlst.visual.mst_shared import (
     DirectedEdge,
     MstNode,
     _asymmetric_profile_difference,
     _profile_difference,
-    _resolved_allele_count,
-    asymmetric_profile_distance,
-    profile_distance,
-)
-from gmlst.visual.mst_shared import (
-    build_children_map as _build_children_map,
+    is_missing,
 )
 from gmlst.visual.mst_shared import (
     collect_descendants as _collect_descendants,
@@ -23,456 +24,700 @@ from gmlst.visual.mst_shared import (
     edge_sort_key as _edge_sort_key,
 )
 
+_NUMBA_MIN_CELLS = 50_000
+_NUMBA_BLOCK = 8
 
-def _build_directed_edges(
-    nodes: list[MstNode],
-    loci: list[str],
+
+def _import_numba() -> Any:
+    try:
+        import numba  # noqa: PLC0415 - optional JIT backend loaded lazily
+    except Exception:  # pragma: no cover - only when numba is unavailable
+        return None
+    return numba
+
+
+_NUMBA: Any = _import_numba()
+_logger = logging.getLogger(__name__)
+
+
+class _KernelState(StrEnum):
+    UNINITIALIZED = "uninitialized"
+    READY = "ready"
+    COMPILE_FAILED = "compile_failed"
+
+
+_KERNEL_LOCK = threading.Lock()
+_KERNEL_STATE: tuple[_KernelState, Any] = (_KernelState.UNINITIALIZED, None)
+
+
+def _compile_sym_asym_kernel(numba: Any) -> Any:
+    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
+    def kernel(
+        codes: np.ndarray,
+        sym: np.ndarray,
+        asym: np.ndarray,
+        include_missing: bool,
+        block: int,
+    ) -> None:
+        n, n_loci = codes.shape
+        blocks = (n + block - 1) // block
+        for block_idx in numba.prange(blocks):
+            start = block_idx * block
+            stop = min(start + block, n)
+            for i in range(start, stop):
+                row_i = codes[i]
+                for j in range(i + 1, n):
+                    row_j = codes[j]
+                    d_both = 0
+                    i_miss = 0
+                    j_miss = 0
+                    for k in range(n_loci):
+                        a = row_i[k]
+                        b = row_j[k]
+                        if a != 0 and b != 0:
+                            if a != b:
+                                d_both += 1
+                        elif a == 0 and b != 0:
+                            i_miss += 1
+                        elif a != 0 and b == 0:
+                            j_miss += 1
+                    if include_missing:
+                        total = d_both + i_miss + j_miss
+                        sym[i, j] = total
+                        sym[j, i] = total
+                        asym[i, j] = total
+                        asym[j, i] = total
+                    else:
+                        sym[i, j] = d_both
+                        sym[j, i] = d_both
+                        asym[i, j] = d_both + i_miss
+                        asym[j, i] = d_both + j_miss
+
+    return kernel
+
+
+def _get_sym_asym_kernel() -> Any:
+    global _KERNEL_STATE
+    if _NUMBA is None:
+        return None
+    with _KERNEL_LOCK:
+        state, kernel = _KERNEL_STATE
+        if state is _KernelState.READY:
+            return kernel
+        if state is _KernelState.COMPILE_FAILED:
+            return None
+        try:
+            compiled = _compile_sym_asym_kernel(_NUMBA)
+        except Exception:  # pragma: no cover - depends on numba build
+            _KERNEL_STATE = (_KernelState.COMPILE_FAILED, None)
+            _logger.warning(
+                "numba edmonds distance kernel unavailable; using numpy fallback",
+                exc_info=True,
+            )
+            return None
+        _KERNEL_STATE = (_KernelState.READY, compiled)
+        return compiled
+
+
+def _encode_raw_profiles(nodes: list[MstNode], n_loci: int) -> np.ndarray:
+    """Encode raw node profiles as int32 codes (0 = missing, 1..K per locus)."""
+    n = len(nodes)
+    codes = np.zeros((n, n_loci), dtype=np.int32)
+    if n == 0 or n_loci == 0:
+        return codes
+
+    token_maps: list[dict[str, int]] = [{} for _ in range(n_loci)]
+    for i, node in enumerate(nodes):
+        profile = node.profile
+        for j in range(n_loci):
+            val = profile[j]
+            if is_missing(val):
+                continue
+            mapping = token_maps[j]
+            code = mapping.get(val)
+            if code is None:
+                code = len(mapping) + 1
+                mapping[val] = code
+            codes[i, j] = code
+    return codes
+
+
+def _compute_sym_asym_matrices(
+    codes: np.ndarray,
     *,
     include_missing: bool,
-) -> list[DirectedEdge]:
-    max_symmetric = max(1, len(loci))
-    edges: list[DirectedEdge] = []
-    for source, source_node in enumerate(nodes):
-        for target, target_node in enumerate(nodes):
-            if source == target:
-                continue
-            symmetric_weight, mismatch_loci = _profile_difference(
-                source_node.profile,
-                target_node.profile,
-                loci,
-                include_missing=include_missing,
-            )
-            asymmetric_weight, asymmetric_loci = _asymmetric_profile_difference(
-                source_node.profile,
-                target_node.profile,
-                loci,
-                include_missing=include_missing,
-            )
-            combined_weight = asymmetric_weight * (max_symmetric + 1) + symmetric_weight
-            edges.append(
-                DirectedEdge(
-                    source=source,
-                    target=target,
-                    weight=symmetric_weight,
-                    asymmetric_weight=asymmetric_weight,
-                    combined_weight=combined_weight,
-                    source_label=source_node.label,
-                    target_label=target_node.label,
-                    mismatch_loci=tuple(mismatch_loci),
-                    asymmetric_mismatch_loci=tuple(asymmetric_loci),
-                )
-            )
-    return edges
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute pairwise symmetric and directed asymmetric distance matrices."""
+    n, n_loci = int(codes.shape[0]), int(codes.shape[1])
+    sym = np.zeros((n, n), dtype=np.int32)
+    asym = np.zeros((n, n), dtype=np.int32)
+    if n <= 1 or n_loci == 0:
+        return sym, asym
+
+    if n * n_loci >= _NUMBA_MIN_CELLS and _NUMBA is not None:
+        kernel = _get_sym_asym_kernel()
+        if kernel is not None:
+            try:
+                kernel(codes, sym, asym, include_missing, _NUMBA_BLOCK)
+                return sym, asym
+            except Exception:  # pragma: no cover - depends on numba build
+                sym.fill(0)
+                asym.fill(0)
+
+    present = codes != 0
+    for i in range(n - 1):
+        ci = codes[i]
+        pi = present[i]
+        co = codes[i + 1 :]
+        po = present[i + 1 :]
+        both = pi[None, :] & po
+        d_both = np.sum((ci[None, :] != co) & both, axis=1, dtype=np.int32)
+        i_miss = np.sum((~pi[None, :]) & po, axis=1, dtype=np.int32)
+        o_miss = np.sum(pi[None, :] & (~po), axis=1, dtype=np.int32)
+        if include_missing:
+            total = d_both + i_miss + o_miss
+            sym[i, i + 1 :] = total
+            sym[i + 1 :, i] = total
+            asym[i, i + 1 :] = total
+            asym[i + 1 :, i] = total
+        else:
+            sym[i, i + 1 :] = d_both
+            sym[i + 1 :, i] = d_both
+            asym[i, i + 1 :] = d_both + i_miss
+            asym[i + 1 :, i] = d_both + o_miss
+    return sym, asym
 
 
-def _build_parent_map(edges: list[DirectedEdge]) -> dict[int, int]:
-    return {edge.target: edge.source for edge in edges}
-
-
-def _collect_ancestors(parents: dict[int, int], node: int) -> set[int]:
-    ancestors: set[int] = set()
-    current = node
-    while current in parents:
-        current = parents[current]
-        if current in ancestors:
-            break
-        ancestors.add(current)
-    return ancestors
-
-
-def _recraft_candidate_score(
-    nodes: list[MstNode],
-    edge: DirectedEdge,
-    subtree_nodes: set[int],
-) -> tuple[int, int, float, int, int, int, str, int]:
-    parent_resolved = _resolved_allele_count(nodes[edge.source].profile)
-    child_resolved = _resolved_allele_count(nodes[edge.target].profile)
-    resolution_gap = max(0, child_resolved - parent_resolved)
-    subtree_resolution_gap = sum(
-        max(0, _resolved_allele_count(nodes[node_id].profile) - parent_resolved)
-        for node_id in subtree_nodes
-    )
-    return (
-        subtree_resolution_gap,
-        resolution_gap,
-        edge.combined_weight,
-        edge.asymmetric_weight,
-        -parent_resolved,
-        edge.weight,
-        edge.source_label.lower(),
-        edge.source,
-    )
-
-
-def _subtree_recraft_cost(
-    nodes: list[MstNode],
-    parent_profile: tuple[str, ...],
-    subtree_nodes: set[int],
-    loci_count: int,
-    *,
-    include_missing: bool,
-) -> tuple[int, int]:
-    max_symmetric = max(1, loci_count)
-    combined_total = 0
-    asymmetric_total = 0
-    for node_id in subtree_nodes:
-        child_profile = nodes[node_id].profile
-        symmetric_weight = profile_distance(
-            parent_profile,
-            child_profile,
-            include_missing=include_missing,
-        )
-        asymmetric_weight = asymmetric_profile_distance(
-            parent_profile,
-            child_profile,
-            include_missing=include_missing,
-        )
-        combined_total += asymmetric_weight * (max_symmetric + 1) + symmetric_weight
-        asymmetric_total += asymmetric_weight
-    return combined_total, asymmetric_total
-
-
-def _recraft_branching(
-    nodes: list[MstNode],
-    directed_edges: list[DirectedEdge],
-    selected_edges: list[DirectedEdge],
-    *,
-    include_missing: bool,
-    loci_count: int,
-) -> list[DirectedEdge]:
-    directed_by_target: dict[int, list[DirectedEdge]] = {}
-    for edge in directed_edges:
-        directed_by_target.setdefault(edge.target, []).append(edge)
-
-    selected = list(selected_edges)
-    pending = deque(range(len(nodes)))
-    while pending:
-        incoming = {edge.target: edge for edge in selected}
-        children = _build_children_map(selected)
-        parents = _build_parent_map(selected)
-        target = pending.popleft()
-        current_edge = incoming.get(target)
-        if current_edge is None:
-            continue
-
-        descendants = _collect_descendants(children, target)
-        current_subtree_cost = _subtree_recraft_cost(
-            nodes,
-            nodes[current_edge.source].profile,
-            descendants,
-            loci_count,
-            include_missing=include_missing,
-        )
-        candidates = []
-        for candidate in directed_by_target.get(target, []):
-            if (
-                candidate.source in descendants
-                or candidate.source == current_edge.source
-            ):
-                continue
-            if candidate.combined_weight > current_edge.combined_weight + 1:
-                continue
-            if (
-                candidate.combined_weight > current_edge.combined_weight
-                and current_edge.weight == 0
-            ):
-                continue
-            if candidate.asymmetric_weight > current_edge.asymmetric_weight:
-                continue
-            candidate_subtree_cost = _subtree_recraft_cost(
-                nodes,
-                nodes[candidate.source].profile,
-                descendants,
-                loci_count,
-                include_missing=include_missing,
-            )
-            if candidate_subtree_cost > current_subtree_cost:
-                continue
-            candidates.append(candidate)
-
-        if not candidates:
-            continue
-
-        best_candidate = min(
-            [current_edge, *candidates],
-            key=lambda edge: _recraft_candidate_score(nodes, edge, descendants),
-        )
-        if best_candidate == current_edge:
-            continue
-
-        old_parent = current_edge.source
-        new_parent = best_candidate.source
-        selected = [
-            best_candidate if edge.target == target else edge for edge in selected
-        ]
-
-        affected = set(descendants)
-        affected.add(target)
-        affected.add(old_parent)
-        affected.add(new_parent)
-        affected.update(children.get(old_parent, []))
-        affected.update(children.get(new_parent, []))
-        affected.update(_collect_ancestors(parents, old_parent))
-        affected.update(_collect_ancestors(parents, new_parent))
-        for node_id in sorted(affected):
-            pending.append(node_id)
-
-    return selected
-
-
-def _find_directed_cycle(selected: dict[int, DirectedEdge]) -> list[int] | None:
-    visited: set[int] = set()
-    for start in selected:
-        if start in visited:
+def _find_cycle_iterative(
+    act_idx: np.ndarray,
+    best_u: np.ndarray,
+    cur_root: int,
+    m: int,
+) -> list[int] | None:
+    """Detect a directed cycle in *best_u* among active nodes without recursion."""
+    visited = np.zeros(m, dtype=np.int8)  # 0=unseen, 1=in_path, 2=done
+    visited[cur_root] = 2
+    for start_np in act_idx:
+        start = int(start_np)
+        if visited[start] != 0:
             continue
         path: list[int] = []
-        position: dict[int, int] = {}
-        current = start
-        while current in selected:
-            if current in position:
-                return path[position[current] :]
-            if current in visited:
-                break
-            position[current] = len(path)
-            path.append(current)
-            current = selected[current].source
-        visited.update(path)
+        cur = start
+        while visited[cur] == 0:
+            visited[cur] = 1
+            path.append(cur)
+            cur = int(best_u[cur])
+        if visited[cur] == 1:
+            return path[path.index(cur) :]
+        for node in path:
+            visited[node] = 2
     return None
 
 
-def _select_min_incoming(
-    node_ids: set[int],
-    edges: list[DirectedEdge],
-    root: int,
-    edges_by_target: dict[int, list[DirectedEdge]] | None = None,
-) -> dict[int, DirectedEdge]:
-    """Pick each node's cheapest incoming edge (excluding the root).
-
-    When *edges_by_target* (edges pre-grouped by target, pre-sorted by
-    ``_edge_sort_key``) is supplied, this runs in O(n) per call instead of
-    scanning every edge — the dominant cost of the per-root arborescence
-    loop.
-    """
-    incoming: dict[int, DirectedEdge] = {}
-    if edges_by_target is None:
-        for edge in edges:
-            if (
-                edge.target == root
-                or edge.target not in node_ids
-                or edge.source not in node_ids
-            ):
-                continue
-            previous = incoming.get(edge.target)
-            if previous is None or _edge_sort_key(edge) < _edge_sort_key(previous):
-                incoming[edge.target] = edge
-        return incoming
-
-    for target, candidates in edges_by_target.items():
-        if target == root or target not in node_ids:
+def _unwind_contractions(
+    act_idx: np.ndarray,
+    best_u: np.ndarray,
+    orig_u: np.ndarray,
+    orig_v: np.ndarray,
+    comp_id: list[int],
+    parent_comp: list[int],
+    history: list[tuple[int, list[int], list[tuple[int, int]], int]],
+    cur_root: int,
+    m: int,
+) -> list[tuple[int, int] | None]:
+    """Expand contracted supernodes iteratively to recover original edges."""
+    entering: list[tuple[int, int] | None] = [None] * (2 * m)
+    for v_np in act_idx:
+        v = int(v_np)
+        if v == cur_root:
             continue
-        for edge in candidates:
-            if edge.source not in node_ids:
-                continue
-            incoming[target] = edge
-            break
-    return incoming
+        u = int(best_u[v])
+        entering[comp_id[v]] = (int(orig_u[u, v]), int(orig_v[u, v]))
 
-
-def _minimum_arborescence(
-    node_ids: set[int],
-    edges: list[DirectedEdge],
-    root: int,
-    *,
-    next_id: int,
-    edges_by_target: dict[int, list[DirectedEdge]] | None = None,
-) -> tuple[list[DirectedEdge], int]:
-    selected = _select_min_incoming(
-        node_ids, edges, root, edges_by_target=edges_by_target
-    )
-    cycle = _find_directed_cycle(selected)
-    if cycle is None:
-        return list(selected.values()), next_id
-
-    cycle_set = set(cycle)
-    cycle_incoming = {node: selected[node] for node in cycle}
-    supernode = next_id
-    next_id += 1
-
-    contracted_nodes = {node for node in node_ids if node not in cycle_set}
-    contracted_nodes.add(supernode)
-
-    contracted_edges: list[DirectedEdge] = []
-    enter_map: dict[tuple[int, int], tuple[DirectedEdge, int]] = {}
-    leave_map: dict[tuple[int, int], DirectedEdge] = {}
-
-    for edge in edges:
-        source_in_cycle = edge.source in cycle_set
-        target_in_cycle = edge.target in cycle_set
-        if source_in_cycle and target_in_cycle:
-            continue
-        if not source_in_cycle and not target_in_cycle:
-            contracted_edges.append(edge)
-            continue
-        if not source_in_cycle and target_in_cycle:
-            adjusted_weight = (
-                edge.combined_weight - cycle_incoming[edge.target].combined_weight
-            )
-            adjusted = DirectedEdge(
-                source=edge.source,
-                target=supernode,
-                weight=edge.weight,
-                asymmetric_weight=edge.asymmetric_weight,
-                combined_weight=adjusted_weight,
-                source_label=edge.source_label,
-                target_label=edge.target_label,
-                mismatch_loci=edge.mismatch_loci,
-                asymmetric_mismatch_loci=edge.asymmetric_mismatch_loci,
-            )
-            key = (adjusted.source, adjusted.target)
-            previous = enter_map.get(key)
-            if previous is None or _edge_sort_key(adjusted) < _edge_sort_key(
-                previous[0]
-            ):
-                enter_map[key] = (adjusted, edge.target)
-            continue
-        if source_in_cycle and not target_in_cycle:
-            adjusted = DirectedEdge(
-                source=supernode,
-                target=edge.target,
-                weight=edge.weight,
-                asymmetric_weight=edge.asymmetric_weight,
-                combined_weight=edge.combined_weight,
-                source_label=edge.source_label,
-                target_label=edge.target_label,
-                mismatch_loci=edge.mismatch_loci,
-                asymmetric_mismatch_loci=edge.asymmetric_mismatch_loci,
-            )
-            key = (adjusted.source, adjusted.target)
-            previous = leave_map.get(key)
-            if previous is None or _edge_sort_key(adjusted) < _edge_sort_key(previous):
-                leave_map[key] = edge
-
-    contracted_edges.extend(adjusted for adjusted, _target in enter_map.values())
-    contracted_edges.extend(
-        DirectedEdge(
-            source=adjusted.source,
-            target=adjusted.target,
-            weight=adjusted.weight,
-            asymmetric_weight=adjusted.asymmetric_weight,
-            combined_weight=adjusted.combined_weight,
-            source_label=adjusted.source_label,
-            target_label=adjusted.target_label,
-            mismatch_loci=adjusted.mismatch_loci,
-            asymmetric_mismatch_loci=adjusted.asymmetric_mismatch_loci,
-        )
-        for adjusted in (
-            DirectedEdge(
-                source=supernode,
-                target=edge.target,
-                weight=edge.weight,
-                asymmetric_weight=edge.asymmetric_weight,
-                combined_weight=edge.combined_weight,
-                source_label=edge.source_label,
-                target_label=edge.target_label,
-                mismatch_loci=edge.mismatch_loci,
-                asymmetric_mismatch_loci=edge.asymmetric_mismatch_loci,
-            )
-            for edge in leave_map.values()
-        )
-    )
-
-    contracted_root = supernode if root in cycle_set else root
-    contracted_solution, next_id = _minimum_arborescence(
-        contracted_nodes,
-        contracted_edges,
-        contracted_root,
-        next_id=next_id,
-    )
-
-    expanded: list[DirectedEdge] = []
-    replaced_target: int | None = None
-    for edge in contracted_solution:
-        if edge.target == supernode:
-            _original_adjusted, original_target = enter_map[(edge.source, edge.target)]
-            replaced_target = original_target
-            expanded.append(
-                next(
-                    original
-                    for original in edges
-                    if original.source == edge.source
-                    and original.target == original_target
-                )
-            )
-        elif edge.source == supernode:
-            expanded.append(leave_map[(edge.source, edge.target)])
+    for s_id, child_comps, cyc_edges, root_child in reversed(history):
+        if root_child != -1:
+            skip_child = root_child
         else:
-            expanded.append(edge)
+            parent_edge = entering[s_id]
+            if parent_edge is None:
+                raise RuntimeError("Missing entering edge for contracted supernode")
+            eu, ev = parent_edge
+            cur_c = ev
+            while parent_comp[cur_c] != s_id:
+                cur_c = parent_comp[cur_c]
+            skip_child = cur_c
+            entering[skip_child] = (eu, ev)
+        for ck, ce in zip(child_comps, cyc_edges, strict=True):
+            if ck != skip_child:
+                entering[ck] = ce
+    return entering
 
-    skip_target = root if root in cycle_set else replaced_target
-    for node in cycle:
-        if node != skip_target:
-            expanded.append(cycle_incoming[node])
-    return expanded, next_id
+
+def solve_rootless_arborescence(cost: np.ndarray) -> list[tuple[int, int]]:
+    """Iterative dense Chu-Liu/Edmonds rootless minimum spanning arborescence.
+
+    Given a dense ``(k, k)`` ``float64`` directed cost matrix (``np.inf`` for
+    forbidden edges), attaches a synthetic super-root with finite large weight
+    ``big_m`` so that optimal root selection preserves cycle-break savings
+    without recursion or ``inf - w`` arithmetic loss.
+    """
+    k = int(cost.shape[0])
+    if k <= 1:
+        return []
+
+    m = k + 1
+    root = k
+    finite_mask = np.isfinite(cost)
+    finite_max = float(np.max(cost[finite_mask])) if np.any(finite_mask) else 0.0
+    big_m = float(k) * (max(finite_max, 0.0) + 1.0) + 100.0
+
+    w = np.full((m, m), np.inf, dtype=np.float64)
+    w[:k, :k] = cost
+    np.fill_diagonal(w, np.inf)
+    w[:, root] = np.inf
+    w[root, :k] = big_m
+
+    orig_u = np.broadcast_to(np.arange(m, dtype=np.int32)[:, None], (m, m)).copy()
+    orig_v = np.broadcast_to(np.arange(m, dtype=np.int32)[None, :], (m, m)).copy()
+    active = np.ones(m, dtype=bool)
+    comp_id = list(range(m))
+    parent_comp = [-1] * (2 * m)
+    history: list[tuple[int, list[int], list[tuple[int, int]], int]] = []
+    cur_root = root
+    best_u = np.argmin(w, axis=0)
+
+    while True:
+        act_idx = np.flatnonzero(active)
+        cycle = _find_cycle_iterative(act_idx, best_u, cur_root, m)
+        if cycle is None:
+            entering = _unwind_contractions(
+                act_idx,
+                best_u,
+                orig_u,
+                orig_v,
+                comp_id,
+                parent_comp,
+                history,
+                cur_root,
+                m,
+            )
+            result: list[tuple[int, int]] = []
+            for v in range(k):
+                pair = entering[v]
+                if (
+                    pair is not None
+                    and pair[0] != root
+                    and np.isfinite(cost[pair[0], pair[1]])
+                ):
+                    result.append(pair)
+            return result
+
+        cyc_arr = np.asarray(cycle, dtype=np.int32)
+        in_u = best_u[cyc_arr]
+        in_weights = w[in_u, cyc_arr]
+        child_comps = [comp_id[c] for c in cycle]
+        cyc_edges = [
+            (int(orig_u[int(in_u[idx]), c]), int(orig_v[int(in_u[idx]), c]))
+            for idx, c in enumerate(cycle)
+        ]
+        s_id = m + len(history)
+        for ck in child_comps:
+            parent_comp[ck] = s_id
+        root_child = comp_id[cur_root] if cur_root in cycle else -1
+        history.append((s_id, child_comps, cyc_edges, root_child))
+
+        rep = int(cycle[0])
+        cyc_mask = np.zeros(m, dtype=bool)
+        cyc_mask[cyc_arr] = True
+        outside = np.flatnonzero(active & (~cyc_mask))
+
+        if outside.size > 0:
+            row_idx = np.arange(outside.size)
+            adj_in = w[np.ix_(outside, cyc_arr)] - in_weights[None, :]
+            best_j = np.argmin(adj_in, axis=1)
+            chosen_c = cyc_arr[best_j]
+            w[outside, rep] = adj_in[row_idx, best_j]
+            orig_u[outside, rep] = orig_u[outside, chosen_c]
+            orig_v[outside, rep] = orig_v[outside, chosen_c]
+
+            out_sub = w[np.ix_(cyc_arr, outside)]
+            best_i = np.argmin(out_sub, axis=0)
+            chosen_sc = cyc_arr[best_i]
+            w[rep, outside] = out_sub[best_i, row_idx]
+            orig_u[rep, outside] = orig_u[chosen_sc, outside]
+            orig_v[rep, outside] = orig_v[chosen_sc, outside]
+
+        dead = cyc_arr[1:]
+        active[dead] = False
+        w[dead, :] = np.inf
+        w[:, dead] = np.inf
+        w[rep, rep] = np.inf
+        comp_id[rep] = s_id
+        if root_child != -1:
+            cur_root = rep
+            w[:, cur_root] = np.inf
+
+        best_u[rep] = int(np.argmin(w[:, rep]))
+        dirty = outside[cyc_mask[best_u[outside]]]
+        if dirty.size > 0:
+            best_u[dirty] = np.argmin(w[:, dirty], axis=0)
 
 
-def _build_mst_edges(
+def _solve_lex_arborescence(
+    w_hi_in: np.ndarray,
+    w_lo_in: np.ndarray,
+    tie_rank: np.ndarray,
+    root: int,
+) -> list[tuple[int, int]]:
+    """Iterative exact 2-part int64 lexicographic Chu-Liu/Edmonds solver."""
+    m = int(w_hi_in.shape[0])
+    inf_val = int(np.iinfo(np.int64).max // 4)
+    inf_half = inf_val // 2
+
+    w_hi = w_hi_in.copy()
+    w_lo = w_lo_in.copy()
+    np.fill_diagonal(w_hi, inf_val)
+    w_hi[:, root] = inf_val
+
+    orig_u = np.broadcast_to(np.arange(m, dtype=np.int32)[:, None], (m, m)).copy()
+    orig_v = np.broadcast_to(np.arange(m, dtype=np.int32)[None, :], (m, m)).copy()
+    tie_uv = (
+        tie_rank[:, None].astype(np.int64) * m + tie_rank[None, :].astype(np.int64)
+    ).copy()
+
+    active = np.ones(m, dtype=bool)
+    comp_id = list(range(m))
+    parent_comp = [-1] * (2 * m)
+    history: list[tuple[int, list[int], list[tuple[int, int]], int]] = []
+    cur_root = root
+
+    def _best_col_arg(col_idx: np.ndarray) -> np.ndarray:
+        sub_hi = w_hi[:, col_idx]
+        min_hi = np.min(sub_hi, axis=0)
+        m_hi = sub_hi == min_hi[None, :]
+        sub_lo = np.where(m_hi, w_lo[:, col_idx], inf_val)
+        min_lo = np.min(sub_lo, axis=0)
+        m_lo = m_hi & (w_lo[:, col_idx] == min_lo[None, :])
+        return np.argmin(np.where(m_lo, tie_uv[:, col_idx], inf_val), axis=0)
+
+    best_u = _best_col_arg(np.arange(m, dtype=np.intp))
+
+    while True:
+        act_idx = np.flatnonzero(active)
+        cycle = _find_cycle_iterative(act_idx, best_u, cur_root, m)
+        if cycle is None:
+            entering = _unwind_contractions(
+                act_idx,
+                best_u,
+                orig_u,
+                orig_v,
+                comp_id,
+                parent_comp,
+                history,
+                cur_root,
+                m,
+            )
+            result: list[tuple[int, int]] = []
+            for v in range(m):
+                if v == root:
+                    continue
+                pair = entering[v]
+                if pair is not None:
+                    result.append(pair)
+            return result
+
+        cyc_arr = np.asarray(cycle, dtype=np.int32)
+        in_u = best_u[cyc_arr]
+        in_hi = w_hi[in_u, cyc_arr]
+        in_lo = w_lo[in_u, cyc_arr]
+        child_comps = [comp_id[c] for c in cycle]
+        cyc_edges = [
+            (int(orig_u[int(in_u[idx]), c]), int(orig_v[int(in_u[idx]), c]))
+            for idx, c in enumerate(cycle)
+        ]
+        s_id = m + len(history)
+        for ck in child_comps:
+            parent_comp[ck] = s_id
+        root_child = comp_id[cur_root] if cur_root in cycle else -1
+        history.append((s_id, child_comps, cyc_edges, root_child))
+
+        rep = int(cycle[0])
+        cyc_mask = np.zeros(m, dtype=bool)
+        cyc_mask[cyc_arr] = True
+        outside = np.flatnonzero(active & (~cyc_mask))
+
+        if outside.size > 0:
+            row_idx = np.arange(outside.size)
+            in_hi_sub = w_hi[np.ix_(outside, cyc_arr)]
+            in_lo_sub = w_lo[np.ix_(outside, cyc_arr)]
+            adj_hi = np.where(
+                in_hi_sub >= inf_half, inf_val, in_hi_sub - in_hi[None, :]
+            )
+            adj_lo = np.where(
+                in_hi_sub >= inf_half, inf_val, in_lo_sub - in_lo[None, :]
+            )
+            adj_t = tie_uv[np.ix_(outside, cyc_arr)]
+            min_hi = np.min(adj_hi, axis=1)
+            m_hi = adj_hi == min_hi[:, None]
+            min_lo = np.min(np.where(m_hi, adj_lo, inf_val), axis=1)
+            m_lo = m_hi & (adj_lo == min_lo[:, None])
+            best_j = np.argmin(np.where(m_lo, adj_t, inf_val), axis=1)
+            chosen_c = cyc_arr[best_j]
+            w_hi[outside, rep] = adj_hi[row_idx, best_j]
+            w_lo[outside, rep] = adj_lo[row_idx, best_j]
+            tie_uv[outside, rep] = adj_t[row_idx, best_j]
+            orig_u[outside, rep] = orig_u[outside, chosen_c]
+            orig_v[outside, rep] = orig_v[outside, chosen_c]
+
+            out_hi = w_hi[np.ix_(cyc_arr, outside)]
+            out_lo = w_lo[np.ix_(cyc_arr, outside)]
+            out_t = tie_uv[np.ix_(cyc_arr, outside)]
+            min_ohi = np.min(out_hi, axis=0)
+            mo_hi = out_hi == min_ohi[None, :]
+            min_olo = np.min(np.where(mo_hi, out_lo, inf_val), axis=0)
+            mo_lo = mo_hi & (out_lo == min_olo[None, :])
+            best_i = np.argmin(np.where(mo_lo, out_t, inf_val), axis=0)
+            chosen_sc = cyc_arr[best_i]
+            w_hi[rep, outside] = out_hi[best_i, row_idx]
+            w_lo[rep, outside] = out_lo[best_i, row_idx]
+            tie_uv[rep, outside] = out_t[best_i, row_idx]
+            orig_u[rep, outside] = orig_u[chosen_sc, outside]
+            orig_v[rep, outside] = orig_v[chosen_sc, outside]
+
+        dead = cyc_arr[1:]
+        active[dead] = False
+        w_hi[dead, :] = inf_val
+        w_hi[:, dead] = inf_val
+        w_hi[rep, rep] = inf_val
+        comp_id[rep] = s_id
+        if root_child != -1:
+            cur_root = rep
+            w_hi[:, cur_root] = inf_val
+
+        dirty = np.concatenate(
+            (np.array([rep], dtype=np.intp), outside[cyc_mask[best_u[outside]]])
+        )
+        best_u[dirty] = _best_col_arg(dirty)
+
+
+def _recraft_score(
+    source: int,
+    target: int,
+    target_res: int,
+    desc_res: np.ndarray,
+    resolved: np.ndarray,
+    comb_mat: np.ndarray,
+    asym_mat: np.ndarray,
+    sym_mat: np.ndarray,
+    labels_lower: list[str],
+) -> tuple[int, int, int, int, int, int, str, int]:
+    parent_res = int(resolved[source])
+    res_gap = max(0, target_res - parent_res)
+    sub_gap = int(np.maximum(0, desc_res - parent_res).sum())
+    return (
+        sub_gap,
+        res_gap,
+        int(comb_mat[source, target]),
+        int(asym_mat[source, target]),
+        -parent_res,
+        int(sym_mat[source, target]),
+        labels_lower[source],
+        source,
+    )
+
+
+def _recraft_branching_matrix(
+    nodes: list[MstNode],
+    selected_pairs: list[tuple[int, int]],
+    codes: np.ndarray,
+    sym_mat: np.ndarray,
+    asym_mat: np.ndarray,
+    comb_mat: np.ndarray,
+) -> dict[int, int]:
+    """Subtree-resolution-aware branching recrafting backed by distance matrices."""
+    n = len(nodes)
+    resolved = (codes != 0).sum(axis=1, dtype=np.int32)
+    parent_of: dict[int, int] = {v: u for u, v in selected_pairs}
+    children: dict[int, list[int]] = {}
+    for u, v in selected_pairs:
+        children.setdefault(u, []).append(v)
+
+    pending: deque[int] = deque(range(n))
+    in_pending: set[int] = set(range(n))
+    all_idx = np.arange(n, dtype=np.int32)
+    labels_lower = [node.label.lower() for node in nodes]
+
+    while pending:
+        target = pending.popleft()
+        in_pending.discard(target)
+        cur_src = parent_of.get(target)
+        if cur_src is None:
+            continue
+
+        descendants = _collect_descendants(children, target)
+        desc_arr = np.fromiter(descendants, dtype=np.int32, count=len(descendants))
+        cur_comb = int(comb_mat[cur_src, target])
+        cur_asym = int(asym_mat[cur_src, target])
+        cur_sym = int(sym_mat[cur_src, target])
+
+        mask = (comb_mat[:, target] <= cur_comb + 1) & (asym_mat[:, target] <= cur_asym)
+        if cur_sym == 0:
+            mask &= comb_mat[:, target] <= cur_comb
+        mask[target] = False
+        mask[cur_src] = False
+        mask[desc_arr] = False
+        cand_srcs = all_idx[mask]
+        if cand_srcs.size == 0:
+            continue
+
+        cur_sub_cost = (
+            int(comb_mat[cur_src, desc_arr].sum()),
+            int(asym_mat[cur_src, desc_arr].sum()),
+        )
+        valid_srcs: list[int] = []
+        for s_np in cand_srcs:
+            s = int(s_np)
+            sub_cost = (
+                int(comb_mat[s, desc_arr].sum()),
+                int(asym_mat[s, desc_arr].sum()),
+            )
+            if sub_cost <= cur_sub_cost:
+                valid_srcs.append(s)
+        if not valid_srcs:
+            continue
+
+        target_res = int(resolved[target])
+        desc_res = resolved[desc_arr]
+
+        best_src = min(
+            [cur_src, *valid_srcs],
+            key=lambda source: _recraft_score(
+                source,
+                target,
+                target_res,
+                desc_res,
+                resolved,
+                comb_mat,
+                asym_mat,
+                sym_mat,
+                labels_lower,
+            ),
+        )
+        if best_src == cur_src:
+            continue
+
+        old_parent = cur_src
+        parent_of[target] = best_src
+        children[old_parent].remove(target)
+        children.setdefault(best_src, []).append(target)
+
+        affected = set(descendants)
+        affected.update((target, old_parent, best_src))
+        affected.update(children.get(old_parent, []))
+        affected.update(children.get(best_src, []))
+        for anc_start in (old_parent, best_src):
+            cur_anc = anc_start
+            seen_anc: set[int] = set()
+            while cur_anc in parent_of:
+                cur_anc = parent_of[cur_anc]
+                if cur_anc in seen_anc:
+                    break
+                seen_anc.add(cur_anc)
+                affected.add(cur_anc)
+
+        for node_id in sorted(affected):
+            if node_id not in in_pending:
+                pending.append(node_id)
+                in_pending.add(node_id)
+
+    return parent_of
+
+
+def build_edmonds_mst(
     nodes: list[MstNode],
     loci: list[str],
     *,
     include_missing: bool,
 ) -> list[dict[str, object]]:
-    node_count = len(nodes)
-    if node_count <= 1:
+    """Build a directed MST over *nodes* using Edmonds' arborescence algorithm.
+
+    Finds the globally optimal rooted branching (minimizing combined then
+    asymmetric weight with deterministic root tie-breaking) in a single
+    iterative dense Chu-Liu/Edmonds pass, then applies a matrix-backed
+    recrafting pass toward higher-resolution profiles.
+    """
+    n = len(nodes)
+    if n <= 1:
         return []
 
-    directed_edges = _build_directed_edges(
-        nodes,
-        loci,
-        include_missing=include_missing,
+    n_loci = len(loci)
+    codes = _encode_raw_profiles(nodes, n_loci)
+    sym_mat, asym_mat = _compute_sym_asym_matrices(
+        codes, include_missing=include_missing
     )
-    best_edges: list[DirectedEdge] | None = None
-    best_score: tuple[float, int, str, int] | None = None
-    next_id = node_count
+    max_symmetric = max(1, n_loci)
+    comb_mat = asym_mat.astype(np.int64) * (max_symmetric + 1) + sym_mat.astype(
+        np.int64
+    )
 
-    # Pre-group edges by target (sorted by _edge_sort_key) so each root's
-    # _select_min_incoming is O(n) instead of O(E) — turns the per-root
-    # loop from O(n*E) into O(n^2) for this stage.
-    edges_by_target: dict[int, list[DirectedEdge]] = {}
-    for edge in directed_edges:
-        edges_by_target.setdefault(edge.target, []).append(edge)
-    for candidates in edges_by_target.values():
-        candidates.sort(key=_edge_sort_key)
+    order = sorted(range(n), key=lambda idx: (nodes[idx].label.lower(), idx))
+    label_rank = np.empty(n + 1, dtype=np.int64)
+    for rank, idx in enumerate(order):
+        label_rank[idx] = rank
+    label_rank[n] = n
 
-    for root in range(node_count):
-        candidate_edges, next_id = _minimum_arborescence(
-            set(range(node_count)),
-            directed_edges,
-            root,
-            next_id=next_id,
-            edges_by_target=edges_by_target,
-        )
-        combined_total = sum(edge.combined_weight for edge in candidate_edges)
-        asymmetric_total = sum(edge.asymmetric_weight for edge in candidate_edges)
-        candidate_score = (
-            combined_total,
-            asymmetric_total,
-            nodes[root].label.lower(),
-            root,
-        )
-        if best_score is None or candidate_score < best_score:
-            best_score = candidate_score
-            best_edges = candidate_edges
+    inf_val = int(np.iinfo(np.int64).max // 4)
+    max_comb = int(comb_mat.max()) if comb_mat.size > 0 else 0
+    big_m = n * (max_comb + 1) + 1
+    w_hi = np.full((n + 1, n + 1), inf_val, dtype=np.int64)
+    w_lo = np.zeros((n + 1, n + 1), dtype=np.int64)
+    w_hi[:n, :n] = comb_mat
+    w_lo[:n, :n] = asym_mat.astype(np.int64) * (n + 1)
+    w_hi[n, :n] = big_m
+    w_lo[n, :n] = label_rank[:n]
 
-    if best_edges is None:
+    raw_pairs = _solve_lex_arborescence(w_hi, w_lo, label_rank, root=n)
+    selected_pairs = [(u, v) for u, v in raw_pairs if u != n and v != n]
+    if len(selected_pairs) != n - 1:
         raise RuntimeError("Edmonds algorithm produced no valid arborescence")
-    best_edges = _recraft_branching(
+
+    parent_of = _recraft_branching_matrix(
         nodes,
-        directed_edges,
-        best_edges,
-        include_missing=include_missing,
-        loci_count=len(loci),
+        selected_pairs,
+        codes,
+        sym_mat,
+        asym_mat,
+        comb_mat,
     )
-    best_edges.sort(key=_edge_sort_key)
+
+    final_edges: list[DirectedEdge] = []
+    for target, source in parent_of.items():
+        symmetric_weight, mismatch_loci = _profile_difference(
+            nodes[source].profile,
+            nodes[target].profile,
+            loci,
+            include_missing=include_missing,
+        )
+        asymmetric_weight, asymmetric_loci = _asymmetric_profile_difference(
+            nodes[source].profile,
+            nodes[target].profile,
+            loci,
+            include_missing=include_missing,
+        )
+        final_edges.append(
+            DirectedEdge(
+                source=source,
+                target=target,
+                weight=symmetric_weight,
+                asymmetric_weight=asymmetric_weight,
+                combined_weight=int(comb_mat[source, target]),
+                source_label=nodes[source].label,
+                target_label=nodes[target].label,
+                mismatch_loci=tuple(mismatch_loci),
+                asymmetric_mismatch_loci=tuple(asymmetric_loci),
+            )
+        )
+    final_edges.sort(key=_edge_sort_key)
     return [
         {
             "source": edge.source,
@@ -485,24 +730,8 @@ def _build_mst_edges(
             "mismatch_loci": list(edge.mismatch_loci),
             "asymmetric_mismatch_loci": list(edge.asymmetric_mismatch_loci),
         }
-        for edge in best_edges
+        for edge in final_edges
     ]
-
-
-def build_edmonds_mst(
-    nodes: list[MstNode],
-    loci: list[str],
-    *,
-    include_missing: bool,
-) -> list[dict[str, object]]:
-    """Build a directed MST over *nodes* using Edmonds' arborescence algorithm.
-
-    Tries every node as root, keeps the cheapest branching (combined then
-    asymmetric weight), then applies a recrafting pass that re-parents
-    subtrees toward higher-resolution profiles. Returns payload-style edge
-    dicts sorted deterministically.
-    """
-    return _build_mst_edges(nodes, loci, include_missing=include_missing)
 
 
 def build_edmonds_mst_rootless(
@@ -511,39 +740,30 @@ def build_edmonds_mst_rootless(
 ) -> list[DirectedEdge]:
     """Find minimum spanning arborescence without a pre-specified root.
 
-    Uses a synthetic super-root with zero-cost edges to all real nodes.
-    Run Edmonds' algorithm once, then remove the super-root edge.
+    Deduplicates parallel edges deterministically, solves with the iterative
+    dense rootless Chu-Liu/Edmonds solver using a finite synthetic super-root
+    weight, and maps selected arcs back to their original ``DirectedEdge``.
     """
-    if len(nodes) <= 1:
+    n = len(nodes)
+    if n <= 1:
         return []
 
-    super_root = len(nodes)
-    extended_edges = list(edges)
-    for i in range(len(nodes)):
-        extended_edges.append(
-            DirectedEdge(
-                source=super_root,
-                target=i,
-                weight=0,
-                asymmetric_weight=0,
-                combined_weight=float("inf"),  # prefer real edges over super-root
-                source_label="__super_root__",
-                target_label=nodes[i].label,
-                mismatch_loci=(),
-                asymmetric_mismatch_loci=(),
-            )
-        )
+    best_edge: dict[tuple[int, int], DirectedEdge] = {}
+    for edge in edges:
+        if (
+            edge.source == edge.target
+            or not (0 <= edge.source < n)
+            or not (0 <= edge.target < n)
+        ):
+            continue
+        key = (edge.source, edge.target)
+        previous = best_edge.get(key)
+        if previous is None or _edge_sort_key(edge) < _edge_sort_key(previous):
+            best_edge[key] = edge
 
-    node_ids = set(range(len(nodes))) | {super_root}
-    result_edges, _ = _minimum_arborescence(
-        node_ids,
-        extended_edges,
-        super_root,
-        next_id=super_root + 1,
-    )
+    cost = np.full((n, n), np.inf, dtype=np.float64)
+    for (source, target), edge in best_edge.items():
+        cost[source, target] = float(edge.combined_weight)
 
-    return [
-        edge
-        for edge in result_edges
-        if edge.source != super_root and edge.target != super_root
-    ]
+    selected_pairs = solve_rootless_arborescence(cost)
+    return [best_edge[pair] for pair in selected_pairs if pair in best_edge]
