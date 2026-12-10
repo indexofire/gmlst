@@ -81,6 +81,31 @@ import { formatNumber } from "./format.js";
 import { fetchMst, fetchDistanceMatrix, fetchAlleleHeatmap, fetchCompareResults, fetchCompareLoci } from "./mstApi.js";
 import { parseSessionState } from "./sessionPersistence.js";
 import { buildGraphStats } from "./mstStats.js";
+import {
+  beginPanGesture,
+  beginPinchGesture,
+  createGestureState,
+  createJobState,
+  dismissJobError,
+  endGesture,
+  extractTimelineSteps,
+  failJob,
+  finishJob,
+  isAbortError,
+  nextTimelineValue,
+  resolveNodeHighlight,
+  shouldRefreshLayoutInspection,
+  startJob,
+} from "./visualState.js";
+
+import {
+  buildOverviewMetrics,
+  buildViewSubtitle,
+  parseViewStateParams,
+  resolveLongBranchThreshold,
+  resolveRestoredView,
+  serializeViewStateParams,
+} from "./visualWorkspace.js";
 
 const VISUAL_TITLE_FALLBACK = "gmlst visual web";
 
@@ -110,7 +135,8 @@ export default {
       title:
         document.querySelector('meta[name="gmlst-visual-title"]')?.content ||
         VISUAL_TITLE_FALLBACK,
-      _building: false,
+      buildJob: createJobState(),
+      locusDiffJob: createJobState(),
       sidebarCollapsed: false,
       isFullscreen: false,
       theme: "auto",
@@ -146,10 +172,10 @@ export default {
       edgeLengthScale: 50,
       longBranchMode: "normal",
       longBranchThreshold: 0,
-      _legendSelectValue: "",
-      _hiddenNodeIds: {},
-      _customNodeColors: {},
-      _nodeColorPickerTarget: null,
+      legendSelectValue: "",
+      hiddenNodeIds: {},
+      customNodeColors: {},
+      nodeColorPickerTarget: null,
       nodeColorPickerValue: "#2563eb",
       colorScheme: "default",
       colorBy: "",
@@ -174,6 +200,9 @@ export default {
       clusterFilter: "",
       distanceMatrix: [],
       matrixLabels: [],
+      matrixTableRows: [],
+      heatmapLabels: [],
+      heatmapTableRows: [],
       heatmapLoci: [],
       heatmapCells: [],
       heatmapLocusQuery: "",
@@ -201,6 +230,7 @@ export default {
         tx: 0,
         ty: 0,
       },
+      hasFittedCamera: false,
       dragging: false,
       dragStart: null,
       graphGroup: null,
@@ -213,7 +243,6 @@ export default {
       },
       inspectedItem: null,
       multiSelectedNodeIds: [],
-      showComparePanel: false,
       timelineField: "",
       timelineValue: 0,
       timelinePlaying: false,
@@ -231,6 +260,12 @@ export default {
     };
   },
   computed: {
+    isBuilding() {
+      return this.buildJob.status === "loading";
+    },
+    hasAnyResult() {
+      return Boolean(this.lastData || this.hasCompareData);
+    },
     hasProfileInput() {
       return this.tsvText.trim().length > 0;
     },
@@ -294,74 +329,34 @@ export default {
       return VIEW_TITLES[this.analysisView] || "Analysis";
     },
     viewSubtitle() {
-      if (this.statsLine.startsWith("Error:")) {
-        return this.statsLine;
-      }
-      switch (this.analysisView) {
-        case "matrix":
-          return this.hasMatrixData
-            ? `Rendered ${this.matrixLabels.length} × ${this.matrixLabels.length} distance matrix.`
-            : "No distance matrix yet — build one from your profile table.";
-        case "heatmap":
-          return this.hasHeatmapData
-            ? `Rendered ${this.matrixLabels.length} × ${this.heatmapLoci.length} allele heatmap.`
-            : "No allele heatmap yet — build one from your profile table.";
-        case "compare":
-          return this.hasCompareData
-            ? `Compared ${this.compareResultRows.length} samples across two result sets.`
-            : "No comparison yet — compare two result TSVs to see differences.";
-        case "summary":
-          return this.summaryData
-            ? `${this.summaryData.sample_count} samples · ${this.summaryData.mst_summary.edges} edges · ${this.summaryData.cluster_count} clusters`
-            : "Build an MST first to see the analysis summary.";
-        case "stats":
-          return this.statsData
-            ? `${this.statsData.nodeCount} samples · ${this.statsData.edgeCount} edges · median weight ${this.statsData.weightMedian}`
-            : "Build an MST first to see statistics.";
-        default:
-          return this.hasGraphData
-            ? this.statsLine
-            : "No graph rendered yet — build an MST to see sample relationships.";
-      }
+      return buildViewSubtitle({
+        buildJob: this.buildJob,
+        analysisView: this.analysisView,
+        hasGraphData: this.hasGraphData,
+        hasMatrixData: this.hasMatrixData,
+        hasHeatmapData: this.hasHeatmapData,
+        hasCompareData: this.hasCompareData,
+        matrixLabels: this.matrixLabels,
+        heatmapLabels: this.heatmapLabels,
+        heatmapLoci: this.heatmapLoci,
+        compareResultRows: this.compareResultRows,
+        summaryData: this.summaryData,
+        statsData: this.statsData,
+        statsLine: this.statsLine,
+      });
     },
     overviewMetrics() {
-      const metaFields = this.metadataFields.length;
-      switch (this.analysisView) {
-        case "matrix":
-          return [
-            { label: "Samples", value: this.matrixLabels.length || "-" },
-            { label: "Cells", value: this.hasMatrixData ? this.matrixLabels.length ** 2 : "-" },
-            { label: "Meta", value: metaFields },
-          ];
-        case "heatmap":
-          return [
-            { label: "Samples", value: this.matrixLabels.length || "-" },
-            { label: "Loci", value: this.heatmapLoci.length || "-" },
-            { label: "Meta", value: metaFields },
-          ];
-        case "compare":
-          return [
-            { label: "Matched", value: this.compareResultsSummary?.matched_samples ?? "-" },
-            { label: "Different ST", value: this.compareResultsSummary?.different_st ?? "-" },
-            {
-              label: "Locus diff",
-              value: this.compareResultsSummary?.samples_with_locus_differences ?? "-",
-            },
-          ];
-        case "summary":
-        case "stats":
-          return [
-            { label: "Samples", value: this.statsData?.nodeCount ?? "-" },
-            { label: "Edges", value: this.statsData?.edgeCount ?? "-" },
-            { label: "Meta", value: metaFields },
-          ];
-        default:
-          return [
-            { label: "Nodes", value: this.summary.nodes },
-            { label: "Edges", value: this.summary.edges },
-            { label: "Meta", value: this.summary.metaFields },
-          ];
-      }
+      return buildOverviewMetrics({
+        analysisView: this.analysisView,
+        metadataFields: this.metadataFields,
+        matrixLabels: this.matrixLabels,
+        hasMatrixData: this.hasMatrixData,
+        heatmapLabels: this.heatmapLabels,
+        heatmapLoci: this.heatmapLoci,
+        compareResultsSummary: this.compareResultsSummary,
+        statsData: this.statsData,
+        summary: this.summary,
+      });
     },
     statusKindClass() {
       return {
@@ -478,10 +473,11 @@ export default {
       };
     },
     filteredDistanceMatrixBaseView() {
+      const rows = this.matrixTableRows.length ? this.matrixTableRows : this.tableRows;
       return filterDistanceMatrix(
         this.matrixLabels,
         this.distanceMatrix,
-        this.tableRows,
+        rows,
         this.clusterFilter,
       );
     },
@@ -520,11 +516,13 @@ export default {
       };
     },
     filteredHeatmapBaseView() {
+      const labels = this.heatmapLabels.length ? this.heatmapLabels : this.matrixLabels;
+      const rows = this.heatmapTableRows.length ? this.heatmapTableRows : this.tableRows;
       return filterAlleleHeatmap(
-        this.matrixLabels,
+        labels,
         this.heatmapLoci,
         this.heatmapCells,
-        this.tableRows,
+        rows,
         this.clusterFilter,
       );
     },
@@ -535,20 +533,24 @@ export default {
       return this.filteredHeatmapBaseView.labels.length;
     },
     heatmapAnnotationRows() {
-      const colorMap = colorMapFor(this.tableRows, this.colorBy, this.colorScheme);
+      const rows = this.heatmapTableRows.length ? this.heatmapTableRows : this.tableRows;
+      const colorMap = colorMapFor(rows, this.colorBy, this.colorScheme);
       return heatmapAnnotations(
         this.filteredHeatmapView.labels,
-        this.tableRows,
+        rows,
         this.colorBy,
         colorMap,
       );
     },
-    filteredHeatmapLociView() {
-      const raw = filterAlleleHeatmapLoci(
+    filteredHeatmapLociBaseView() {
+      return filterAlleleHeatmapLoci(
         this.filteredHeatmapView.loci,
         this.filteredHeatmapView.cells,
         this.heatmapLocusQuery,
       );
+    },
+    filteredHeatmapLociView() {
+      const raw = this.filteredHeatmapLociBaseView;
       const limit = this.lociRenderLimit;
       if (raw.loci.length <= limit) {
         return raw;
@@ -559,19 +561,10 @@ export default {
       };
     },
     heatmapLociTruncated() {
-      const full = filterAlleleHeatmapLoci(
-        this.filteredHeatmapView.loci,
-        this.filteredHeatmapView.cells,
-        this.heatmapLocusQuery,
-      );
-      return full.loci.length > this.lociRenderLimit;
+      return this.filteredHeatmapLociBaseView.loci.length > this.lociRenderLimit;
     },
     heatmapLociTruncatedCount() {
-      return filterAlleleHeatmapLoci(
-        this.filteredHeatmapView.loci,
-        this.filteredHeatmapView.cells,
-        this.heatmapLocusQuery,
-      ).loci.length;
+      return this.filteredHeatmapLociBaseView.loci.length;
     },
     compareStatusOptions() {
       return compareStatusOptions(this.compareResultRows);
@@ -603,13 +596,16 @@ export default {
         ? this.currentRenderedGraph.nodes
         : [];
       const query = this.nodeSearchQuery.trim().toLowerCase();
-      if (!query) {
+      const legendVal = this.legendSelectValue;
+      if (!query && !legendVal) {
         return nodes.length;
       }
       return nodes.filter((node) => {
         const label = String(node.label || "").toLowerCase();
         const shown = String(this.nodeLabelText(node) || "").toLowerCase();
-        return label.includes(query) || shown.includes(query);
+        const matchesQuery = !query || label.includes(query) || shown.includes(query);
+        const matchesLegend = !legendVal || colorValueForNode(node, this.colorBy) === legendVal;
+        return matchesQuery && matchesLegend;
       }).length;
     },
     nodeSearchTotal() {
@@ -664,7 +660,20 @@ export default {
     hoveredLegendValue() {
       this._applyLegendHover();
     },
-    colorBy() { this.syncViewStateToUrl(); },
+    timelineField(nextField) {
+      if (!nextField) {
+        this.stopTimeline();
+        this.timelineValue = 0;
+      }
+    },
+    colorBy() {
+      if (!this._suppressUrlSync) {
+        this.hiddenLegendValues = {};
+        this.legendSelectValue = "";
+        this.hoveredLegendValue = null;
+      }
+      this.syncViewStateToUrl();
+    },
     shapeBy() { this.syncViewStateToUrl(); },
     layoutMode() { this.syncViewStateToUrl(); },
     aggregateProfiles() { this.syncViewStateToUrl(); },
@@ -676,14 +685,24 @@ export default {
     this._pendingNodeClick = null;
     this._debounceTimer = null;
     this._dragRaf = null;
+    this._gesture = createGestureState();
+    this._buildAbort = null;
+    this._locusDiffAbort = null;
+    this._suppressUrlSync = false;
     this.initTheme();
     if (window.innerWidth <= 700) {
       this.sidebarCollapsed = true;
     }
-    this.loadViewStateFromUrl();
-    document.addEventListener("fullscreenchange", () => {
+    this._suppressUrlSync = true;
+    try {
+      this.loadViewStateFromUrl();
+    } finally {
+      this._suppressUrlSync = false;
+    }
+    this._onFullscreenChange = () => {
       this.isFullscreen = Boolean(document.fullscreenElement);
-    });
+    };
+    document.addEventListener("fullscreenchange", this._onFullscreenChange);
     this.syncCanvasInteraction();
     window.addEventListener("mousemove", this.onMouseMove);
     window.addEventListener("mouseup", this.onMouseUp);
@@ -706,13 +725,30 @@ export default {
     window.addEventListener("beforeunload", this._beforeUnload);
   },
   beforeUnmount() {
+    this.stopTimeline();
+    if (this._buildAbort) {
+      this._buildAbort.abort();
+      this._buildAbort = null;
+    }
+    if (this._locusDiffAbort) {
+      this._locusDiffAbort.abort();
+      this._locusDiffAbort = null;
+    }
     if (this._redrawRaf) {
       cancelAnimationFrame(this._redrawRaf);
       this._redrawRaf = null;
     }
+    if (this._dragRaf) {
+      cancelAnimationFrame(this._dragRaf);
+      this._dragRaf = null;
+    }
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
+    }
+    if (this._onFullscreenChange) {
+      document.removeEventListener("fullscreenchange", this._onFullscreenChange);
+      this._onFullscreenChange = null;
     }
     this.detachCanvasListeners();
     window.removeEventListener("mousemove", this.onMouseMove);
@@ -749,47 +785,27 @@ export default {
       }
     },
     syncViewStateToUrl() {
-      const params = new URLSearchParams();
-      if (this.colorBy) params.set("color", this.colorBy);
-      if (this.shapeBy) params.set("shape", this.shapeBy);
-      if (this.nodeScale !== 1) params.set("node_scale", String(this.nodeScale));
-      if (this.edgeLengthScale !== 50) {
-        params.set("branch_scale", String(this.edgeLengthScale));
+      if (this._suppressUrlSync) {
+        return;
       }
-      if (this.layoutMode !== "grapetree") {
-        params.set("layout", this.layoutMode);
-      }
-      if (this.theme !== "auto") params.set("theme", this.theme);
-      if (this.aggregateProfiles !== true) params.set("agg", "0");
-      const hash = params.toString();
-      const url = hash ? `${location.pathname}?${hash}` : location.pathname;
+      const query = serializeViewStateParams(this);
+      const url = query ? `${location.pathname}?${query}` : location.pathname;
       history.replaceState(null, "", url);
     },
     loadViewStateFromUrl() {
-      const params = new URLSearchParams(location.search);
-      const color = params.get("color");
-      const shape = params.get("shape");
-      const layout = params.get("layout");
-      const theme = params.get("theme");
-      const agg = params.get("agg");
-      if (color) this.colorBy = color;
-      if (shape) this.shapeBy = shape;
-      if (layout && ["tree", "radial", "grapetree"].includes(layout)) {
-        this.layoutMode = layout;
+      const patch = parseViewStateParams(location.search);
+      Object.assign(this, patch);
+      if (patch.theme) {
+        document.documentElement.setAttribute("data-theme", patch.theme);
       }
-      if (theme && ["light", "dark"].includes(theme)) {
-        this.theme = theme;
-        document.documentElement.setAttribute("data-theme", theme);
-      }
-      if (agg === "0") this.aggregateProfiles = false;
-      const nodeScale = Number(params.get("node_scale"));
-      if (Number.isFinite(nodeScale) && nodeScale >= 0.5 && nodeScale <= 2) {
-        this.nodeScale = nodeScale;
-      }
-      const branchScale = Number(params.get("branch_scale"));
-      if (Number.isFinite(branchScale) && branchScale >= 10 && branchScale <= 100) {
-        this.edgeLengthScale = branchScale;
-      }
+    },
+    onLongBranchModeChange() {
+      this.longBranchThreshold = resolveLongBranchThreshold(
+        this.longBranchMode,
+        this.longBranchThreshold,
+        this.edgeWeightMax,
+      );
+      this.debouncedRedraw();
     },
     initTheme() {
       const saved = localStorage.getItem("gmlst-theme");
@@ -808,12 +824,10 @@ export default {
       } else {
         this.multiSelectedNodeIds.push(id);
       }
-      this.showComparePanel = this.multiSelectedNodeIds.length >= 2;
       this.redrawFromLastData();
     },
     clearMultiSelect() {
       this.multiSelectedNodeIds = [];
-      this.showComparePanel = false;
       this.redrawFromLastData();
     },
     timelineFieldOptions() {
@@ -848,17 +862,24 @@ export default {
     },
     startTimeline() {
       if (!this.timelineField) return;
+      this.stopTimeline();
+      const steps = extractTimelineSteps(this.graphSource?.nodes || [], this.timelineField);
+      if (!steps.length) {
+        return;
+      }
       this.timelinePlaying = true;
-      this.timelineValue = 0;
-      const max = this.timelineMaxValue();
-      this.timelineTimer = window.setInterval(() => {
-        this.timelineValue += 1;
-        if (this.timelineValue >= max) {
+      const advance = () => {
+        const next = nextTimelineValue(steps, this.timelineValue);
+        this.timelineValue = next.value;
+        if (next.done) {
           this.stopTimeline();
-          this.timelineValue = max;
         }
         this.redrawFromLastData();
-      }, 400);
+      };
+      advance();
+      if (this.timelinePlaying) {
+        this.timelineTimer = window.setInterval(advance, 400);
+      }
     },
     stopTimeline() {
       this.timelinePlaying = false;
@@ -924,14 +945,14 @@ export default {
       this.sidebarCollapsed = !this.sidebarCollapsed;
     },
     onNodeSearch() {
-      this._legendSelectValue = "";
+      this.legendSelectValue = "";
       this.nodeSearchActive = Boolean(this.nodeSearchQuery.trim());
       this.redrawFromLastData();
     },
     clearNodeSearch() {
       this.nodeSearchQuery = "";
       this.nodeSearchActive = false;
-      this._legendSelectValue = "";
+      this.legendSelectValue = "";
       this.redrawFromLastData();
     },
     focusNodeSearchInput() {
@@ -1001,9 +1022,9 @@ export default {
       }
       if (!mod && event.key === "Escape") {
         if (this.buildError) {
-          this.buildError = "";
+          this.dismissBuildError();
         }
-        if (this._legendSelectValue || this.nodeSearchActive) {
+        if (this.legendSelectValue || this.nodeSearchActive) {
           this.clearNodeSearch();
         }
         return;
@@ -1046,10 +1067,19 @@ export default {
       this._boundCanvas = null;
     },
     syncCanvasInteraction() {
+      if (this._pendingNodeClick) {
+        window.clearTimeout(this._pendingNodeClick);
+        this._pendingNodeClick = null;
+      }
       if (this.analysisView !== "graph") {
         this.detachCanvasListeners();
+        this._gesture = endGesture();
         this.dragging = false;
         this.dragStart = null;
+        if (this._dragRaf) {
+          cancelAnimationFrame(this._dragRaf);
+          this._dragRaf = null;
+        }
         return;
       }
       this.$nextTick(() => {
@@ -1298,7 +1328,7 @@ export default {
       }
       this.nodeSearchActive = true;
       this.nodeSearchQuery = "";
-      this._legendSelectValue = value;
+      this.legendSelectValue = value;
       this.redrawFromLastData();
       this.setStatus("ok", `Selected ${count} nodes with ${this.colorBy} = ${value}`);
     },
@@ -1572,15 +1602,18 @@ export default {
       this.redrawFromLastData();
     },
     hideNode(nodeId) {
-      this._hiddenNodeIds[String(nodeId)] = true;
+      this.hiddenNodeIds = {
+        ...this.hiddenNodeIds,
+        [String(nodeId)]: true,
+      };
       this.redrawFromLastData();
     },
     showAllHiddenNodes() {
-      this._hiddenNodeIds = {};
+      this.hiddenNodeIds = {};
       this.redrawFromLastData();
     },
     openNodeColorPicker(nodeId, currentColor) {
-      this._nodeColorPickerTarget = nodeId;
+      this.nodeColorPickerTarget = nodeId;
       this.nodeColorPickerValue = currentColor || "#2563eb";
       this.$nextTick(() => {
         const picker = this.$refs.nodeColorPicker;
@@ -1588,16 +1621,21 @@ export default {
       });
     },
     applyCustomNodeColor(color) {
-      if (this._nodeColorPickerTarget == null) return;
-      this._customNodeColors[String(this._nodeColorPickerTarget)] = color;
+      if (this.nodeColorPickerTarget == null) return;
+      this.customNodeColors = {
+        ...this.customNodeColors,
+        [String(this.nodeColorPickerTarget)]: color,
+      };
       this.redrawFromLastData();
     },
     resetNodeColor(nodeId) {
-      delete this._customNodeColors[String(nodeId)];
+      const next = { ...this.customNodeColors };
+      delete next[String(nodeId)];
+      this.customNodeColors = next;
       this.redrawFromLastData();
     },
     resetAllNodeColors() {
-      this._customNodeColors = {};
+      this.customNodeColors = {};
       this.redrawFromLastData();
     },
     selectGraphNode(node) {
@@ -1662,23 +1700,45 @@ export default {
       return valueForColumn(row, key) || "-";
     },
     applySessionPayload(payload) {
-      Object.assign(this, parseSessionState(payload));
-      // Restored sessions carry the full inputs; keep multi-megabyte text out
-      // of the textareas (see the note on tsvFromFile).
-      this.tsvFromFile = this.tsvText.length > 50_000;
-      this.tsvFileName = this.tsvFromFile ? "saved session" : "";
-      this.metadataFromFile = this.metadataText.length > 50_000;
-      this.metadataFileName = this.metadataFromFile ? "saved session" : "";
-      this.nodeSearchActive = Boolean(this.nodeSearchQuery.trim());
-      this.hoveredLegendValue = null;
-      if (this.edgeLengthModeAuto && this.graphSource) {
-        this.edgeLengthMode = this._autoEdgeLengthMode(this.graphSource);
+      this.stopTimeline();
+      if (this._pendingNodeClick) {
+        window.clearTimeout(this._pendingNodeClick);
+        this._pendingNodeClick = null;
       }
-      if (this.theme && this.theme !== "auto") {
-        document.documentElement.setAttribute("data-theme", this.theme);
-      } else {
-        document.documentElement.removeAttribute("data-theme");
+      this._suppressUrlSync = true;
+      try {
+        const restored = parseSessionState(payload);
+        restored.analysisView = resolveRestoredView(restored.analysisView, restored);
+        Object.assign(this, restored);
+        this.buildError = "";
+        this.buildJob = createJobState();
+        this.multiSelectedNodeIds = [];
+        this.inspectedItem = null;
+        this.legendSelectValue = "";
+        this.nodeColorPickerTarget = null;
+        this.compareResultsSummary = null;
+        this.compareResultRows = [];
+        this.hasFittedCamera = false;
+        // Restored sessions carry the full inputs; keep multi-megabyte text out
+        // of the textareas (see the note on tsvFromFile).
+        this.tsvFromFile = this.tsvText.length > 50_000;
+        this.tsvFileName = this.tsvFromFile ? "saved session" : "";
+        this.metadataFromFile = this.metadataText.length > 50_000;
+        this.metadataFileName = this.metadataFromFile ? "saved session" : "";
+        this.nodeSearchActive = Boolean(this.nodeSearchQuery.trim());
+        this.hoveredLegendValue = null;
+        if (this.edgeLengthModeAuto && this.graphSource) {
+          this.edgeLengthMode = this._autoEdgeLengthMode(this.graphSource);
+        }
+        if (this.theme && this.theme !== "auto") {
+          document.documentElement.setAttribute("data-theme", this.theme);
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+        }
+      } finally {
+        this._suppressUrlSync = false;
       }
+      this.syncViewStateToUrl();
       if (this.lastData) {
         this.$nextTick(() => {
           this.redrawFromLastData();
@@ -2363,7 +2423,7 @@ export default {
         );
       }
       const hiddenIds = new Set(
-        Object.keys(this._hiddenNodeIds).filter((k) => this._hiddenNodeIds[k]),
+        Object.keys(this.hiddenNodeIds).filter((k) => this.hiddenNodeIds[k]),
       );
       if (hiddenIds.size > 0) {
         graphNodes = graphNodes.filter((node) => !hiddenIds.has(String(node.id)));
@@ -2387,6 +2447,7 @@ export default {
           : new Set();
       const searchQuery = this.nodeSearchQuery.trim().toLowerCase();
       const hasSearch = this.nodeSearchActive && searchQuery.length > 0;
+      const hasHighlight = hasSearch || Boolean(this.legendSelectValue);
       const hiddenValues = new Set(
         Object.keys(this.hiddenLegendValues).filter((value) => this.hiddenLegendValues[value]),
       );
@@ -2410,21 +2471,20 @@ export default {
           const labelMatches =
             rawLabel.includes(searchQuery) || shownLabel.includes(searchQuery);
           const legendValue = colorValueForNode(node, this.colorBy);
-          const legendSelect = this._legendSelectValue
-            ? legendValue === this._legendSelectValue
-            : true;
-          const searchMatch = (hasSearch ? labelMatches : true) && legendSelect;
-          const searchDimmed =
-            (hasSearch ? !labelMatches : false) ||
-            (this._legendSelectValue ? legendValue !== this._legendSelectValue : false);
-          const legendDimmed = hiddenValues.size > 0 && this.colorBy
-            ? hiddenValues.has(legendValue)
-            : false;
+          const highlight = resolveNodeHighlight({
+            hasTextSearch: hasSearch,
+            labelMatches,
+            legendSelectValue: this.legendSelectValue,
+            legendValue,
+            hiddenLegendValues: hiddenValues,
+            colorBy: this.colorBy,
+            timelineVisible: this.timelineNodeVisible(node),
+          });
           return {
             ...node,
             x: point[0],
             y: point[1],
-            color: this._customNodeColors[String(node.id)] || colorMap.get(legendValue) || "#2563eb",
+            color: this.customNodeColors[String(node.id)] || colorMap.get(legendValue) || "#2563eb",
             radius:
               nodeRadius(node, this.scaleNodeSize) *
               this.nodeScale *
@@ -2434,11 +2494,9 @@ export default {
             isSelected:
               selectedNode === node.id
               || this.multiSelectedNodeIds.includes(String(node.id)),
-            searchMatch,
-            searchDimmed:
-              (hasSearch ? !searchMatch : false)
-              || !this.timelineNodeVisible(node),
-            legendDimmed,
+            searchMatch: highlight.searchMatch,
+            searchDimmed: highlight.searchDimmed,
+            legendDimmed: highlight.legendDimmed,
           };
         })
         .filter(Boolean);
@@ -2467,9 +2525,7 @@ export default {
             sameComponent,
             sourceClusterId: sourceNode.cluster_id,
             targetClusterId: targetNode.cluster_id,
-            searchDimmed: hasSearch
-              ? Boolean(sourceNode.searchDimmed || targetNode.searchDimmed)
-              : false,
+            searchDimmed: Boolean(sourceNode.searchDimmed || targetNode.searchDimmed),
             legendDimmed: Boolean(sourceNode.legendDimmed || targetNode.legendDimmed),
           };
         })
@@ -2504,7 +2560,7 @@ export default {
         selectedNode,
         highlightedEdgeKeys,
         searchQuery,
-        hasSearch,
+        hasSearch: hasHighlight,
         hiddenValues,
         hoveredValue,
         colorByField,
@@ -2527,7 +2583,8 @@ export default {
         nodes: activeGraph.nodes,
         edges: visibleEdges,
       };
-      if (!this.tooltip.visible) {
+      const visibleNodeIds = new Set(finalGraph.nodes.map((node) => node.id));
+      if (shouldRefreshLayoutInspection(this.inspectedItem, this.tooltip.visible, visibleNodeIds)) {
         this.refreshInspectionSummary(fullLayoutData);
       }
       this.updateLegend(colorMap, activeGraph.nodes, this.colorBy);
@@ -2820,10 +2877,13 @@ export default {
           .attr("stroke-width", (item) => edgeStrokeWidth(item.edge))
           .attr("stroke-dasharray", (item) => edgeStrokeDasharray(item.edge))
           .attr("stroke-linecap", "round")
-          .attr("stroke-opacity", edgeOpacity)
+          .attr("stroke-opacity", (item) => edgeOpacity(item.edge))
           .on("mousemove", (_event, item) => edgeHover(_event, item.edge))
           .on("mouseleave", this.hideTooltip);
       } else if (this.layoutMode === "grapetree") {
+        if (this.hiddenNonTreeEdges !== 0) {
+          this.hiddenNonTreeEdges = 0;
+        }
         // GrapeTree draws plain links: the distance between the two node
         // centres already equals node radii + scaled allele distance, so a
         // straight line is exactly proportional to the branch.
@@ -3491,7 +3551,8 @@ export default {
       );
       this._drawScaleBar(svg);
       this._applyLegendHover();
-      if (this.view.scale === 1 && this.view.tx === 0 && this.view.ty === 0) {
+      if (!this.hasFittedCamera) {
+        this.hasFittedCamera = true;
         this.$nextTick(() => {
           this.fitView();
         });
@@ -3499,8 +3560,11 @@ export default {
     },
     changeLayoutMode() {
       // Each layout uses its own coordinate space (ring radii, tree depth,
-      // GrapeTree node radii + gaps), so the previous zoom would leave the
-      // new drawing tiny or clipped. Refit right after the redraw.
+      // GrapeTree node radii + gaps), so clear old layout overrides and refit.
+      this.nodePositionOverrides = {};
+      if (this.layoutMode !== "tree" && this.hiddenNonTreeEdges !== 0) {
+        this.hiddenNonTreeEdges = 0;
+      }
       this.redrawFromLastData();
       this.fitView();
     },
@@ -3529,7 +3593,19 @@ export default {
         this.redrawFromLastData();
       });
     },
+    dismissBuildError() {
+      this.buildError = "";
+      this.buildJob = dismissJobError(this.buildJob);
+      if (this.statusKind === "error") {
+        this.setStatus("idle", this.hasAnyResult ? "Ready" : "Load a profile TSV to begin");
+      }
+    },
     _resetViewState(data, view) {
+      this.stopTimeline();
+      if (this._pendingNodeClick) {
+        window.clearTimeout(this._pendingNodeClick);
+        this._pendingNodeClick = null;
+      }
       this.analysisView = view;
       this.lastData = data;
       this.currentRenderedGraph = null;
@@ -3548,18 +3624,19 @@ export default {
       this.manualRootId = null;
       this.nodePositionOverrides = {};
       this.collapsedNodes = {};
-      this._hiddenNodeIds = {};
-      this._customNodeColors = {};
+      this.hiddenNodeIds = {};
+      this.customNodeColors = {};
+      this.nodeColorPickerTarget = null;
       this.hiddenLegendValues = {};
-      this._legendSelectValue = "";
+      this.legendSelectValue = "";
       this.hoveredLegendValue = null;
       this.nodeSearchQuery = "";
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
       this.inspectedItem = null;
-      this.showComparePanel = false;
       this.timelineField = "";
       this.timelineValue = 0;
+      this.hiddenNonTreeEdges = 0;
       if (
         this.nodeLabelField &&
         this.nodeLabelField !== "cluster_id" &&
@@ -3582,8 +3659,11 @@ export default {
       }
     },
     async buildMst() {
-      if (this._building) return;
-      this._building = true;
+      if (this.isBuilding) return;
+      this.buildJob = startJob(this.buildJob);
+      const reqId = this.buildJob.requestId;
+      if (this._buildAbort) this._buildAbort.abort();
+      this._buildAbort = new AbortController();
       try {
         this.setStatus("ok", "Building MST...");
         const data = await fetchMst({
@@ -3591,10 +3671,13 @@ export default {
           metadataTsv: this.metadataText,
           includeMissing: this.includeMissing,
           aggregateProfiles: this.aggregateProfiles,
+          signal: this._buildAbort.signal,
         });
+        if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, "graph");
         this.graphData = data;
+        this.hasFittedCamera = false;
         if (this.edgeLengthModeAuto) {
           this.edgeLengthMode = this._autoEdgeLengthMode(data);
         }
@@ -3619,22 +3702,26 @@ export default {
         await this.$nextTick();
         this.fitView();
         this.buildError = "";
+        this.buildJob = finishJob(this.buildJob, reqId);
         this.setStatus(
           "ok",
           this.aggregateProfiles ? "Profile MST rendered" : "Sample MST rendered",
         );
       } catch (error) {
-        this.statsLine = `Error: ${error.message}`;
-        this.buildError = error.message || "Failed to build MST";
-        this.setStatus("error", error.message || "Failed to build MST");
+        if (isAbortError(error)) return;
+        const msg = error.message || "Failed to build MST";
+        this.buildJob = failJob(this.buildJob, reqId, msg);
+        this.buildError = msg;
+        this.setStatus("error", msg);
         this.clearSvg();
-      } finally {
-        this._building = false;
       }
     },
     async buildDistanceMatrix() {
-      if (this._building) return;
-      this._building = true;
+      if (this.isBuilding) return;
+      this.buildJob = startJob(this.buildJob);
+      const reqId = this.buildJob.requestId;
+      if (this._buildAbort) this._buildAbort.abort();
+      this._buildAbort = new AbortController();
       try {
         this.setStatus("ok", "Building distance matrix...");
         const data = await fetchDistanceMatrix({
@@ -3642,61 +3729,86 @@ export default {
           metadataTsv: this.metadataText,
           includeMissing: this.includeMissing,
           aggregateProfiles: this.aggregateProfiles,
+          signal: this._buildAbort.signal,
         });
+        if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, "matrix");
         this.clusterSummary = data.cluster_summary || [];
         this.distanceMatrix = data.matrix || [];
         this.matrixLabels = data.labels || [];
+        this.matrixTableRows = data.table_rows || [];
         this.clearSvg();
         this.updateSummary(this.matrixLabels.length, "-", this.matrixLabels.length);
         this.statsLine = `Rendered ${this.matrixLabels.length} × ${this.matrixLabels.length} distance matrix.`;
         this.buildError = "";
+        this.buildJob = finishJob(this.buildJob, reqId);
         this.setStatus("ok", "Distance matrix rendered");
       } catch (error) {
-        this.statsLine = `Error: ${error.message}`;
-        this.buildError = error.message || "Failed to build distance matrix";
-        this.setStatus("error", error.message || "Failed to build distance matrix");
+        if (isAbortError(error)) return;
+        const msg = error.message || "Failed to build distance matrix";
+        this.buildJob = failJob(this.buildJob, reqId, msg);
+        this.buildError = msg;
+        this.setStatus("error", msg);
         this.clearSvg();
-      } finally {
-        this._building = false;
       }
     },
     async buildAlleleHeatmap() {
-      if (this._building) return;
-      this._building = true;
+      if (this.isBuilding) return;
+      this.buildJob = startJob(this.buildJob);
+      const reqId = this.buildJob.requestId;
+      if (this._buildAbort) this._buildAbort.abort();
+      this._buildAbort = new AbortController();
       try {
         this.setStatus("ok", "Building allele heatmap...");
         const data = await fetchAlleleHeatmap({
           tsv: this.tsvText,
           metadataTsv: this.metadataText,
           aggregateProfiles: this.aggregateProfiles,
+          signal: this._buildAbort.signal,
         });
+        if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, "heatmap");
-        this.clusterSummary = [];
-        this.matrixLabels = data.labels || [];
+        this.heatmapLabels = data.labels || [];
+        this.heatmapTableRows = data.table_rows || [];
         this.heatmapLoci = data.loci || [];
         this.heatmapCells = data.cells || [];
         this.heatmapLocusQuery = "";
         this.clearSvg();
-        this.updateSummary(this.matrixLabels.length, "-", this.matrixLabels.length);
-        this.statsLine = `Rendered ${this.matrixLabels.length} × ${this.heatmapLoci.length} allele heatmap.`;
+        this.updateSummary(this.heatmapLabels.length, "-", this.heatmapLabels.length);
+        this.statsLine = `Rendered ${this.heatmapLabels.length} × ${this.heatmapLoci.length} allele heatmap.`;
         this.buildError = "";
+        this.buildJob = finishJob(this.buildJob, reqId);
         this.setStatus("ok", "Allele heatmap rendered");
       } catch (error) {
-        this.statsLine = `Error: ${error.message}`;
-        this.buildError = error.message || "Failed to build allele heatmap";
-        this.setStatus("error", error.message || "Failed to build allele heatmap");
+        if (isAbortError(error)) return;
+        const msg = error.message || "Failed to build allele heatmap";
+        this.buildJob = failJob(this.buildJob, reqId, msg);
+        this.buildError = msg;
+        this.setStatus("error", msg);
         this.clearSvg();
-      } finally {
-        this._building = false;
       }
     },
     resetSession() {
       if (!window.confirm("Clear the loaded data and the current analysis result?")) {
         return;
       }
+      this.stopTimeline();
+      if (this._buildAbort) {
+        this._buildAbort.abort();
+        this._buildAbort = null;
+      }
+      if (this._locusDiffAbort) {
+        this._locusDiffAbort.abort();
+        this._locusDiffAbort = null;
+      }
+      if (this._pendingNodeClick) {
+        window.clearTimeout(this._pendingNodeClick);
+        this._pendingNodeClick = null;
+      }
+      this.buildJob = createJobState();
+      this.locusDiffJob = createJobState();
       this.tsvText = "";
       this.tsvFromFile = false;
       this.tsvFileName = "";
@@ -3709,6 +3821,9 @@ export default {
       this.graphData = null;
       this.distanceMatrix = [];
       this.matrixLabels = [];
+      this.matrixTableRows = [];
+      this.heatmapLabels = [];
+      this.heatmapTableRows = [];
       this.heatmapLoci = [];
       this.heatmapCells = [];
       this.compareResultsSummary = null;
@@ -3724,29 +3839,33 @@ export default {
       this.currentCollapseSourceGraph = null;
       this.legendItems = [];
       this.collapsedNodes = {};
-      this._hiddenNodeIds = {};
-      this._customNodeColors = {};
+      this.hiddenNodeIds = {};
+      this.customNodeColors = {};
+      this.nodeColorPickerTarget = null;
       this.hiddenLegendValues = {};
-      this._legendSelectValue = "";
+      this.legendSelectValue = "";
       this.hoveredLegendValue = null;
       this.nodeSearchQuery = "";
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
       this.inspectedItem = null;
-      this.showComparePanel = false;
       this.manualRootId = null;
       this.nodePositionOverrides = {};
       this.timelineField = "";
       this.timelineValue = 0;
+      this.hiddenNonTreeEdges = 0;
+      this.hasFittedCamera = false;
       this.buildError = "";
       this.analysisView = "graph";
-      this.statsLine = "";
-      this.updateSummary(0, 0, 0);
+      this.summary = { nodes: "-", edges: "-", metaFields: "-" };
+      this.statsLine = "No graph rendered yet.";
       this.setStatus("idle", "Load a profile TSV to begin");
       this.clearSvg();
-      const fileInput = document.getElementById("file-input");
-      if (fileInput) {
-        fileInput.value = "";
+      for (const inputId of ["file-input", "metadata-file-input", "session-file-input"]) {
+        const inputEl = document.getElementById(inputId);
+        if (inputEl) {
+          inputEl.value = "";
+        }
       }
     },
     openCompareWorkflow() {
@@ -3763,14 +3882,19 @@ export default {
       });
     },
     async compareResults() {
-      if (this._building) return;
-      this._building = true;
+      if (this.isBuilding) return;
+      this.buildJob = startJob(this.buildJob);
+      const reqId = this.buildJob.requestId;
+      if (this._buildAbort) this._buildAbort.abort();
+      this._buildAbort = new AbortController();
       try {
         this.setStatus("ok", "Comparing result sets...");
         const data = await fetchCompareResults({
           leftTsv: this.compareLeftTsv,
           rightTsv: this.compareRightTsv,
+          signal: this._buildAbort.signal,
         });
+        if (this.buildJob.requestId !== reqId) return;
 
         this.analysisView = "compare";
         this.currentRenderedGraph = null;
@@ -3782,14 +3906,14 @@ export default {
         this.clearSvg();
         this.statsLine = `Compared ${data.rows.length} samples across two result sets.`;
         this.buildError = "";
-        this.buildError = "";
+        this.buildJob = finishJob(this.buildJob, reqId);
         this.setStatus("ok", "Comparison summary rendered");
       } catch (error) {
-        this.statsLine = `Error: ${error.message}`;
-        this.buildError = error.message || "Failed to compare result sets";
-        this.setStatus("error", error.message || "Failed to compare result sets");
-      } finally {
-        this._building = false;
+        if (isAbortError(error)) return;
+        const msg = error.message || "Failed to compare result sets";
+        this.buildJob = failJob(this.buildJob, reqId, msg);
+        this.buildError = msg;
+        this.setStatus("error", msg);
       }
     },
     handleWheel(event) {
@@ -3838,18 +3962,20 @@ export default {
       if (!svgPoint) {
         return;
       }
-      this.dragging = true;
-      this.dragStart = {
+      const start = {
         x: svgPoint.x,
         y: svgPoint.y,
         tx: this.view.tx,
         ty: this.view.ty,
       };
-      this.$refs.canvas.classList.add("dragging");
+      this._gesture = beginPanGesture(start);
+      this.dragging = true;
+      this.dragStart = start;
+      this.$refs.canvas?.classList.add("dragging");
       this.hideTooltip();
     },
     onMouseMove(event) {
-      if (!this.dragging || !this.dragStart) {
+      if (this._gesture?.kind !== "pan" || !this.dragStart) {
         return;
       }
       const point = this.eventClientPoint(event);
@@ -3869,6 +3995,10 @@ export default {
       }
     },
     onMouseUp() {
+      if (this._gesture?.kind !== "pan" && !this.dragging) {
+        return;
+      }
+      this._gesture = endGesture();
       this.dragging = false;
       this.dragStart = null;
       if (this._dragRaf) {
@@ -3888,27 +4018,33 @@ export default {
         const point = this.eventClientPoint(event);
         const svgPoint = point ? this.clientPointToSvg(point) : null;
         if (!svgPoint) return;
+        const start = { x: svgPoint.x, y: svgPoint.y, tx: this.view.tx, ty: this.view.ty };
+        this._gesture = beginPanGesture(start);
         this.dragging = true;
-        this.dragStart = { x: svgPoint.x, y: svgPoint.y, tx: this.view.tx, ty: this.view.ty };
+        this.dragStart = start;
         this.$refs.canvas?.classList.add("dragging");
         this.hideTooltip();
       } else if (event.touches.length === 2) {
         event.preventDefault();
+        if (this._dragRaf) {
+          cancelAnimationFrame(this._dragRaf);
+          this._dragRaf = null;
+        }
         this.dragging = false;
         this.dragStart = null;
         const t0 = event.touches[0], t1 = event.touches[1];
-        this._pinchStart = {
+        this._gesture = beginPinchGesture({
           dist: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY),
           scale: this.view.scale,
           tx: this.view.tx,
           ty: this.view.ty,
           cx: (t0.clientX + t1.clientX) / 2,
           cy: (t0.clientY + t1.clientY) / 2,
-        };
+        });
       }
     },
     onTouchMove(event) {
-      if (event.touches.length === 1 && this.dragging && this.dragStart) {
+      if (event.touches.length === 1 && this._gesture?.kind === "pan" && this.dragStart) {
         event.preventDefault();
         const point = this.eventClientPoint(event);
         const svgPoint = point ? this.clientPointToSvg(point) : null;
@@ -3918,38 +4054,42 @@ export default {
         if (!this._dragRaf) {
           this._dragRaf = requestAnimationFrame(() => {
             this.applyViewTransform();
-    this._dragRaf = null;
-    this._pinchStart = null;
+            this._dragRaf = null;
           });
         }
-      } else if (event.touches.length === 2 && this._pinchStart) {
+      } else if (event.touches.length === 2 && this._gesture?.kind === "pinch") {
         event.preventDefault();
+        const pinch = this._gesture.start;
         const t0 = event.touches[0], t1 = event.touches[1];
         const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-        const ratio = dist / (this._pinchStart.dist || 1);
-        const newScale = Math.min(6, Math.max(0.25, this._pinchStart.scale * ratio));
-        const svgPoint = this.clientPointToSvg({ x: this._pinchStart.cx, y: this._pinchStart.cy });
+        const ratio = dist / (pinch.dist || 1);
+        const newScale = Math.min(6, Math.max(0.25, pinch.scale * ratio));
+        const svgPoint = this.clientPointToSvg({ x: pinch.cx, y: pinch.cy });
         if (svgPoint) {
-          const scaleRatio = newScale / this._pinchStart.scale;
-          this.view.tx = svgPoint.x - (svgPoint.x - this._pinchStart.tx) * scaleRatio;
-          this.view.ty = svgPoint.y - (svgPoint.y - this._pinchStart.ty) * scaleRatio;
+          const scaleRatio = newScale / pinch.scale;
+          this.view.tx = svgPoint.x - (svgPoint.x - pinch.tx) * scaleRatio;
+          this.view.ty = svgPoint.y - (svgPoint.y - pinch.ty) * scaleRatio;
         }
         this.view.scale = newScale;
         this.applyViewTransform();
       }
     },
     onTouchEnd(event) {
-      if (event.touches.length < 2) {
-        this._pinchStart = null;
+      if (event.touches.length < 2 && this._gesture?.kind === "pinch") {
+        this._gesture = endGesture();
       }
       if (event.touches.length === 0) {
+        const wasActive = this._gesture?.kind !== "idle" || this.dragging;
+        this._gesture = endGesture();
         this.dragging = false;
         this.dragStart = null;
         if (this._dragRaf) {
           cancelAnimationFrame(this._dragRaf);
           this._dragRaf = null;
         }
-        this.applyViewTransform();
+        if (wasActive) {
+          this.applyViewTransform();
+        }
         this.$refs.canvas?.classList.remove("dragging");
       }
     },
@@ -4057,6 +4197,10 @@ export default {
         this.setStatus("error", "Choose two samples to compare");
         return;
       }
+      this.locusDiffJob = startJob(this.locusDiffJob);
+      const reqId = this.locusDiffJob.requestId;
+      if (this._locusDiffAbort) this._locusDiffAbort.abort();
+      this._locusDiffAbort = new AbortController();
       try {
         const data = await fetchCompareLoci({
           tsv: this.tsvText,
@@ -4064,11 +4208,32 @@ export default {
           includeMissing: this.includeMissing,
           leftLabel: this.compareLeftLabel,
           rightLabel: this.compareRightLabel,
+          signal: this._locusDiffAbort.signal,
         });
+        if (this.locusDiffJob.requestId !== reqId) return;
         this.locusDiff = data;
+        this.locusDiffJob = finishJob(this.locusDiffJob, reqId);
         this.setStatus("ok", "Locus difference report ready");
       } catch (error) {
-        this.setStatus("error", error.message || "Failed to compare loci");
+        if (isAbortError(error)) return;
+        const msg = error.message || "Failed to compare loci";
+        this.locusDiffJob = failJob(this.locusDiffJob, reqId, msg);
+        this.setStatus("error", msg);
+      }
+    },
+    selectSampleForCompare(label) {
+      const next = nextCompareSelection(
+        this.compareLeftLabel,
+        this.compareRightLabel,
+        label,
+      );
+      this.compareLeftLabel = next.left;
+      this.compareRightLabel = next.right;
+    },
+    async triggerCompareFromSample(label) {
+      this.selectSampleForCompare(label);
+      if (this.compareLeftLabel && this.compareRightLabel) {
+        await this.compareLoci();
       }
     },
     async triggerCompareFromPair(leftLabel, rightLabel) {
@@ -4183,7 +4348,7 @@ export default {
           <path v-else d="M7 3v4H3V5h2V3h2zm6 0h2v2h2v2h-4V3zM3 13h4v4H5v-2H3v-2zm12 0h2v2h-2v2h-2v-4h2z"/>
         </svg>
       </button>
-      <nav v-if="lastData" class="view-tabs" aria-label="Analysis view switcher">
+      <nav v-if="hasAnyResult" class="view-tabs" aria-label="Analysis view switcher">
         <button
           v-for="tab in viewTabs"
           :key="tab.id"
@@ -4364,14 +4529,14 @@ export default {
                 v-model="compareRightTsv"
                 placeholder="Paste right result TSV for comparison"
               ></textarea>
-              <button class="btn btn-secondary btn-full" @click="compareResults">
+              <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="compareResults">
                 Compare result sets
               </button>
             </div>
           </details>
 
           <button
-            v-if="hasProfileInput || lastData"
+            v-if="hasProfileInput || hasAnyResult"
             class="btn btn-secondary btn-chip reset-session"
             @click="resetSession"
           >
@@ -4382,13 +4547,13 @@ export default {
         <section class="workflow-section">
           <p class="section-title">2. Build analysis</p>
           <div class="button-stack">
-            <button class="btn btn-primary btn-full" :disabled="_building" @click="buildMst">
-              {{ _building ? 'Building...' : 'Build MST' }}
+            <button class="btn btn-primary btn-full" :disabled="isBuilding" @click="buildMst">
+              {{ isBuilding ? 'Building...' : 'Build MST' }}
             </button>
-            <button class="btn btn-secondary btn-full" :disabled="_building" @click="buildDistanceMatrix">
+            <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="buildDistanceMatrix">
               Build distance matrix
             </button>
-            <button class="btn btn-secondary btn-full" :disabled="_building" @click="buildAlleleHeatmap">
+            <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="buildAlleleHeatmap">
               Build allele heatmap
             </button>
           </div>
@@ -4406,7 +4571,7 @@ export default {
           </p>
         </section>
 
-        <section v-if="lastData" class="workflow-section">
+        <section v-if="hasAnyResult" class="workflow-section">
           <p class="section-title">3. Result overview</p>
           <div class="metrics">
             <div v-for="metric in overviewMetrics" :key="metric.label" class="metric">
@@ -4586,18 +4751,18 @@ export default {
                     Collapse all leaves
                   </button>
                   <button
-                    v-if="Object.keys(_hiddenNodeIds).length > 0"
+                    v-if="Object.keys(hiddenNodeIds).length > 0"
                     class="btn btn-secondary btn-chip"
                     @click="showAllHiddenNodes"
                   >
-                    Show {{ Object.keys(_hiddenNodeIds).length }} hidden
+                    Show {{ Object.keys(hiddenNodeIds).length }} hidden
                   </button>
                   <button
-                    v-if="Object.keys(_customNodeColors).length > 0"
+                    v-if="Object.keys(customNodeColors).length > 0"
                     class="btn btn-secondary btn-chip"
                     @click="resetAllNodeColors"
                   >
-                    Reset {{ Object.keys(_customNodeColors).length }} colors
+                    Reset {{ Object.keys(customNodeColors).length }} colors
                   </button>
                 </div>
               </template>
@@ -4644,7 +4809,7 @@ export default {
                 />
 
                 <label class="field-label" for="long-branch-mode">Long branches</label>
-                <select id="long-branch-mode" v-model="longBranchMode" @change="debouncedRedraw">
+                <select id="long-branch-mode" v-model="longBranchMode" @change="onLongBranchModeChange">
                   <option value="normal">Show all</option>
                   <option value="shorten">Shorten + dash</option>
                   <option value="hide">Hide</option>
@@ -4721,7 +4886,7 @@ export default {
             <summary>Display</summary>
             <div class="foldout-body">
               <template v-if="analysisView === 'graph'">
-                <label class="switch">
+                <label v-if="layoutMode === 'radial'" class="switch">
                   <input type="checkbox" v-model="overlapRelief" @change="redrawFromLastData" />
                   Nudge overlapping nodes apart (force tweak; may cross edges)
                 </label>
@@ -4980,7 +5145,7 @@ export default {
         <div v-if="buildError" class="viz-alert" role="alert">
           <strong>Build failed</strong>
           <span class="viz-alert-message">{{ buildError }}</span>
-          <button class="btn btn-secondary btn-chip" @click="buildError = ''">
+          <button class="btn btn-secondary btn-chip" @click="dismissBuildError">
             Dismiss
           </button>
         </div>
@@ -5008,7 +5173,7 @@ export default {
           </template>
         </div>
         <div v-if="analysisView === 'graph'" ref="canvas" class="canvas" role="region" aria-label="Graph viewport — drag to pan, scroll to zoom, click to inspect, shift-click to recolor, right-click to hide">
-          <div v-if="_building" class="loading-overlay">
+          <div v-if="isBuilding" class="loading-overlay">
             <div class="loading-spinner"></div>
             <span class="loading-text">Processing...</span>
           </div>
@@ -5080,8 +5245,8 @@ export default {
             @update:locus-query="heatmapLocusQuery = $event"
             @export-tsv="exportHeatmapTsv"
             @export-json="exportHeatmapJson"
-            @fill-compare="fillCompareFromPair($event, compareRightLabel || $event)"
-            @trigger-compare="triggerCompareFromPair(compareLeftLabel || $event, $event)"
+            @fill-compare="selectSampleForCompare($event)"
+            @trigger-compare="triggerCompareFromSample($event)"
           />
         </template>
         <SummaryView v-else-if="analysisView === 'summary'" :summary="summaryData" />

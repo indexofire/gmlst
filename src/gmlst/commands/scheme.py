@@ -592,11 +592,31 @@ def cmd_download(
     _reject_if_blocked(scheme, match_info, detected_provider)
 
     if cache.is_downloaded(scheme, detected_provider) and not force:
+        dest = cache.scheme_dir(scheme, detected_provider)
         status_console.print(
             f"Scheme [cyan]{scheme}[/cyan] "
             f"(provider: [cyan]{detected_provider}[/cyan]) "
             "already cached. Use [bold]--force[/bold] to re-download."
         )
+        if output_format == "json":
+            meta = cache.get_scheme_metadata(scheme, detected_provider) or {}
+            loci_meta = meta.get("loci")
+            loci_count = (
+                len(loci_meta)
+                if isinstance(loci_meta, list)
+                else int(match_info.n_loci or 0)
+            )
+            emit_versioned_json(
+                {
+                    "scheme": scheme,
+                    "provider": detected_provider,
+                    "loci_count": loci_count,
+                    "cached": True,
+                    "path": str(dest),
+                },
+                None,
+                SCHEME_OP_V1,
+            )
         return
 
     status_console.print(

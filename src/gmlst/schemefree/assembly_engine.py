@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 from pathlib import Path
 
 from gmlst.readers.fastq import FastqReader
 
+logger = logging.getLogger(__name__)
 _FALLBACK_CHUNK_SIZE = 1000
 
 
@@ -56,8 +58,10 @@ class MegahitAssembler:
             str(self.min_contig_len),
         ]
 
-        run_error: subprocess.CalledProcessError | None = None
+        last_error: Exception | None = None
         for _ in range(self.retries):
+            if run_dir.exists():
+                shutil.rmtree(run_dir, ignore_errors=True)
             try:
                 subprocess.run(
                     cmd,
@@ -69,15 +73,23 @@ class MegahitAssembler:
                 contigs = run_dir / "final.contigs.fa"
                 if contigs.exists() and contigs.stat().st_size > 0:
                     return contigs
-            except subprocess.CalledProcessError as err:
-                run_error = err
-                continue
-            except subprocess.TimeoutExpired:
+                last_error = RuntimeError(
+                    f"megahit produced empty contigs for sample {sample_id}"
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+                last_error = err
                 continue
 
-        if run_error is not None and not self.enable_fallback:
-            raise run_error
+        if not self.enable_fallback:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError(f"megahit failed for sample {sample_id}")
 
+        logger.warning(
+            "megahit failed for %s (%s); using heuristic fallback assembly.",
+            sample_id,
+            last_error,
+        )
         return self._fallback_assemble(sample_path, sample_id, output_dir)
 
     def _fallback_assemble(

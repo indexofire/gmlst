@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Literal
 
-from gmlst.aligners.base import AlignmentResult, AlleleMatch
+from gmlst.aligners.base import (
+    AlignmentResult,
+    AlleleMatch,
+    CallType,
+    CallTypeLike,
+    classify_match,
+)
 from gmlst.calling.fragment_join import join_locus_fragments
-
-CallType = Literal["exact", "closest", "novel", "partial", "missing"]
 
 # Default thresholds — match tseemann/mlst defaults
 MIN_IDENTITY: float = 95.0
@@ -22,7 +25,7 @@ class LocusCall:
 
     locus: str
     allele_id: str | None
-    call_type: CallType
+    call_type: CallTypeLike
     confidence: float  # 0.0 – 1.0
     best_match: AlleleMatch | None = None
     multiple_hits: bool = False
@@ -172,15 +175,13 @@ def call_best_allele(
     unique_alleles = list(dict.fromkeys(m.allele_id for m in exact_hits))
     multiple = len(unique_alleles) > 1
 
-    call_type: CallType = best.call_type  # type: ignore[assignment]  # CallType is a str Literal alias; value is constrained by AlleleMatch.call_type property
-    if call_type not in ("exact", "closest", "novel", "partial", "missing"):
-        call_type = "closest"
-    if call_type == "closest" and best.identity == 100.0 and best.coverage < 1.0:
-        call_type = "partial"
+    call_type = classify_match(
+        best, min_identity=min_identity, min_coverage=min_coverage
+    )
 
     # Extract sequence for novel alleles
     novel_sequence = None
-    if call_type == "novel" and hasattr(best, "sequence") and best.sequence:
+    if call_type == CallType.NOVEL and hasattr(best, "sequence") and best.sequence:
         novel_sequence = best.sequence.replace("-", "")  # Remove gaps
 
     return LocusCall(

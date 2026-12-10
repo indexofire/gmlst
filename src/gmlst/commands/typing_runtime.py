@@ -44,9 +44,10 @@ def normalize_cgmlst_fastq_runtime(
     if mode != "cgmlst" or not contains_fastq:
         return backend, cgmlst_mode, threads
 
-    if normalized_policy == "chewbbaca":
+    if normalized_policy in {"chewbbaca", "chew-exact"}:
         err_console.print(
-            "[red]Error:[/red] --call-policy chewbbaca requires FASTA assemblies."
+            f"[red]Error:[/red] --call-policy {normalized_policy} "
+            "requires FASTA assemblies."
         )
         sys.exit(1)
     if cgmlst_mode != "fast":

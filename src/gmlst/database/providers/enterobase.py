@@ -95,9 +95,10 @@ class EnterobaseProvider:
     def __init__(self, token: str | None = None) -> None:
         self._token = token
 
-    def _auth_headers(self) -> dict[str, str]:
-        if self._token:
-            return {"Authorization": f"Basic {self._token}"}
+    def _auth_headers(self, token: str | None = None) -> dict[str, str]:
+        effective = token if token is not None else self._token
+        if effective:
+            return {"Authorization": f"Basic {effective}"}
         return {}
 
     @property
@@ -110,12 +111,12 @@ class EnterobaseProvider:
         """Human-readable provider name: ``"Enterobase"``."""
         return "Enterobase"
 
-    def _discover_remote_directories(self) -> list[str]:
+    def _discover_remote_directories(self, *, token: str | None = None) -> list[str]:
         """Fetch the list of scheme directories from the Enterobase /schemes/ index."""
         try:
             assert_public_url(_BASE_URL + "/")
             resp = requests.get(
-                _BASE_URL + "/", timeout=30, headers=self._auth_headers()
+                _BASE_URL + "/", timeout=30, headers=self._auth_headers(token)
             )
             resp.raise_for_status()
             dirs = re.findall(r'href="([^"]+)/"', resp.text)
@@ -132,7 +133,9 @@ class EnterobaseProvider:
                 return name
         return dir_name.split(".")[0]
 
-    def list_schemes(self, scheme_type: str = "mlst") -> list[SchemeInfo]:
+    def list_schemes(
+        self, scheme_type: str = "mlst", *, token: str | None = None
+    ) -> list[SchemeInfo]:
         """Return available Enterobase schemes.
 
         Discovers scheme directories dynamically from the Enterobase /schemes/
@@ -142,7 +145,11 @@ class EnterobaseProvider:
         results: list[SchemeInfo] = []
         seen_dirs: set[str] = set()
 
-        remote_dirs = self._discover_remote_directories()
+        remote_dirs = (
+            self._discover_remote_directories(token=token)
+            if token is not None
+            else self._discover_remote_directories()
+        )
         if remote_dirs:
             source_dirs = remote_dirs
             logger.debug(
@@ -210,6 +217,8 @@ class EnterobaseProvider:
         download_tool: DownloadTool = "auto",
         max_connections: int | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        token: str | None = None,
     ) -> None:
         """Download allele FASTAs and ST profiles from Enterobase via HTTP.
 
@@ -221,10 +230,15 @@ class EnterobaseProvider:
             resolved = _resolve_enterobase_scheme_name(scheme_name, scheme_type)
             dir_name = _SCHEME_ALIASES[resolved]
         dest_dir.mkdir(parents=True, exist_ok=True)
+        auth_headers = self._auth_headers(token)
 
         logger.info("[enterobase] Downloading %s (%s) …", scheme_name, dir_name)
 
-        loci = self._get_loci(dir_name)
+        loci = (
+            self._get_loci(dir_name, token=token)
+            if token is not None
+            else self._get_loci(dir_name)
+        )
         logger.info("[enterobase] %d loci to download", len(loci))
 
         # Build URL/dest pairs for batch download — only for loci that are
@@ -257,6 +271,7 @@ class EnterobaseProvider:
                 provider_name=self.name,
                 download_tool=download_tool,
                 max_connections=max_connections or 4,
+                headers=auth_headers or None,
             )
 
         # Decompress downloaded .fasta.gz to .tfa (parallel; also cleans
@@ -270,8 +285,14 @@ class EnterobaseProvider:
             scheme_name,
             download_tool=download_tool,
             max_connections=max_connections,
+            headers=auth_headers or None,
         )
-        profiles_headers = _head_remote_file(f"{_BASE_URL}/{dir_name}/profiles.list.gz")
+        profiles_url = f"{_BASE_URL}/{dir_name}/profiles.list.gz"
+        profiles_headers = (
+            _head_remote_file(profiles_url, headers=auth_headers)
+            if auth_headers
+            else _head_remote_file(profiles_url)
+        )
 
         # Per-locus fingerprints (ETag/Last-Modified) are intentionally NOT
         # probed here: HEAD-ing every locus right after downloading all of
@@ -299,7 +320,11 @@ class EnterobaseProvider:
         logger.info("[enterobase] Done → %s", dest_dir)
 
     def _fetch_locus_headers(
-        self, dir_name: str, loci: list[str]
+        self,
+        dir_name: str,
+        loci: list[str],
+        *,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, dict[str, str]]:
         """HEAD-probe every locus ``.fasta.gz`` in parallel.
 
@@ -310,7 +335,12 @@ class EnterobaseProvider:
 
         def _fetch(locus: str) -> tuple[str, dict[str, str]]:
             locus_url = f"{_BASE_URL}/{dir_name}/{locus}.fasta.gz"
-            return (locus, _head_remote_file(locus_url))
+            resp_headers = (
+                _head_remote_file(locus_url, headers=headers)
+                if headers
+                else _head_remote_file(locus_url)
+            )
+            return (locus, resp_headers)
 
         result: dict[str, dict[str, str]] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
@@ -366,14 +396,14 @@ class EnterobaseProvider:
                 )
 
         logger.info("[enterobase] Decompressing %d files …", len(loci))
-        first_error: RuntimeError | None = None
+        first_error: BaseException | None = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
             futures = {executor.submit(_extract, locus): locus for locus in loci}
             for future in concurrent.futures.as_completed(futures):
                 exc = future.exception()
                 if exc is not None:
                     logger.error("%s", exc)
-                    if first_error is None and isinstance(exc, RuntimeError):
+                    if first_error is None:
                         first_error = exc
         if first_error is not None:
             raise first_error
@@ -386,6 +416,8 @@ class EnterobaseProvider:
         download_tool: DownloadTool = "auto",
         max_connections: int | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        token: str | None = None,
     ) -> bool:
         """Re-download only the files whose remote headers changed.
 
@@ -406,12 +438,21 @@ class EnterobaseProvider:
         local_meta: dict[str, Any] = {}
         if meta_file.exists():
             local_meta = json.loads(meta_file.read_text())
+        auth_headers = self._auth_headers(token)
 
         profiles_url = f"{_BASE_URL}/{dir_name}/profiles.list.gz"
-        profiles_headers = _head_remote_file(profiles_url)
+        profiles_headers = (
+            _head_remote_file(profiles_url, headers=auth_headers)
+            if auth_headers
+            else _head_remote_file(profiles_url)
+        )
         old_profiles = local_meta.get("profiles_remote", {})
 
-        loci = self._get_loci(dir_name)
+        loci = (
+            self._get_loci(dir_name, token=token)
+            if token is not None
+            else self._get_loci(dir_name)
+        )
         local_loci = set(local_meta.get("loci", []))
         loci_changed = set(loci) != local_loci
 
@@ -422,7 +463,11 @@ class EnterobaseProvider:
 
         old_locus_meta = local_meta.get("locus_remote", {})
         changed_loci: list[str] = []
-        new_locus_meta = self._fetch_locus_headers(dir_name, loci)
+        new_locus_meta = (
+            self._fetch_locus_headers(dir_name, loci, headers=auth_headers)
+            if auth_headers
+            else self._fetch_locus_headers(dir_name, loci)
+        )
         for locus in loci:
             headers = new_locus_meta[locus]
             local_tfa = dest_dir / f"{locus}.tfa"
@@ -458,17 +503,24 @@ class EnterobaseProvider:
                 provider_name=self.name,
                 download_tool=download_tool,
                 max_connections=max_connections or 4,
+                headers=auth_headers or None,
             )
             self._extract_loci(dest_dir, changed_loci, validate=True, overwrite=True)
 
         if profile_changed:
+            profile_kwargs: dict[str, Any] = {
+                "download_tool": download_tool,
+                "max_connections": max_connections,
+                "overwrite": True,
+            }
+            if auth_headers:
+                profile_kwargs["headers"] = auth_headers
             self._download_profiles(
                 dir_name,
                 loci,
                 dest_dir,
                 scheme_name,
-                download_tool=download_tool,
-                max_connections=max_connections,
+                **profile_kwargs,
             )
 
         now = utc_now_iso()
@@ -495,12 +547,12 @@ class EnterobaseProvider:
 
         return bool(changed_loci or profile_changed or loci_changed)
 
-    def _get_loci(self, dir_name: str) -> list[str]:
+    def _get_loci(self, dir_name: str, *, token: str | None = None) -> list[str]:
         """Get list of locus names from the scheme HTTP directory listing."""
         url = f"{_BASE_URL}/{dir_name}/"
         try:
             resp = fetch_with_retry(
-                "GET", url, timeout=30, headers=self._auth_headers()
+                "GET", url, timeout=30, headers=self._auth_headers(token)
             )
         except RuntimeError as exc:
             if "HTTP 403" in str(exc):
@@ -529,6 +581,8 @@ class EnterobaseProvider:
         *,
         download_tool: DownloadTool = "auto",
         max_connections: int | None = None,
+        overwrite: bool = False,
+        headers: dict[str, str] | None = None,
     ) -> None:
         """Download and convert ST profiles to MLST format.
 
@@ -538,7 +592,7 @@ class EnterobaseProvider:
         a retry resumes the download instead of restarting it.
         """
         dest_file = dest_dir / f"{scheme_name}.txt"
-        if dest_file.exists():
+        if dest_file.exists() and not overwrite:
             logger.debug("Profiles already exist")
             return
 
@@ -547,12 +601,13 @@ class EnterobaseProvider:
         logger.info("[enterobase] Downloading ST profiles …")
 
         try:
-            download_file(
-                url,
-                gz_path,
-                tool=download_tool,
-                max_connections=max_connections,
-            )
+            dl_kwargs: dict[str, Any] = {
+                "tool": download_tool,
+                "max_connections": max_connections,
+            }
+            if headers:
+                dl_kwargs["headers"] = headers
+            download_file(url, gz_path, **dl_kwargs)
             rows = _convert_profiles_archive(gz_path, dest_file, loci)
         except Exception as exc:
             raise RuntimeError(
@@ -609,10 +664,12 @@ def _convert_profiles_archive(gz_path: Path, dest_file: Path, loci: list[str]) -
     return rows
 
 
-def _head_remote_file(url: str) -> dict[str, str]:
+def _head_remote_file(
+    url: str, *, headers: dict[str, str] | None = None
+) -> dict[str, str]:
     # fetch_with_retry adds exponential backoff (with Retry-After support)
     # so a mid-connection TLS reset no longer aborts the whole scheme run.
-    resp = fetch_with_retry("HEAD", url, timeout=30)
+    resp = fetch_with_retry("HEAD", url, timeout=30, headers=headers)
     return {
         "etag": resp.headers.get("ETag", ""),
         "last_modified": resp.headers.get("Last-Modified", ""),

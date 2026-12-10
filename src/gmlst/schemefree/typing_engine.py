@@ -255,6 +255,14 @@ class SchemeFreeTyper:
             profile = self.type_sample(sample_loci[sample_id], sample_id)
             results.append(profile)
 
+        self._scheme_max_locus_number = max(
+            self._scheme_max_locus_number,
+            max(
+                (_trailing_int(locus_id) for locus_id in self.locus_alleles),
+                default=0,
+            ),
+        )
+
         final_loci = {locus_id for locus_id in assignments.values()}
         scheme_locus_ids = {gene.gene_id for gene in anchor_genes}
         self.last_run_stats = {

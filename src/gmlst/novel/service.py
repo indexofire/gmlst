@@ -85,7 +85,9 @@ def merge_custom_scheme_update_metadata(
         existing_novel_profiles.append(f"N{index}")
     updated["novel_profiles"] = existing_novel_profiles
 
-    existing_novel_alleles = dict(updated.get("novel_alleles", {}))
+    existing_novel_alleles = {
+        locus: list(ids) for locus, ids in updated.get("novel_alleles", {}).items()
+    }
     for locus, alleles in novel_alleles.items():
         existing_novel_alleles.setdefault(locus, [])
         for allele in alleles:
@@ -123,6 +125,7 @@ def collect_novel_typing_results(
     """
     for result in results:
         sample_name = result.sample_id
+        assigned_novel_ids: dict[str, str] = {}
 
         if allele_writer:
             for locus, call in result.locus_calls.items():
@@ -133,6 +136,7 @@ def collect_novel_typing_results(
                         sequence=call.novel_sequence,
                     )
                     if allele_id:
+                        assigned_novel_ids[locus] = allele_id.removeprefix(f"{locus}_")
                         logger.debug(
                             "Assigned %s_%s to sample %s",
                             locus,
@@ -149,7 +153,7 @@ def collect_novel_typing_results(
             result.has_conflicting_multicopy,
         ):
             allele_calls = {
-                locus: (call.allele_id or "-")
+                locus: assigned_novel_ids.get(locus, call.allele_id or "-")
                 for locus, call in result.locus_calls.items()
             }
             st = profile_writer.add_profile(

@@ -20,23 +20,24 @@ pyrodigal-predicted CDSs; failing calls fall back to structural checks
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from gmlst.calling.allele import LocusCall
+from gmlst.calling.chew_codes import ChewCategory, format_inferred_allele
 from gmlst.fasta_io import iter_fasta_records, iter_fasta_sequences
+from gmlst.scheme_load_cache import memoized, register_memo
 
 # Parsed allele metadata is expensive to rebuild per sample.  The key is
 # content-stat based so a scheme update naturally invalidates the entry.
-_CHEW_METADATA_CACHE: dict[
-    tuple[tuple[str, str, int, int], ...],
-    tuple[
-        dict[str, tuple[int, int, int]],
-        dict[tuple[str, str], str],
-        dict[tuple[str, str], str],
-    ],
-] = {}
-_CHEW_METADATA_CACHE_MAX = 8
+_ChewMetadataKey = tuple[tuple[str, str, int, int], ...]
+_ChewMetadataValue = tuple[
+    dict[str, tuple[int, int, int]],
+    dict[tuple[str, str], str],
+    dict[tuple[str, str], str],
+]
+_CHEW_METADATA_CACHE: OrderedDict[_ChewMetadataKey, _ChewMetadataValue] = OrderedDict()
+register_memo("chew_metadata", _CHEW_METADATA_CACHE)
 
 
 def classify_chew_style_calls(
@@ -112,9 +113,9 @@ def _classify_locus(
     enforce_cds_gate: bool,
 ) -> str:
     if call.multiple_hits:
-        return "NIPHEM" if call.call_type == "exact" else "NIPH"
+        return ChewCategory.NIPHEM if call.call_type == "exact" else ChewCategory.NIPH
     if call.call_type == "missing":
-        return "LNF"
+        return ChewCategory.LNF
 
     if (
         enforce_cds_gate
@@ -145,9 +146,9 @@ def _classify_locus(
             allele_sequences=allele_sequences,
             cds_sequences=cds_sequences,
         ):
-            return f"INF-{call.allele_id}" if call.allele_id else "INF"
+            return format_inferred_allele(call.allele_id)
 
-        return "LNF"
+        return ChewCategory.LNF
 
     if call.call_type == "exact" and call.allele_id:
         return call.allele_id
@@ -166,12 +167,12 @@ def _classify_locus(
         return size_class
 
     if call.call_type in {"closest", "novel"}:
-        return f"INF-{call.allele_id}" if call.allele_id else "INF"
+        return format_inferred_allele(call.allele_id)
     if call.call_type == "partial":
-        return "LNF"
+        return ChewCategory.LNF
     if call.allele_id:
         return call.allele_id
-    return "LNF"
+    return ChewCategory.LNF
 
 
 def _contig_position_classification(call: LocusCall) -> str | None:
@@ -266,30 +267,25 @@ def _load_chew_metadata(
             for locus, path in allele_files.items()
         )
     )
-    cached = _CHEW_METADATA_CACHE.get(key)
-    if cached is not None:
-        return cached
 
-    stats: dict[str, tuple[int, int, int]] = {}
-    hashes: dict[tuple[str, str], str] = {}
-    sequences: dict[tuple[str, str], str] = {}
-    for locus, allele_file in allele_files.items():
-        lengths: list[int] = []
-        for header, sequence in iter_fasta_records(allele_file):
-            allele_id = _resolve_allele_id(locus, header)
-            lengths.append(len(sequence))
-            hashes[(locus, allele_id)] = hashlib.sha256(
-                sequence.upper().encode("ascii")
-            ).hexdigest()
-            sequences[(locus, allele_id)] = sequence.upper()
-        if lengths:
-            stats[locus] = (min(lengths), _mode(lengths), max(lengths))
+    def _build() -> _ChewMetadataValue:
+        stats: dict[str, tuple[int, int, int]] = {}
+        hashes: dict[tuple[str, str], str] = {}
+        sequences: dict[tuple[str, str], str] = {}
+        for locus, allele_file in allele_files.items():
+            lengths: list[int] = []
+            for header, sequence in iter_fasta_records(allele_file):
+                allele_id = _resolve_allele_id(locus, header)
+                lengths.append(len(sequence))
+                hashes[(locus, allele_id)] = hashlib.sha256(
+                    sequence.upper().encode("ascii")
+                ).hexdigest()
+                sequences[(locus, allele_id)] = sequence.upper()
+            if lengths:
+                stats[locus] = (min(lengths), _mode(lengths), max(lengths))
+        return (stats, hashes, sequences)
 
-    result = (stats, hashes, sequences)
-    if len(_CHEW_METADATA_CACHE) >= _CHEW_METADATA_CACHE_MAX:
-        _CHEW_METADATA_CACHE.pop(next(iter(_CHEW_METADATA_CACHE)))
-    _CHEW_METADATA_CACHE[key] = result
-    return result
+    return memoized(_CHEW_METADATA_CACHE, key, _build)
 
 
 def _load_locus_length_stats(

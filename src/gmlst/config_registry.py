@@ -118,19 +118,19 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ConfigEntry(
         "GMLST_MINIMAP2_FASTA_EMIT_CIGAR",
         "minimap2 FASTA emit CIGAR (1/0)",
-        "0",
+        "1",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_MINIMAP2_FASTA_SPEED_PROFILE",
-        "minimap2 FASTA speed profile",
-        "",
+        "minimap2 FASTA speed profile (default/fast/ultrafast)",
+        "default",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_PREFILTER_MAX_LOCI",
-        "Max loci for cgMLST prefilter",
-        "0",
+        "Max loci for cgMLST prefilter (0 = disabled)",
+        "3000",
         "cgMLST",
     ),
     ConfigEntry(
@@ -141,26 +141,26 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ),
     ConfigEntry(
         "GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI",
-        "Max loci for hash refinement",
+        "Max loci for hash refinement (0 = off)",
         "0",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_MINIMAP2_HASH_LOCI_TOP_N",
-        "Top-N loci for hash prefilter",
+        "Top-N loci for hash prefilter (0 = all)",
         "0",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_MINIMAP2_BSR_CONFIRM_MAX_LOCI",
-        "Max loci for BSR confirmation",
+        "Max loci for BSR confirmation (0 = off)",
         "0",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_MINIMAP2_ULTRA_SECOND_PASS_MAX_LOCI",
-        "Max loci for ultrafast 2nd pass",
-        "0",
+        "Max loci for ultrafast 2nd pass (adaptive/auto/N)",
+        "adaptive",
         "cgMLST",
     ),
     ConfigEntry(
@@ -170,12 +170,12 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "cgMLST",
     ),
     ConfigEntry(
-        "GMLST_CGMLST_KMA_FASTQ_MEM_MODE", "KMA FASTQ mem mode (1/0)", "0", "cgMLST"
+        "GMLST_CGMLST_KMA_FASTQ_MEM_MODE", "KMA FASTQ mem mode (1/0)", "1", "cgMLST"
     ),
     ConfigEntry(
         "GMLST_CGMLST_KMA_FASTQ_MEM_CONFIRM_MAX_LOCI",
         "Max loci for KMA FASTQ confirm",
-        "0",
+        "64",
         "cgMLST",
     ),
     ConfigEntry(
@@ -186,20 +186,20 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ),
     ConfigEntry(
         "GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND",
-        "Evidence fallback backend",
-        "blastn",
+        "Evidence fallback backend (none/blastn/kma/nucmer)",
+        "none",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI",
-        "Max loci for evidence fallback",
-        "0",
+        "Max loci for evidence fallback (0 = unlimited)",
+        "300",
         "cgMLST",
     ),
     ConfigEntry(
         "GMLST_CGMLST_CDS_PREDICTION_MODE",
-        "CDS prediction mode (prodigal/none)",
-        "prodigal",
+        "CDS prediction mode (single/meta)",
+        "single",
         "cgMLST",
     ),
     ConfigEntry(
@@ -211,13 +211,19 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ),
     ConfigEntry(
         "GMLST_CGMLST_FASTQ_KMA_AUTO_THREADS",
-        "Auto threads for FASTQ KMA (1/0)",
-        "0",
+        "Auto thread count for FASTQ KMA (<=1 disables)",
+        "8",
         "cgMLST",
     ),
 ]
 
 REGISTRY_BY_NAME: dict[str, ConfigEntry] = {e.name: e for e in CONFIG_REGISTRY}
+
+
+def registry_default(name: str) -> str:
+    """Return the canonical default string registered for *name*."""
+    return REGISTRY_BY_NAME[name].default
+
 
 ENV_FILE_CANDIDATES = [
     Path.home() / ".config" / "gmlst" / "env.sh",

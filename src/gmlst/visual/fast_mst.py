@@ -16,8 +16,10 @@ import csv
 import hashlib
 import io
 import logging
+import threading
 from array import array
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 import numpy as np
@@ -284,10 +286,17 @@ def _numba_kernel(numba: Any) -> Any:
     return kernel
 
 
-_KERNEL_CACHE: dict[int, Any] = {}
+class _KernelState(StrEnum):
+    UNINITIALIZED = "uninitialized"
+    READY = "ready"
+    COMPILE_FAILED = "compile_failed"
 
 
-def _log_numba_fallback() -> None:
+_KERNEL_LOCK = threading.Lock()
+_KERNEL_STATES: dict[int, tuple[_KernelState, Any]] = {}
+
+
+def _emit_numba_warning_locked() -> None:
     global _NUMBA_WARNING_EMITTED
     if not _NUMBA_WARNING_EMITTED:
         _logger.warning(
@@ -295,6 +304,28 @@ def _log_numba_fallback() -> None:
             exc_info=True,
         )
         _NUMBA_WARNING_EMITTED = True
+
+
+def _log_numba_fallback() -> None:
+    with _KERNEL_LOCK:
+        _emit_numba_warning_locked()
+
+
+def _get_or_compile_kernel(itemsize: int) -> Any:
+    """Thread-safe lookup/compile for the numba distance kernel."""
+    with _KERNEL_LOCK:
+        entry = _KERNEL_STATES.get(itemsize)
+        if entry is not None:
+            state, kernel = entry
+            return kernel if state is _KernelState.READY else None
+        try:
+            kernel = _numba_kernel(_NUMBA)
+        except Exception:  # pragma: no cover - depends on the numba build
+            _KERNEL_STATES[itemsize] = (_KernelState.COMPILE_FAILED, None)
+            _emit_numba_warning_locked()
+            return None
+        _KERNEL_STATES[itemsize] = (_KernelState.READY, kernel)
+        return kernel
 
 
 def _distance_matrix(codes: np.ndarray) -> np.ndarray:
@@ -305,21 +336,13 @@ def _distance_matrix(codes: np.ndarray) -> np.ndarray:
         return out
     if _NUMBA is not None:
         key = int(codes.dtype.itemsize)
-        kernel = _KERNEL_CACHE.get(key)
-        if key not in _KERNEL_CACHE:
-            try:
-                kernel = _numba_kernel(_NUMBA)
-            except Exception:  # pragma: no cover - depends on the numba build
-                _log_numba_fallback()
-                kernel = None
-            _KERNEL_CACHE[key] = kernel
+        kernel = _get_or_compile_kernel(key)
         if kernel is not None:
             try:
                 kernel(codes, out, _NUMBA_BLOCK)
                 return out
             except Exception:  # pragma: no cover - depends on the numba build
                 _log_numba_fallback()
-                _KERNEL_CACHE[key] = None
                 out.fill(0.0)
 
     # Fallback without numba: row-by-row numpy. Much slower but correct.
@@ -516,7 +539,7 @@ def build_fast_mst(
     if max_nodes is not None and node_count > max_nodes:
         raise ValueError(
             "too many nodes for MST method 'grapetree_classic': "
-            f"{len(table.labels)} > {max_nodes}; use a cheaper method or fewer samples"
+            f"{node_count} > {max_nodes}; use a cheaper method or fewer samples"
         )
 
     distances = _distance_matrix(codes)

@@ -435,63 +435,60 @@ def cmd_update_custom(
 
     status_console.print(f"Updating [cyan]{scheme}[/cyan]...")
 
-    # Renumber new alleles and append to .tfa files
-    allele_mapping = {}  # Maps old allele IDs to new ones
+    # Renumber new alleles and append to .tfa files under local catalog lock
+    allele_mapping: dict[tuple[str, str], str] = {}
 
-    for locus in loci:
-        if locus not in novel_alleles:
-            continue
+    with _locked_local_catalog(cache):
+        for locus in loci:
+            if locus not in novel_alleles:
+                continue
 
-        last_num = last_allele_nums.get(locus, 0)
+            last_num = last_allele_nums.get(locus, 0)
 
-        # Renumber new alleles
-        for allele in novel_alleles[locus]:
-            last_num += 1
-            new_id = f"n{last_num}"
-            old_id = allele.allele_id
-            allele_mapping[f"{locus}_{old_id}"] = f"{locus}_{new_id}"
-            allele.allele_id = new_id
-
-        last_allele_nums[locus] = last_num
-
-        # Append to .tfa file
-        tfa_file = scheme_dir / f"{locus}.tfa"
-        with open(tfa_file, "a") as f:
+            # Renumber new alleles
             for allele in novel_alleles[locus]:
-                samples_str = " ".join(allele.samples)
-                f.write(f">{locus}_{allele.allele_id} sample={samples_str}\n")
-                write_wrapped_sequence(f, allele.sequence)
+                last_num += 1
+                new_id = f"n{last_num}"
+                old_id = allele.allele_id
+                allele_mapping[(locus, old_id)] = new_id
+                allele.allele_id = new_id
 
-    # Renumber new profiles and append
-    profile_file = scheme_dir / f"{scheme}.txt"
+            last_allele_nums[locus] = last_num
 
-    with open(profile_file, "a") as f:
-        for profile in novel_profiles:
-            current_st_num += 1
-            st = f"N{current_st_num}"
+            # Append to .tfa file
+            tfa_file = scheme_dir / f"{locus}.tfa"
+            with open(tfa_file, "a") as f:
+                for allele in novel_alleles[locus]:
+                    samples_str = " ".join(allele.samples)
+                    f.write(f">{locus}_{allele.allele_id} sample={samples_str}\n")
+                    write_wrapped_sequence(f, allele.sequence)
 
-            # Replace allele IDs using mapping
-            parts = [st]
-            for locus in loci:
-                allele = profile.allele_calls.get(locus, "-")
-                # Check if this allele needs remapping
-                mapped_key = f"{locus}_{allele}"
-                if mapped_key in allele_mapping:
-                    # Extract just the nX part
-                    allele = allele_mapping[mapped_key].split("_")[1]
-                parts.append(allele)
+        # Renumber new profiles and append
+        profile_file = scheme_dir / f"{scheme}.txt"
 
-            f.write("\t".join(parts) + "\n")
+        with open(profile_file, "a") as f:
+            for profile in novel_profiles:
+                current_st_num += 1
+                st = f"N{current_st_num}"
 
-    # Update metadata
-    meta = merge_custom_scheme_update_metadata(
-        meta,
-        last_allele_numbers=last_allele_nums,
-        current_st_num=current_st_num,
-        novel_alleles=novel_alleles,
-        updated_at=utc_now_iso(),
-    )
-    cache.write_scheme_metadata(scheme, "local", meta)
+                # Replace allele IDs using mapping
+                parts = [st]
+                for locus in loci:
+                    allele = profile.allele_calls.get(locus, "-")
+                    allele = allele_mapping.get((locus, allele), allele)
+                    parts.append(allele)
+
+                f.write("\t".join(parts) + "\n")
+
+        # Update metadata
+        meta = merge_custom_scheme_update_metadata(
+            meta,
+            last_allele_numbers=last_allele_nums,
+            current_st_num=current_st_num,
+            novel_alleles=novel_alleles,
+            updated_at=utc_now_iso(),
+        )
+        cache.write_scheme_metadata(scheme, "local", meta)
 
     status_console.print(f"[green]Updated custom scheme:[/green] {scheme}")
     status_console.print(

@@ -37,7 +37,7 @@ from gmlst.visual.mst import (
     build_mst_from_tsv,
     build_result_comparison_from_tsv,
 )
-from gmlst.visual.mst_shared import _MAX_MST_CELLS
+from gmlst.visual.mst_shared import _MAX_COMBINED_CELLS, _MAX_MST_CELLS
 
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 TABULAR_FORMATS = click.Choice(["json", "tsv", "table"], case_sensitive=False)
@@ -85,9 +85,18 @@ def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
         )
     app = create_visual_app(title="gmlst visual web")
     click.echo(f"Serving MST web app on http://{host}:{port}")
+    browser_timer: threading.Timer | None = None
     if open_browser:
-        threading.Timer(0.2, lambda: webbrowser.open(f"http://{host}:{port}")).start()
-    app.run(host=host, port=port, threaded=True, use_reloader=False)
+        browser_timer = threading.Timer(
+            0.2, lambda: webbrowser.open(f"http://{host}:{port}")
+        )
+        browser_timer.daemon = True
+        browser_timer.start()
+    try:
+        app.run(host=host, port=port, threaded=True, use_reloader=False)
+    finally:
+        if browser_timer is not None:
+            browser_timer.cancel()
 
 
 @visual_group.command(
@@ -682,7 +691,10 @@ def cmd_visual_export(
         if input_path is None:
             raise click.UsageError("--input is required for this export kind")
         tsv_text = read_input_text(input_path, label="input")
-        maybe_validate_tsv_scale(ctx, tsv_text)
+        scale_limit = (
+            _MAX_MST_CELLS if kind in ("mst", "locus-diff") else _MAX_COMBINED_CELLS
+        )
+        maybe_validate_tsv_scale(ctx, tsv_text, max_cells=scale_limit)
         if kind == "mst":
             nodes, edges, metadata_fields = build_mst_from_tsv(
                 tsv_text,

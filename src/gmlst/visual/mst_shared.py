@@ -8,6 +8,8 @@ import logging as _logging
 from dataclasses import dataclass
 from typing import cast
 
+from gmlst.calling.chew_codes import CHEW_MISSING_CATEGORIES, is_chew_token
+
 _logger = _logging.getLogger(__name__)
 
 META_COLUMNS = {
@@ -22,20 +24,7 @@ META_COLUMNS = {
     "call_policy",
 }
 
-MISSING_TOKENS = {
-    "",
-    "-",
-    "LNF",
-    "NIPH",
-    "NIPHEM",
-    "ASM",
-    "ALM",
-    "PLOT3",
-    "PLOT5",
-    "LOTSC",
-    "PAMA",
-    "PLNF",
-}
+MISSING_TOKENS = {"", "-"} | set(CHEW_MISSING_CATEGORIES)
 
 _MAX_SAMPLE_COUNT = 20_000
 _MAX_LOCI_COUNT = 5000
@@ -420,9 +409,9 @@ def _is_allele_like(value: str | None) -> bool:
         return True  # blank → missing allele
     if v.isdigit():
         return True
-    if v in ("LNF", "-", "--"):
+    if v in ("-", "--"):
         return True
-    if v.startswith(("~", "INF-", "NIPH", "NIPHEM", "PLOT", "ASM", "ALM", "LOTSC")):
+    if v.startswith("~") or is_chew_token(v):
         return True
     if v.endswith(("?", "*")):
         return True
@@ -632,8 +621,10 @@ def _restore_duplicate_leaves(
         from gmlst.visual.mst_grapetree import build_grapetree_v2_mst as build_fn
     elif method == "grapetree_classic":
         from gmlst.visual.mst_grapetree import build_grapetree_classic_mst as build_fn
-    else:
+    elif method == "edmonds":
         from gmlst.visual.mst_edmonds import build_edmonds_mst as build_fn
+    else:
+        raise ValueError(f"Unsupported MST method: {method!r}")
 
     grouped_profiles = _group_profiles(nodes)
     representative_nodes = [members[0] for members in grouped_profiles]

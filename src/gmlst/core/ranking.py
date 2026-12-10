@@ -22,7 +22,7 @@ def _low_confidence_loci(locus_calls: dict[str, LocusCall]) -> set[str]:
     return low_conf
 
 
-def _call_rank(call: LocusCall) -> tuple[int, float]:
+def _call_rank(call: LocusCall) -> tuple[int, int, float]:
     priority = {
         "exact": 5,
         "closest": 4,
@@ -30,7 +30,11 @@ def _call_rank(call: LocusCall) -> tuple[int, float]:
         "partial": 2,
         "missing": 1,
     }
-    return (priority.get(call.call_type, 0), call.confidence)
+    return (
+        priority.get(call.call_type, 0),
+        0 if call.multiple_hits else 1,
+        call.confidence,
+    )
 
 
 def _ultrafast_confirmation_rank(call: LocusCall) -> tuple[int, float, float, float]:

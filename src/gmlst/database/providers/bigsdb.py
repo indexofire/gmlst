@@ -154,7 +154,12 @@ class BigSdbProvider:
             base_name = generate_scheme_base_name(organism_name)
 
             try:
-                schemes = _fetch_schemes(seqdef_url)
+                auth_headers = self._auth_headers()
+                schemes = (
+                    _fetch_schemes(seqdef_url, headers=auth_headers)
+                    if auth_headers
+                    else _fetch_schemes(seqdef_url)
+                )
             except (RuntimeError, OSError) as exc:
                 logger.warning("Could not fetch schemes for %s: %s", seqdef_url, exc)
                 continue
@@ -323,12 +328,18 @@ class BigSdbProvider:
         if profiles_csv_url and not profile_dest.exists():
             logger.info("[%s] Downloading ST profile in parallel …", self._name)
             profile_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            profile_kwargs: dict[str, Any] = {
+                "tool": download_tool,
+                "max_connections": max_connections,
+            }
+            auth_headers = self._auth_headers()
+            if auth_headers:
+                profile_kwargs["headers"] = auth_headers
             profile_future = profile_executor.submit(
                 _download_file,
                 profiles_csv_url,
                 profile_tmp,
-                tool=download_tool,
-                max_connections=max_connections,
+                **profile_kwargs,
             )
         elif not profiles_csv_url:
             logger.warning("[%s] No profiles_csv for '%s'", self._name, scheme_name)
@@ -344,7 +355,7 @@ class BigSdbProvider:
         for locus_url in loci_urls:
             locus_name = locus_url.rstrip("/").split("/")[-1]
             dest_file = dest_dir / f"{locus_name}.tfa"
-            if dest_file.exists():
+            if dest_file.exists() and dest_file.stat().st_size > 0:
                 logger.debug("Skipping %s (already exists)", locus_name)
                 continue
             url_dest_pairs.append((f"{locus_url}/alleles_fasta", dest_file))
@@ -486,6 +497,9 @@ class BigSdbProvider:
                     headers=self._auth_headers(),
                 )
 
+                # Two-phase commit: verify every downloaded locus before
+                # replacing any live .tfa file so a single truncated locus
+                # never leaves a torn update on disk.
                 for _, tmp_file in url_dest_pairs:
                     locus_name = tmp_file.name.removesuffix(".tfa.tmp")
                     expected = int(new_locus_meta[locus_name]["records"])
@@ -496,6 +510,7 @@ class BigSdbProvider:
                             f"{locus_name}: expected >= {expected} alleles, "
                             f"got {actual}"
                         )
+                for _, tmp_file in url_dest_pairs:
                     final_file = tmp_file.with_suffix("")
                     tmp_file.replace(final_file)
             except BaseException:
@@ -640,7 +655,12 @@ def _resolve_scheme_url(
     self, seqdef_url: str, scheme_name: str, scheme_type: str
 ) -> str:
     """Find the URL for the best-matching scheme within *seqdef_url*."""
-    schemes = _fetch_schemes(seqdef_url)
+    auth_headers = self._auth_headers()
+    schemes = (
+        _fetch_schemes(seqdef_url, headers=auth_headers)
+        if auth_headers
+        else _fetch_schemes(seqdef_url)
+    )
 
     target_index: int | None = None
     if "_" in scheme_name:
@@ -761,9 +781,11 @@ def _log_catalog_progress(label: str, current: int, total: int) -> None:
         logger.info("%s: %d/%d", label, current, total)
 
 
-def _fetch_schemes(seqdef_url: str) -> list[dict[str, Any]]:
+def _fetch_schemes(
+    seqdef_url: str, *, headers: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """Return the list of scheme dicts from ``<seqdef>/schemes``."""
-    data = _get_json(f"{seqdef_url}/schemes")
+    data = _get_json(f"{seqdef_url}/schemes", headers=headers)
     return data.get("schemes", [])  # type: ignore[union-attr]  # _fetch_schemes is only called on /schemes endpoints which return a dict
 
 

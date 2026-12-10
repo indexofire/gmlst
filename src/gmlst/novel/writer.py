@@ -228,4 +228,5 @@ class NovelProfileWriter:
                     row.append(allele_calls.get(locus, "-"))
                 f.write("\t".join(row) + "\n")
 
+        self._buffer.clear()
         return filepath

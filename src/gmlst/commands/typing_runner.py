@@ -76,7 +76,7 @@ def execute_typing_run(
     handles the whole batch with *threads* backend threads.
     """
     total = len(prepared_samples)
-    progress = _make_progress(quiet and total > 1)
+    progress = _make_progress(quiet or total <= 1)
     show_progress = progress is not None and total > 1
 
     base_kwargs: dict[str, Any] = {
@@ -106,7 +106,7 @@ def execute_typing_run(
                 "[yellow]Warning:[/yellow] --max-workers uses sample-level "
                 "parallelism; forcing per-sample backend threads to 1."
             )
-        if backend.lower() in {"kma", "minimap2"}:
+        if backend.lower() in {"kma", "minimap2"} or force_reindex:
             _ = run_typing_fn(
                 sample_paths=[],
                 **base_kwargs,
@@ -124,24 +124,23 @@ def execute_typing_run(
                 on_result=None,
             )
 
+        pending_sentinel = object()
         futures: dict[Future[list], int] = {}
-        ordered_results: list[object | None] = [None for _ in prepared_samples]
+        ordered_results: list[object] = [pending_sentinel for _ in prepared_samples]
         next_flush_idx = 0
         flush_lock = threading.Lock()
         completed_count = 0
 
         def _try_flush() -> None:
-            nonlocal next_flush_idx, completed_count
+            nonlocal next_flush_idx
             with flush_lock:
                 while next_flush_idx < len(ordered_results):
                     result = ordered_results[next_flush_idx]
-                    if result is None:
+                    if result is pending_sentinel:
                         break
-                    on_result(result)
+                    if result is not None:
+                        on_result(result)
                     next_flush_idx += 1
-                    completed_count += 1
-                    if task_id is not None and progress is not None:
-                        progress.update(task_id, completed=completed_count)
 
         task_id = None
         ctx = progress if progress is not None else _NullCtx()
@@ -160,9 +159,14 @@ def execute_typing_run(
                     idx = futures[future]
                     batch = future.result()
                     ordered_results[idx] = batch[0] if batch else None
+                    completed_count += 1
+                    if task_id is not None and progress is not None:
+                        progress.update(task_id, completed=completed_count)
                     _try_flush()
 
-        results = [r for r in ordered_results if r is not None]
+        results = [
+            r for r in ordered_results if r is not pending_sentinel and r is not None
+        ]
         return results
 
     task_id = None

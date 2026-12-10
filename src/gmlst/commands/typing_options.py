@@ -34,6 +34,8 @@ class TypingOptions:
     count_same_copy: bool
     quiet: bool
     detail: bool
+    call_policy: str = "default"
+    chew_cds_gate: bool = True
 
     def run_scheme(
         self,
@@ -66,6 +68,8 @@ class TypingOptions:
             count_same_copy=self.count_same_copy,
             quiet=self.quiet,
             detail=self.detail,
+            call_policy=self.call_policy,
+            chew_cds_gate=self.chew_cds_gate,
             samples=samples,
             scheme=scheme,
             provider=provider,

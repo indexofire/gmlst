@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -29,7 +30,9 @@ def atomic_write_text(path: Path, content: str) -> None:
             fh.write(content)
         os.replace(tmp_name, path)
     except BaseException:
-        os.unlink(tmp_name)
+        # Temp file may already have been replaced or removed; keep original error.
+        with suppress(OSError):
+            os.unlink(tmp_name)
         raise
 
 
@@ -48,5 +51,7 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
             fh.write(content)
         os.replace(tmp_name, path)
     except BaseException:
-        os.unlink(tmp_name)
+        # Temp file may already have been replaced or removed; keep original error.
+        with suppress(OSError):
+            os.unlink(tmp_name)
         raise

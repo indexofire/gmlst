@@ -117,18 +117,18 @@ def assert_public_url(url: str, *, allow: set[str] | None = None) -> None:
     """
     assert_safe_url_text(url)
 
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise UrlGuardError(
+            f"Refusing non-http(s) URL (scheme={parsed.scheme!r}): {url}"
+        )
+
     if _ALLOW_PRIVATE:
         logger.warning(
             "SSRF guard bypassed by GMLST_ALLOW_PRIVATE_URLS for URL: %s",
             url,
         )
         return
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise UrlGuardError(
-            f"Refusing non-http(s) URL (scheme={parsed.scheme!r}): {url}"
-        )
 
     hostname = parsed.hostname
     if not hostname:

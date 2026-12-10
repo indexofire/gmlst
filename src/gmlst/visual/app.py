@@ -108,7 +108,8 @@ def create_visual_app(*, title: str) -> Flask:
     app.config["SECRET_KEY"] = secrets.token_urlsafe(32)
 
     werkzeug_logger = logging.getLogger("werkzeug")
-    werkzeug_logger.addFilter(_QuietNotFoundFilter())
+    if not any(isinstance(f, _QuietNotFoundFilter) for f in werkzeug_logger.filters):
+        werkzeug_logger.addFilter(_QuietNotFoundFilter())
 
     app.register_error_handler(HTTPException, _json_http_error)
     app.before_request(_reject_oversized_bodies)

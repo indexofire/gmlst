@@ -88,7 +88,6 @@ def cmd_update_fingerprints(
     payload, counts = build_fingerprints_with_progress(
         cache, organisms=selected, max_connections=connections
     )
-    species_id.save_fingerprints(payload, fingerprints_file)
 
     skipped = counts["skip"]
     if counts["sketch"] == 0:
@@ -102,6 +101,8 @@ def cmd_update_fingerprints(
             + "."
         )
         sys.exit(1)
+
+    species_id.save_fingerprints(payload, fingerprints_file)
     status_console.print(
         f"[green]Done.[/green] Organisms sketched: {counts['sketch']}; "
         f"schemes downloaded: {counts['download']}; skipped: {skipped}"

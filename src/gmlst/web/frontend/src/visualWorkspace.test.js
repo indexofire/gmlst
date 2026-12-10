@@ -1,0 +1,89 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  serializeViewStateParams,
+  parseViewStateParams,
+  resolveRestoredView,
+  resolveLongBranchThreshold,
+  buildViewSubtitle,
+  buildOverviewMetrics,
+} from "./visualWorkspace.js";
+
+test("URL view state round-trips shareable options and rejects invalid values", () => {
+  const query = serializeViewStateParams({
+    colorBy: "country",
+    shapeBy: "serovar",
+    nodeScale: 1.5,
+    edgeLengthScale: 80,
+    layoutMode: "radial",
+    theme: "dark",
+    aggregateProfiles: false,
+  });
+  const parsed = parseViewStateParams(`?${query}`);
+  assert.deepEqual(parsed, {
+    colorBy: "country",
+    shapeBy: "serovar",
+    nodeScale: 1.5,
+    edgeLengthScale: 80,
+    layoutMode: "radial",
+    theme: "dark",
+    aggregateProfiles: false,
+  });
+
+  const invalid = parseViewStateParams("?layout=bogus&theme=neon&node_scale=99");
+  assert.deepEqual(invalid, {});
+});
+
+test("resolveRestoredView falls back to graph when restored tab has no artifact", () => {
+  assert.equal(resolveRestoredView("stats", { graphData: null }), "graph");
+  assert.equal(resolveRestoredView("summary", { graphData: null }), "graph");
+  assert.equal(
+    resolveRestoredView("matrix", {
+      graphData: { nodes: [{ id: 1 }] },
+      distanceMatrix: [],
+    }),
+    "graph",
+  );
+  assert.equal(
+    resolveRestoredView("matrix", {
+      graphData: { nodes: [{ id: 1 }] },
+      distanceMatrix: [[0]],
+    }),
+    "matrix",
+  );
+});
+
+test("resolveLongBranchThreshold activates a non-zero default when switching from normal", () => {
+  assert.equal(resolveLongBranchThreshold("normal", 0, 20), 0);
+  assert.equal(resolveLongBranchThreshold("shorten", 0, 20), 10);
+  assert.equal(resolveLongBranchThreshold("hide", 7, 20), 7);
+  assert.equal(resolveLongBranchThreshold("hide", 0, 0), 5);
+});
+
+test("buildViewSubtitle and buildOverviewMetrics surface errors and view-specific metrics", () => {
+  const errSub = buildViewSubtitle({
+    buildJob: { status: "error", error: "bad input" },
+    analysisView: "graph",
+    hasGraphData: false,
+    statsLine: "No graph",
+  });
+  assert.equal(errSub, "Error: bad input");
+
+  const metrics = buildOverviewMetrics({
+    analysisView: "heatmap",
+    metadataFields: ["country"],
+    matrixLabels: ["a", "b", "c"],
+    hasMatrixData: true,
+    heatmapLabels: ["a", "b"],
+    heatmapLoci: ["L1", "L2", "L3"],
+    compareResultsSummary: null,
+    statsData: null,
+    summary: { nodes: "-", edges: "-", metaFields: "-" },
+  });
+  assert.deepEqual(metrics, [
+    { label: "Samples", value: 2 },
+    { label: "Loci", value: 3 },
+    { label: "Meta", value: 1 },
+  ]);
+});

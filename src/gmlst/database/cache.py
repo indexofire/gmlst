@@ -257,11 +257,15 @@ class DatabaseCache:
 
         if prefer_type is not None:
             wanted = prefer_type.strip().lower()
+            wanted_types = {"cgmlst", "wgmlst"} if wanted == "cgmlst" else {wanted}
             for provider in providers:
                 catalog = self.load_catalog(provider)
                 if catalog and any(
                     item.get("scheme_name") == name
-                    and str(item.get("scheme_type", "")).lower() == wanted
+                    and str(
+                        item.get("compute_type") or item.get("scheme_type") or ""
+                    ).lower()
+                    in wanted_types
                     for item in catalog
                 ):
                     return provider
@@ -293,29 +297,44 @@ class DatabaseCache:
         max_connections: int | None = None,
     ) -> Scheme:
         """Return a :class:`Scheme`, downloading it first if necessary."""
-        if force:
-            scheme_dir = self.scheme_dir(name, provider)
-            if scheme_dir.exists():
-                # Defense in depth: even though scheme_dir() now validates
-                # name/provider, verify the resolved path stays inside the
-                # cache root before the destructive rmtree.
-                resolved = scheme_dir.resolve()
-                try:
-                    resolved.relative_to(self.root.resolve())
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Refusing to delete path outside cache root: {resolved}"
-                    ) from exc
-                shutil.rmtree(scheme_dir)
-        if force or not self.is_downloaded(name, provider):
-            self._download(
-                name,
-                provider=provider,
-                scheme_type=scheme_type,
-                token=token,
-                download_tool=download_tool,
-                max_connections=max_connections,
+        backup_dir: Path | None = None
+        scheme_dir = self.scheme_dir(name, provider)
+        if force and scheme_dir.exists():
+            # Defense in depth: even though scheme_dir() validates
+            # name/provider, verify the resolved path stays inside the
+            # cache root before moving the existing cache aside.
+            resolved = scheme_dir.resolve()
+            try:
+                resolved.relative_to(self.root.resolve())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Refusing to delete path outside cache root: {resolved}"
+                ) from exc
+            backup_dir = scheme_dir.with_name(
+                f".{scheme_dir.name}.backup.{os.getpid()}"
             )
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            scheme_dir.rename(backup_dir)
+        if force or not self.is_downloaded(name, provider):
+            try:
+                self._download(
+                    name,
+                    provider=provider,
+                    scheme_type=scheme_type,
+                    token=token,
+                    download_tool=download_tool,
+                    max_connections=max_connections,
+                )
+            except BaseException:
+                if backup_dir is not None and backup_dir.exists():
+                    if scheme_dir.exists():
+                        shutil.rmtree(scheme_dir, ignore_errors=True)
+                    backup_dir.rename(scheme_dir)
+                raise
+            else:
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
         return self.load_scheme(name, provider=provider)
 
     def update_scheme(
@@ -370,9 +389,6 @@ class DatabaseCache:
             return (self.load_scheme(name, provider=provider), True)
 
         p = get_provider(provider)
-        if provider == "enterobase" and token and hasattr(p, "_token"):
-            provider_obj: Any = p
-            provider_obj._token = token
 
         extra: dict[str, Any] = {}
         try:
@@ -388,14 +404,19 @@ class DatabaseCache:
         changed = False
         updater = getattr(p, "update_scheme", None)
         if callable(updater):
+            update_kwargs: dict[str, Any] = {
+                "download_tool": download_tool,
+                "max_connections": max_connections,
+                "extra": extra,
+            }
+            if provider == "enterobase" and token is not None:
+                update_kwargs["token"] = token
             changed = bool(
                 updater(
                     name,
                     self.scheme_dir(name, provider),
                     resolved_scheme_type,
-                    download_tool=download_tool,
-                    max_connections=max_connections,
-                    extra=extra,
+                    **update_kwargs,
                 )
             )
         else:
@@ -442,6 +463,8 @@ class DatabaseCache:
         loci_set = set(loci)
         for pattern in ("*.tfa", "*.fasta"):
             for f in sorted(scheme_dir.glob(pattern)):
+                if f.name.startswith("_"):
+                    continue
                 locus = f.stem
                 if locus not in allele_files:  # .tfa takes priority
                     allele_files[locus] = f
@@ -528,11 +551,6 @@ class DatabaseCache:
 
         p = get_provider(provider)
 
-        # Inject token for Enterobase
-        if provider == "enterobase" and token and hasattr(p, "_token"):
-            provider_obj: Any = p
-            provider_obj._token = token
-
         # Resolve extra metadata from catalog (e.g. Enterobase directory name)
         extra: dict[str, Any] = {}
         try:
@@ -546,14 +564,15 @@ class DatabaseCache:
             logger.debug("Failed to load catalog for download: %s", exc)
 
         dest = self.scheme_dir(name, provider)
-        p.download_scheme(
-            name,
-            dest,
-            scheme_type=scheme_type,
-            download_tool=download_tool,
-            max_connections=max_connections,
-            extra=extra,
-        )
+        dl_kwargs: dict[str, Any] = {
+            "scheme_type": scheme_type,
+            "download_tool": download_tool,
+            "max_connections": max_connections,
+            "extra": extra,
+        }
+        if provider == "enterobase" and token is not None:
+            dl_kwargs["token"] = token
+        p.download_scheme(name, dest, **dl_kwargs)
         self._record_download_metadata(name, provider=provider)
 
     def get_scheme_metadata(
@@ -997,12 +1016,15 @@ class DatabaseCache:
         from gmlst.database.providers import get_provider
 
         p = get_provider(provider)
-        if provider == "enterobase" and token and hasattr(p, "_token"):
-            provider_obj: Any = p
-            provider_obj._token = token
 
         logger.info("Fetching catalog from %s (%s) ...", p.label, scheme_type)
-        scheme_infos = p.list_schemes(scheme_type=scheme_type)
+        if provider == "enterobase" and token is not None:
+            provider_obj: Any = p
+            scheme_infos = provider_obj.list_schemes(
+                scheme_type=scheme_type, token=token
+            )
+        else:
+            scheme_infos = p.list_schemes(scheme_type=scheme_type)
 
         # Convert SchemeInfo to serializable dicts
         schemes = [

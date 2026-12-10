@@ -73,6 +73,8 @@ class CgmlstProvider:
         download_tool: DownloadTool = "auto",
         max_connections: int | None = None,
         extra: dict[str, Any] | None = None,
+        *,
+        overwrite: bool = False,
     ) -> None:
         """Download cgMLST scheme alleles from cgMLST.org.
 
@@ -112,9 +114,9 @@ class CgmlstProvider:
                 max_connections=max_connections,
             )
 
-        logger.info("Extracting missing loci from %s to %s", zip_path.name, dest_dir)
+        logger.info("Extracting loci from %s to %s", zip_path.name, dest_dir)
         try:
-            _extract_missing_fasta_entries(zip_path, dest_dir)
+            _extract_missing_fasta_entries(zip_path, dest_dir, overwrite=overwrite)
         except zipfile.BadZipFile as exc:
             zip_path.unlink(missing_ok=True)
             raise RuntimeError(
@@ -219,6 +221,7 @@ class CgmlstProvider:
                 scheme_type=scheme_type,
                 download_tool=download_tool,
                 max_connections=max_connections,
+                overwrite=remote_changed,
             )
             return True
 
@@ -269,17 +272,25 @@ def _has_valid_zip(path: Path) -> bool:
         return False
 
 
-def _extract_missing_fasta_entries(zip_path: Path, dest_dir: Path) -> None:
+def _extract_missing_fasta_entries(
+    zip_path: Path, dest_dir: Path, *, overwrite: bool = False
+) -> None:
     with zipfile.ZipFile(zip_path) as zf:
         for member in zf.infolist():
             filename = Path(member.filename).name
             if not filename.endswith(".fasta"):
                 continue
             dest_file = dest_dir / filename
-            if dest_file.exists():
+            if dest_file.exists() and not overwrite:
                 continue
-            with zf.open(member, "r") as src, dest_file.open("wb") as dst:
-                copyfileobj(src, dst)
+            tmp_file = dest_dir / f".{filename}.tmp"
+            try:
+                with zf.open(member, "r") as src, tmp_file.open("wb") as dst:
+                    copyfileobj(src, dst)
+                tmp_file.replace(dest_file)
+            except BaseException:
+                tmp_file.unlink(missing_ok=True)
+                raise
 
 
 def _parse_locus_count(value: str) -> int:

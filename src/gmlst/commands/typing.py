@@ -180,32 +180,32 @@ def cmd_typing_mlst(
     if quiet:
         setup_logging(verbose=False, quiet=True)
     _validate_guess_flags(guess, scheme, organism, novel_allele, novel_profile)
-    if guess:
-        exit_code = _run_guess_typing(
-            mode="mlst",
-            samples=samples,
-            backend=backend,
-            cgmlst_mode="fast",
-            min_id=min_id,
-            min_cov=min_cov,
-            min_depth=min_depth,
-            min_join_overlap=min_join_overlap,
-            minscore=minscore,
-            fmt=fmt,
-            output=output,
-            cache_dir=cache_dir,
-            force_reindex=force_reindex,
-            no_header=no_header,
-            threads=threads,
-            max_workers=max_workers,
-            count_same_copy=count_same_copy,
-            quiet=quiet,
-            detail=detail,
-        )
-        if exit_code != 0:
-            sys.exit(exit_code)
-        return
     with ensure_fasta_samples(samples) as samples_fasta:
+        if guess:
+            exit_code = _run_guess_typing(
+                mode="mlst",
+                samples=samples_fasta,
+                backend=backend,
+                cgmlst_mode="fast",
+                min_id=min_id,
+                min_cov=min_cov,
+                min_depth=min_depth,
+                min_join_overlap=min_join_overlap,
+                minscore=minscore,
+                fmt=fmt,
+                output=output,
+                cache_dir=cache_dir,
+                force_reindex=force_reindex,
+                no_header=no_header,
+                threads=threads,
+                max_workers=max_workers,
+                count_same_copy=count_same_copy,
+                quiet=quiet,
+                detail=detail,
+            )
+            if exit_code != 0:
+                sys.exit(exit_code)
+            return
         scheme = resolve_scheme_for_typing(
             mode="mlst",
             scheme=scheme,
@@ -385,32 +385,34 @@ def cmd_typing_cgmlst(
     if quiet:
         setup_logging(verbose=False, quiet=True)
     _validate_guess_flags(guess, scheme, organism, novel_allele, novel_profile)
-    if guess:
-        exit_code = _run_guess_typing(
-            mode="cgmlst",
-            samples=samples,
-            backend=backend,
-            cgmlst_mode=cgmlst_mode,
-            min_id=min_id,
-            min_cov=min_cov,
-            min_depth=min_depth,
-            min_join_overlap=min_join_overlap,
-            minscore=minscore,
-            fmt=fmt,
-            output=output,
-            cache_dir=cache_dir,
-            force_reindex=force_reindex,
-            no_header=no_header,
-            threads=threads,
-            max_workers=max_workers,
-            count_same_copy=count_same_copy,
-            quiet=quiet,
-            detail=False,
-        )
-        if exit_code != 0:
-            sys.exit(exit_code)
-        return
     with ensure_fasta_samples(samples) as samples_fasta:
+        if guess:
+            exit_code = _run_guess_typing(
+                mode="cgmlst",
+                samples=samples_fasta,
+                backend=backend,
+                cgmlst_mode=cgmlst_mode,
+                min_id=min_id,
+                min_cov=min_cov,
+                min_depth=min_depth,
+                min_join_overlap=min_join_overlap,
+                minscore=minscore,
+                fmt=fmt,
+                output=output,
+                cache_dir=cache_dir,
+                force_reindex=force_reindex,
+                no_header=no_header,
+                threads=threads,
+                max_workers=max_workers,
+                count_same_copy=count_same_copy,
+                quiet=quiet,
+                detail=False,
+                call_policy=call_policy,
+                chew_cds_gate=chew_cds_gate,
+            )
+            if exit_code != 0:
+                sys.exit(exit_code)
+            return
         scheme = resolve_scheme_for_typing(
             mode="cgmlst",
             scheme=scheme,
@@ -485,8 +487,14 @@ def _resolve_scheme_with_fallback(
             )
             sys.exit(1)
 
-        if detected_provider != provider:
-            logger.info("Provider fallback: %s -> %s", provider, detected_provider)
+        if detected_provider == provider:
+            err_console.print(
+                f"[red]Error:[/red] Could not load scheme '{scheme}' "
+                f"from provider '{provider}': {exc}"
+            )
+            sys.exit(1)
+
+        logger.info("Provider fallback: %s -> %s", provider, detected_provider)
         provider = detected_provider
 
         scheme_type = resolve_scheme_type(cache, scheme, provider)

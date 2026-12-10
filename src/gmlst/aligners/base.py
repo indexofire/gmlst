@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -11,7 +12,18 @@ from typing import Literal, Protocol, runtime_checkable
 # Data classes
 # ---------------------------------------------------------------------------
 
-CallType = Literal["exact", "closest", "novel", "partial", "missing"]
+
+class CallType(StrEnum):
+    """Canonical classification for an allele alignment hit or locus call."""
+
+    EXACT = "exact"
+    CLOSEST = "closest"
+    NOVEL = "novel"
+    PARTIAL = "partial"
+    MISSING = "missing"
+
+
+CallTypeLike = CallType | Literal["exact", "closest", "novel", "partial", "missing"]
 
 
 @dataclass
@@ -67,17 +79,8 @@ class AlleleMatch:
 
     @property
     def call_type(self) -> CallType:
-        """Classify this match using tseemann-compatible thresholds."""
-        if self.identity == 100.0 and self.coverage >= 1.0:
-            return "exact"
-        if self.identity >= 95.0 and self.coverage >= 0.95:
-            return "closest"
-        if self.coverage >= 0.95:
-            # Good coverage but low identity → likely a novel allele
-            return "novel"
-        if self.coverage > 0.0:
-            return "partial"
-        return "missing"
+        """Classify this match using default tseemann-compatible thresholds."""
+        return classify_match(self)
 
     @property
     def is_exact(self) -> bool:
@@ -88,6 +91,34 @@ class AlleleMatch:
         qualifies as exact.
         """
         return self.identity == 100.0 and self.coverage >= 1.0
+
+
+def classify_match(
+    match: AlleleMatch,
+    *,
+    min_identity: float = 95.0,
+    min_coverage: float = 0.95,
+) -> CallType:
+    """Single source of truth for classifying an :class:`AlleleMatch`.
+
+    Matches with 100% identity and full length (>= 1.0 coverage) are ``exact``.
+    100%-identical truncated hits (< 1.0 coverage) are ``partial`` (matching
+    tseemann/mlst convention). Hits clearing *min_identity* and *min_coverage*
+    are ``closest``; hits clearing *min_coverage* below *min_identity* are
+    ``novel``; any remaining positive-coverage hit is ``partial``; zero
+    coverage is ``missing``.
+    """
+    if match.identity == 100.0 and match.coverage >= 1.0:
+        return CallType.EXACT
+    if match.identity == 100.0 and match.coverage > 0.0:
+        return CallType.PARTIAL
+    if match.identity >= min_identity and match.coverage >= min_coverage:
+        return CallType.CLOSEST
+    if match.coverage >= min_coverage:
+        return CallType.NOVEL
+    if match.coverage > 0.0:
+        return CallType.PARTIAL
+    return CallType.MISSING
 
 
 @dataclass

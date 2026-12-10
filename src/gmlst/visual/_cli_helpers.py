@@ -16,8 +16,6 @@ from gmlst.commands.common import (
 )
 from gmlst.visual.mst_shared import _MAX_COMBINED_CELLS, validate_tsv_scale
 
-_force_large_warned = False
-
 
 def maybe_validate_tsv_scale(
     ctx: click.Context,
@@ -31,13 +29,13 @@ def maybe_validate_tsv_scale(
     Click usage errors.
     """
     if ctx.parent is not None and ctx.parent.params.get("force_large"):
-        global _force_large_warned
-        if not _force_large_warned:
+        state = ctx.parent.ensure_object(dict)
+        if not state.get("force_large_warned"):
             click.echo(
                 "Warning: bypassing TSV scale limits because --force-large is active.",
                 err=True,
             )
-            _force_large_warned = True
+            state["force_large_warned"] = True
         return
     try:
         validate_tsv_scale(tsv_text, max_cells=max_cells)

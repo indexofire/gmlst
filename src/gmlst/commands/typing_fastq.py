@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from gmlst.commands.common import status_console
+from gmlst.config_registry import registry_default
 from gmlst.readers.sample import SampleInput, prepare_sample_inputs
 
 _DEFAULT_GENOME_SIZE = 5_000_000
@@ -25,6 +26,11 @@ def prepare_sample_paths_for_pairing(
     return prepare_sample_inputs(list(samples))
 
 
+def _is_fastq_path(path: Path) -> bool:
+    name = path.name.lower()
+    return name.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz"))
+
+
 def contains_fastq_samples(samples: list[Path | SampleInput]) -> bool:
     """Return True if any sample is FASTQ input (by type or file extension)."""
     for sample in samples:
@@ -32,11 +38,7 @@ def contains_fastq_samples(samples: list[Path | SampleInput]) -> bool:
             if sample.input_type == "fastq":
                 return True
             continue
-
-        name = sample.name.lower()
-        if name.endswith(".fastq") or name.endswith(".fq"):
-            return True
-        if name.endswith(".fastq.gz") or name.endswith(".fq.gz"):
+        if _is_fastq_path(sample):
             return True
     return False
 
@@ -48,11 +50,12 @@ def fastq_kma_auto_threads() -> int:
     fall back to 8). Values <= 1 disable threading (return 1); larger values
     are clamped to the CPU count with a floor of 2.
     """
-    raw = os.getenv("GMLST_CGMLST_FASTQ_KMA_AUTO_THREADS", "8").strip()
+    default_threads = int(registry_default("GMLST_CGMLST_FASTQ_KMA_AUTO_THREADS"))
+    raw = os.getenv("GMLST_CGMLST_FASTQ_KMA_AUTO_THREADS", str(default_threads)).strip()
     try:
         configured = int(raw)
     except ValueError:
-        configured = 8
+        configured = default_threads
     if configured <= 1:
         return 1
     cpu_total = os.cpu_count() or configured
@@ -105,7 +108,7 @@ def maybe_subsample_fastq(
                 paths = [sample.path]
                 if sample.mate_path:
                     paths.append(sample.mate_path)
-        elif Path(str(sample)).suffix in (".fastq", ".fq", ".fastq.gz", ".fq.gz"):
+        elif _is_fastq_path(Path(str(sample))):
             is_fastq = True
             paths = [Path(str(sample))]
 
@@ -135,10 +138,11 @@ def maybe_subsample_fastq(
         # function returns, so the directory must outlive this scope
         # (cleanup happens at process exit).
         tmp = new_temp_dir("gmlst_sub_")
+        per_file_reads = max(target_reads // len(paths), 1)
         new_paths: list[Path] = []
         for i, p in enumerate(paths):
             out = tmp / f"sub_{i}.fastq.gz"
-            _subsample_fastq_file(p, out, target_reads)
+            _subsample_fastq_file(p, out, per_file_reads)
             new_paths.append(out)
 
         if isinstance(sample, SampleInput):

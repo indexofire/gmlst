@@ -18,6 +18,7 @@ are additive means and are emitted in the JSON payload.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -27,13 +28,26 @@ if TYPE_CHECKING:
 #: Aggregate scores below this value yield status ``BAD``.
 BAD_SCORE_THRESHOLD = 50.0
 
-STATUS_PERFECT = "PERFECT"
-STATUS_NOVEL = "NOVEL"
-STATUS_MIXED = "MIXED"
-STATUS_MISSING = "MISSING"
-STATUS_BAD = "BAD"
-STATUS_NONE = "NONE"
-STATUS_OK = "OK"
+
+class SampleStatus(StrEnum):
+    """Canonical tseemann/mlst-style sample quality status."""
+
+    PERFECT = "PERFECT"
+    NOVEL = "NOVEL"
+    MIXED = "MIXED"
+    MISSING = "MISSING"
+    BAD = "BAD"
+    NONE = "NONE"
+    OK = "OK"
+
+
+STATUS_PERFECT = SampleStatus.PERFECT
+STATUS_NOVEL = SampleStatus.NOVEL
+STATUS_MIXED = SampleStatus.MIXED
+STATUS_MISSING = SampleStatus.MISSING
+STATUS_BAD = SampleStatus.BAD
+STATUS_NONE = SampleStatus.NONE
+STATUS_OK = SampleStatus.OK
 
 
 @dataclass(frozen=True)
@@ -70,26 +84,22 @@ def sample_score(result: STResult) -> float:
     return round(total / len(result.locus_calls), 1)
 
 
-def sample_status(result: STResult, score: float) -> str:
+def sample_status(result: STResult, score: float) -> SampleStatus:
     """Classify *result* into a tseemann/mlst-style status code.
 
-    Precedence: NONE → MIXED → PERFECT → BAD → NOVEL → MISSING → OK.
+    Precedence: NONE → MIXED → PERFECT → BAD → NOVEL (complete) → MISSING (incomplete).
     """
     if not result.locus_calls:
-        return STATUS_NONE
+        return SampleStatus.NONE
     if result.has_conflicting_multicopy:
-        return STATUS_MIXED
+        return SampleStatus.MIXED
     if not result.is_novel and result.st is not None:
-        return STATUS_PERFECT
+        return SampleStatus.PERFECT
     if score < BAD_SCORE_THRESHOLD:
-        return STATUS_BAD
+        return SampleStatus.BAD
     if result.is_complete:
-        return STATUS_NOVEL
-    if any(
-        call.call_type in ("missing", "partial") for call in result.locus_calls.values()
-    ):
-        return STATUS_MISSING
-    return STATUS_OK
+        return SampleStatus.NOVEL
+    return SampleStatus.MISSING
 
 
 def score_result(result: STResult) -> SampleScore:

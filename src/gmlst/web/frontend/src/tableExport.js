@@ -242,6 +242,8 @@ export function buildSessionJsonPayload(state) {
       node_label_field: state.nodeLabelField,
       shape_by: state.shapeBy,
       edge_length_mode_auto: state.edgeLengthModeAuto,
+      compare_left_label: state.compareLeftLabel || "",
+      compare_right_label: state.compareRightLabel || "",
     },
     // Keep the MST even when the last built view was matrix/heatmap; the
     // graph view is what the session is for.

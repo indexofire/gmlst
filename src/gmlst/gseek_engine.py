@@ -181,7 +181,9 @@ def _gseek_align(
     threads: int = 1,
 ) -> AlignmentResult:
     if backend == "blastn":
-        return _gseek_blastn(sample, index_path, loci, input_type, threads=threads)
+        return _gseek_blastn(
+            sample, index_path, loci, input_type, legacy, threads=threads
+        )
     if backend == "minimap2":
         return _gseek_minimap2(
             sample, index_path, loci, input_type, legacy, threads=threads
@@ -198,6 +200,7 @@ def _gseek_blastn(
     index_path: Path,
     loci: list[str],
     input_type: Literal["fasta", "fastq"],
+    legacy: Aligner,
     *,
     threads: int = 1,
 ) -> AlignmentResult:
@@ -242,6 +245,13 @@ def _gseek_blastn(
             frag.query_start or 0,
         )
     )
+    count_same_copy = bool(getattr(legacy, "count_same_copy", False))
+    copies: dict[tuple[str, str], set[tuple[str | None, int | None, int | None]]] = {}
+    if count_same_copy:
+        for frag in fragments:
+            copies.setdefault((frag.locus, frag.allele_id), set()).add(
+                (frag.query_contig, frag.query_start, frag.query_end)
+            )
     best = [
         AlleleMatch(
             locus=frag.locus,
@@ -255,6 +265,11 @@ def _gseek_blastn(
             query_contig=frag.query_contig,
             query_start=frag.query_start,
             query_end=frag.query_end,
+            copy_count=(
+                max(1, len(copies.get((frag.locus, frag.allele_id), ())))
+                if count_same_copy
+                else 1
+            ),
         )
         for frag in select_best_matches(fragments)
     ]
@@ -295,7 +310,7 @@ def _blast_fragments(records: tuple[Any, ...], loci: list[str]) -> list[AlleleMa
                 query_start=tstart + 1,
                 query_end=tend,
                 allele_length=qlen,
-                allele_start=(record.query_start or 0) + 1,
+                allele_start=record.query_start or 0,
                 allele_end=record.query_end or 0,
             )
         )

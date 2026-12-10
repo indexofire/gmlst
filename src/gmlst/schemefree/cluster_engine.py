@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ from pathlib import Path
 
 from gmlst.core.gene_predictor import PredictedGene
 from gmlst.utils import temp_dir
+
+logger = logging.getLogger(__name__)
 
 
 class MMseqsClusterEngine:
@@ -86,6 +89,12 @@ class MMseqsClusterEngine:
 
             cluster_tsv = result_prefix.with_name(f"{result_prefix.name}_cluster.tsv")
             if not cluster_tsv.exists():
+                if not self.enable_fallback:
+                    raise RuntimeError("mmseqs did not produce a cluster TSV output")
+                logger.warning(
+                    "mmseqs produced no cluster TSV; "
+                    "falling back to exact-hash clustering."
+                )
                 return self._fallback_cluster(genes)
             return self._parse_cluster_tsv(cluster_tsv)
 

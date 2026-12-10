@@ -227,9 +227,11 @@ def load_or_build_minimap2_representative_index_impl(
                 key=lambda item: (item[0][0], allele_order_key_fn(item[0][1])),
             ):
                 out.write(f">{locus}_{allele_id}\n{sequence}\n")
-        write_json_metadata(meta_file, {"fingerprint": fingerprint})
         purge_backend_index_fn(index_dir=index_dir, backend="minimap2")
         aligner.index([source_fasta], index_dir)
+        # Stamp metadata only after the index build succeeds so an interrupted
+        # build is never mistaken for a fresh cached index on the next run.
+        write_json_metadata(meta_file, {"fingerprint": fingerprint})
         logger.info(
             "Built persistent minimap2 representative index at %s",
             index_dir,

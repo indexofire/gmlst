@@ -197,6 +197,7 @@ def _try_curl(
         return False
     cmd = [
         "curl",
+        "--fail",
         "--location",
         "--continue-at",
         "-",
@@ -417,6 +418,7 @@ class _RedirectValidatingSession(requests.Session):
         have been allowed to touch.
         """
         assert_public_url(str(prepared_request.url))
+        super().rebuild_auth(prepared_request, response)
 
 
 def _public_session() -> requests.Session:
@@ -636,6 +638,7 @@ def _download_batch_threadpool(
     max_concurrent: int,
     timeout: float,
     tool: DownloadTool,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, int]:
     """Fallback parallel download using ThreadPoolExecutor.
 
@@ -648,6 +651,7 @@ def _download_batch_threadpool(
         already_done: Number of files already downloaded (skipped)
         max_concurrent: Maximum concurrent downloads
         timeout: Timeout per file
+        headers: Optional HTTP headers passed through to each request
 
     Returns:
         Tuple of (success_count, fail_count)
@@ -671,6 +675,7 @@ def _download_batch_threadpool(
                 timeout=timeout,
                 tool=tool,
                 max_connections=max_concurrent,
+                headers=headers,
             )
             return True
         except Exception as exc:
@@ -774,12 +779,15 @@ def download_files_batch(
     if not url_dest_pairs:
         return (0, 0)
 
-    # Filter out already downloaded files
-    pending = [
-        (url, dest)
-        for url, dest in url_dest_pairs
-        if not (dest.exists() and dest.stat().st_size > 0)
-    ]
+    # Filter out already downloaded files (an .aria2 sidecar marks a partial download)
+    def _is_complete(path: Path) -> bool:
+        return (
+            path.exists()
+            and path.stat().st_size > 0
+            and not Path(f"{path}.aria2").exists()
+        )
+
+    pending = [(url, dest) for url, dest in url_dest_pairs if not _is_complete(dest)]
     already_done = len(url_dest_pairs) - len(pending)
 
     if already_done > 0:
@@ -802,11 +810,7 @@ def download_files_batch(
             )
             time.sleep(pause)
         _download_with_chunks(pending, max_concurrent, timeout, tool, headers)
-        pending = [
-            (url, dest)
-            for url, dest in pending
-            if not (dest.exists() and dest.stat().st_size > 0)
-        ]
+        pending = [(url, dest) for url, dest in pending if not _is_complete(dest)]
         if not pending:
             break
 
@@ -859,6 +863,18 @@ def _download_single_batch(
             logger.warning("Single-file download failed for %s: %s", url, exc)
             return (0, 1)
 
+    # Never pass auth headers via aria2c CLI argv (visible to ps); use Python
+    # requests in the thread pool when headers are provided in auto mode.
+    if headers and tool == "auto":
+        return _download_batch_threadpool(
+            pending,
+            0,
+            max_concurrent,
+            timeout,
+            "requests",
+            headers=headers,
+        )
+
     if tool != "auto" and tool != "aria2c":
         logger.info("Batch mode using selected tool '%s' via ThreadPoolExecutor", tool)
         return _download_batch_threadpool(
@@ -867,6 +883,7 @@ def _download_single_batch(
             max_concurrent,
             timeout,
             tool,
+            headers=headers,
         )
 
     # Check if aria2c is available
@@ -880,6 +897,7 @@ def _download_single_batch(
             max_concurrent,
             timeout,
             tool,
+            headers=headers,
         )
 
     # Use aria2c batch download

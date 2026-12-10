@@ -63,7 +63,7 @@ class NovelDataReader:
 
         for fasta_file in self.data_dir.glob("*_novel.fasta"):
             # Extract locus name from filename (e.g., "dnaN_novel.fasta" -> "dnaN")
-            locus = fasta_file.stem.replace("_novel", "")
+            locus = fasta_file.stem.removesuffix("_novel")
             alleles = self._parse_fasta(fasta_file, locus)
             alleles_by_locus[locus].extend(alleles)
 
@@ -102,7 +102,7 @@ class NovelDataReader:
                     # Parse new header: >dnaN_n1 sample=isolate_A isolate_B
                     header = line[1:]
                     full_id, _sep, sample_part = header.partition(" sample=")
-                    current_id = full_id.split("_", 1)[1]  # n1
+                    current_id = full_id.rsplit("_", 1)[1]  # n1
 
                     # Parse sample info
                     current_samples = sample_part.split() if sample_part else []

@@ -11,9 +11,11 @@ import logging
 import os
 from pathlib import Path
 
+from gmlst.config_registry import registry_default
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_PREFILTER_MAX_LOCI = 3000
+DEFAULT_PREFILTER_MAX_LOCI = int(registry_default("GMLST_CGMLST_PREFILTER_MAX_LOCI"))
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
 
@@ -31,14 +33,22 @@ def _env_flag(env_var: str) -> bool | None:
     return None
 
 
-def _env_int(env_var: str, default: int) -> int:
-    raw = os.getenv(env_var, str(default))
+def _env_int(env_var: str, default: int | None = None) -> int:
+    resolved_default = int(registry_default(env_var)) if default is None else default
+    raw = os.getenv(env_var, str(resolved_default))
     try:
         value = int(raw)
     except ValueError:
-        logger.warning("Invalid %s=%r; using default %d", env_var, raw, default)
-        return default
+        logger.warning(
+            "Invalid %s=%r; using default %d", env_var, raw, resolved_default
+        )
+        return resolved_default
     return max(0, value)
+
+
+def _env_bool(env_var: str) -> bool:
+    raw = os.getenv(env_var, registry_default(env_var)).strip().lower()
+    return raw in _TRUTHY
 
 
 def cgmlst_prefilter_max_loci() -> int:
@@ -60,8 +70,7 @@ def cgmlst_prefilter_max_loci() -> int:
 
 def minimap2_hash_prefilter_enabled() -> bool:
     """Whether the minimap2 representative prefilter is on."""
-    raw = os.getenv("GMLST_CGMLST_MINIMAP2_HASH_PREFILTER", "0").strip().lower()
-    return raw in _TRUTHY
+    return _env_bool("GMLST_CGMLST_MINIMAP2_HASH_PREFILTER")
 
 
 def minimap2_hash_prefilter_flag() -> bool | None:
@@ -87,28 +96,27 @@ def exact_hash_prefilter_flag() -> bool | None:
 
 def minimap2_fasta_emit_cigar_enabled() -> bool:
     """Whether minimap2 FASTA output includes CIGAR (-c)."""
-    raw = os.getenv("GMLST_MINIMAP2_FASTA_EMIT_CIGAR", "1").strip().lower()
-    return raw in _TRUTHY
+    return _env_bool("GMLST_MINIMAP2_FASTA_EMIT_CIGAR")
 
 
 def minimap2_hash_refine_max_loci() -> int:
     """Cap on missing-loci refinement passes (0 = off)."""
-    return _env_int("GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI", 0)
+    return _env_int("GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI")
 
 
 def minimap2_hash_locus_top_n() -> int:
     """Per-locus allele cap from the k-mer prefilter (0 = all)."""
-    return _env_int("GMLST_CGMLST_MINIMAP2_HASH_LOCI_TOP_N", 0)
+    return _env_int("GMLST_CGMLST_MINIMAP2_HASH_LOCI_TOP_N")
 
 
 def candidate_max_alleles_per_locus() -> int:
     """Max alleles per locus written to candidate FASTA (0 = all alleles)."""
-    return _env_int("GMLST_CGMLST_CANDIDATE_MAX_ALLELES", 0)
+    return _env_int("GMLST_CGMLST_CANDIDATE_MAX_ALLELES")
 
 
 def minimap2_bsr_confirm_max_loci() -> int:
     """Cap on BSR-style confirmation loci (0 = off)."""
-    return _env_int("GMLST_CGMLST_MINIMAP2_BSR_CONFIRM_MAX_LOCI", 0)
+    return _env_int("GMLST_CGMLST_MINIMAP2_BSR_CONFIRM_MAX_LOCI")
 
 
 def minimap2_ultrafast_second_pass_max_loci() -> int | None:
@@ -120,7 +128,7 @@ def minimap2_ultrafast_second_pass_max_loci() -> int | None:
     raw = (
         os.getenv(
             "GMLST_CGMLST_MINIMAP2_ULTRA_SECOND_PASS_MAX_LOCI",
-            "adaptive",
+            registry_default("GMLST_CGMLST_MINIMAP2_ULTRA_SECOND_PASS_MAX_LOCI"),
         )
         .strip()
         .lower()
@@ -141,70 +149,69 @@ def minimap2_ultrafast_second_pass_max_loci() -> int | None:
 
 def kma_fastq_mem_mode_enabled() -> bool:
     """Whether KMA FASTQ typing uses -mem_mode."""
-    raw = os.getenv("GMLST_CGMLST_KMA_FASTQ_MEM_MODE", "1").strip().lower()
-    return raw in _TRUTHY
+    return _env_bool("GMLST_CGMLST_KMA_FASTQ_MEM_MODE")
 
 
 def kma_fastq_mem_confirm_max_loci() -> int:
     """Strict re-check cap after the fast -mem_mode pass."""
-    return _env_int("GMLST_CGMLST_KMA_FASTQ_MEM_CONFIRM_MAX_LOCI", 64)
+    return _env_int("GMLST_CGMLST_KMA_FASTQ_MEM_CONFIRM_MAX_LOCI")
 
 
 def exact_hash_prefilter_enabled() -> bool:
     """Whether exact-hash pre-resolution runs before alignment."""
-    raw = os.getenv("GMLST_CGMLST_EXACT_HASH_PREFILTER", "0").strip().lower()
-    return raw in _TRUTHY
+    return _env_bool("GMLST_CGMLST_EXACT_HASH_PREFILTER")
 
 
 def minimap2_fasta_speed_profile() -> str:
     """minimap2 FASTA speed profile: default/fast/ultrafast."""
-    raw = os.getenv("GMLST_MINIMAP2_FASTA_SPEED_PROFILE", "default").strip().lower()
+    default = registry_default("GMLST_MINIMAP2_FASTA_SPEED_PROFILE")
+    raw = os.getenv("GMLST_MINIMAP2_FASTA_SPEED_PROFILE", default).strip().lower()
     if raw in {"default", "fast", "ultrafast"}:
         return raw
     logger.warning(
-        "Invalid GMLST_MINIMAP2_FASTA_SPEED_PROFILE=%r; using default 'default'",
+        "Invalid GMLST_MINIMAP2_FASTA_SPEED_PROFILE=%r; using default %r",
         raw,
+        default,
     )
-    return "default"
+    return default
 
 
 def minimap2_representative_main_alignment() -> bool:
     """Whether the main alignment uses one representative allele per locus."""
-    raw = (
-        os.getenv("GMLST_CGMLST_MINIMAP2_REPRESENTATIVE_MAIN_ALIGNMENT", "0")
-        .strip()
-        .lower()
-    )
-    return raw in _TRUTHY
+    return _env_bool("GMLST_CGMLST_MINIMAP2_REPRESENTATIVE_MAIN_ALIGNMENT")
 
 
 def cgmlst_evidence_fallback_backend() -> str:
     """Fallback aligner for low-confidence loci (none = off)."""
-    raw = os.getenv("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND", "none").strip().lower()
+    default = registry_default("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND")
+    raw = os.getenv("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND", default).strip().lower()
     if raw in {"none", "blastn", "kma", "nucmer"}:
         return raw
     logger.warning(
-        "Invalid GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=%r; using 'none'",
+        "Invalid GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=%r; using %r",
         raw,
+        default,
     )
-    return "none"
+    return default
 
 
 def cgmlst_evidence_fallback_max_loci() -> int:
     """Cap on evidence-fallback loci (0 = unlimited)."""
-    return _env_int("GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI", 300)
+    return _env_int("GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI")
 
 
 def cgmlst_cds_prediction_mode() -> str:
     """CDS prediction mode for cgMLST: meta or single."""
-    raw = os.getenv("GMLST_CGMLST_CDS_PREDICTION_MODE", "single").strip().lower()
+    default = registry_default("GMLST_CGMLST_CDS_PREDICTION_MODE")
+    raw = os.getenv("GMLST_CGMLST_CDS_PREDICTION_MODE", default).strip().lower()
     if raw in {"single", "meta"}:
         return raw
     logger.warning(
-        "Invalid GMLST_CGMLST_CDS_PREDICTION_MODE=%r; using default 'single'",
+        "Invalid GMLST_CGMLST_CDS_PREDICTION_MODE=%r; using default %r",
         raw,
+        default,
     )
-    return "single"
+    return default
 
 
 def configured_cgmlst_cds_training_file() -> Path | None:
@@ -217,8 +224,7 @@ def configured_cgmlst_cds_training_file() -> Path | None:
 
 def cgmlst_cds_closed_ends() -> bool:
     """Whether predicted CDSs are closed (complete gene models)."""
-    raw = os.getenv("GMLST_CGMLST_CDS_CLOSED_ENDS", "0").strip().lower()
-    return raw in _TRUTHY
+    return _env_bool("GMLST_CGMLST_CDS_CLOSED_ENDS")
 
 
 def cgmlst_cds_coordinates_out() -> Path | None:

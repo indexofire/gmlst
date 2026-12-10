@@ -156,6 +156,17 @@ def cmd_update(
             status_console.print(
                 "Run [bold]gmlst scheme download <scheme_name>[/bold] to download."
             )
+            if output_format == "json":
+                emit_versioned_json(
+                    {
+                        "updated": 0,
+                        "unchanged": 0,
+                        "failed": 0,
+                        "results": [],
+                    },
+                    None,
+                    SCHEME_OP_V1,
+                )
             return
 
         if force:
@@ -278,6 +289,7 @@ def cmd_update(
             status_console.print("Updating all catalogs ...")
         total = 0
         failed_providers = 0
+        provider_results: list[dict[str, object]] = []
         providers_list = list(AVAILABLE_PROVIDERS)
         progress = make_progress()
         with progress:
@@ -287,13 +299,30 @@ def cmd_update(
                 try:
                     schemes = cache.update_catalog(prov, scheme_type="all", token=token)
                     total += len(schemes)
+                    provider_results.append(
+                        {"provider": prov, "schemes": len(schemes), "status": "ok"}
+                    )
                     progress.console.print(
                         f"  [green]{prov}:[/green] {len(schemes)} schemes"
                     )
                 except Exception as exc:
                     failed_providers += 1
+                    provider_results.append(
+                        {"provider": prov, "status": "failed", "error": str(exc)}
+                    )
                     progress.console.print(f"  [red]{prov}:[/red] {exc}")
                 progress.advance(task)
-        console.print(f"[green]Done.[/green] Total: {total} schemes")
+        if output_format == "json":
+            emit_versioned_json(
+                {
+                    "total": total,
+                    "failed_providers": failed_providers,
+                    "providers": provider_results,
+                },
+                None,
+                SCHEME_OP_V1,
+            )
+        else:
+            console.print(f"[green]Done.[/green] Total: {total} schemes")
         if failed_providers:
             sys.exit(1)

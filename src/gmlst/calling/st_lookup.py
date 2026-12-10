@@ -162,7 +162,9 @@ class STResult:
                 )
             elif count_same_copy and call.call_type == "exact" and call.copy_count > 1:
                 base = ",".join([call.allele_id] * call.copy_count)
-                allele_parts.append(base)
+                allele_parts.append(
+                    _with_detail(base, call, detail) if detail else base
+                )
             elif call.call_type == "exact" and call.copy_count > 1:
                 base = f"{call.allele_id}*"
                 allele_parts.append(
@@ -258,7 +260,9 @@ def lookup_st(
     """
     allele_ids = {locus: (call.allele_id or "-") for locus, call in locus_calls.items()}
 
-    if any(call.multiple_hits for call in locus_calls.values()):
+    if any(
+        call.multiple_hits or call.call_type != "exact" for call in locus_calls.values()
+    ):
         st = None
     else:
         st = scheme.lookup_st(allele_ids)

@@ -31,6 +31,8 @@ def _run_guess_typing(
     count_same_copy: bool,
     quiet: bool,
     detail: bool,
+    call_policy: str = "default",
+    chew_cds_gate: bool = True,
 ) -> int:
     """Type a mixed-species batch unattended (--guess).
 
@@ -104,11 +106,15 @@ def _run_guess_typing(
         count_same_copy=count_same_copy,
         quiet=quiet,
         detail=detail,
+        call_policy=call_policy,
+        chew_cds_gate=chew_cds_gate,
     )
+    _, output_policy = typing_cmd._normalize_call_policy(call_policy, mode)
 
-    results_by_scheme: dict[str, list] = {}
-    route_order: list[str] = []
+    results_by_route: dict[tuple[str, str], list] = {}
+    route_order: list[tuple[str, str]] = []
     for route in plan.routes:
+        route_key = (route.scheme, route.provider)
         status_console.print(f"[guess] {route.scheme}: {len(route.samples)} sample(s)")
         sink: list = []
         options.run_scheme(
@@ -117,16 +123,18 @@ def _run_guess_typing(
             provider=route.provider,
             result_sink=sink,
         )
-        results_by_scheme[route.scheme] = sink
-        route_order.append(route.scheme)
+        results_by_route[route_key] = sink
+        route_order.append(route_key)
 
-    typed = sum(len(rows) for rows in results_by_scheme.values())
+    typed = sum(len(rows) for rows in results_by_route.values())
     stream_file = open_stream_output(fmt=fmt, output=output)
     try:
         if fmt == "json":
             emit_final_typing_output(
                 results=[
-                    r for route in plan.routes for r in results_by_scheme[route.scheme]
+                    r
+                    for route in plan.routes
+                    for r in results_by_route[(route.scheme, route.provider)]
                 ],
                 fmt=fmt,
                 output=output,
@@ -134,8 +142,8 @@ def _run_guess_typing(
             )
         elif fmt in {"tsv", "pretty"}:
             for route in plan.routes:
+                route_key = (route.scheme, route.provider)
                 scheme_obj = cache.ensure_scheme(route.scheme, provider=route.provider)
-                scheme = route.scheme
                 if fmt == "tsv":
                     stream_header_if_needed(
                         fmt=fmt,
@@ -143,7 +151,7 @@ def _run_guess_typing(
                         loci=scheme_obj.loci,
                         stream_file=stream_file,
                     )
-                for result in results_by_scheme[scheme]:
+                for result in results_by_route[route_key]:
                     if fmt == "pretty":
                         st_label = typing_cmd._format_st_for_tsv(result)
                         stream_write(
@@ -156,7 +164,7 @@ def _run_guess_typing(
                                 result,
                                 scheme_obj.loci,
                                 count_same_copy,
-                                call_policy="default",
+                                call_policy=output_policy,
                                 detail=detail,
                             ),
                             stream_file=stream_file,

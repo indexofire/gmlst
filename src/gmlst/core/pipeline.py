@@ -64,7 +64,11 @@ def _finalize_sample_result(
         aln = AlignmentResult(
             sample_id=aln.sample_id,
             matches=[*exact_matches.values(), *aln.matches],
-            failed_loci=[],
+            failed_loci=[
+                locus
+                for locus in getattr(aln, "failed_loci", [])
+                if locus not in exact_matches
+            ],
             backend=aln.backend,
             runtime_seconds=aln.runtime_seconds,
             fragments=aln.fragments,
@@ -102,6 +106,7 @@ def _finalize_sample_result(
         provider=ctx.provider,
         allele_fastas=ctx.allele_fastas,
         force_reindex=ctx.force_reindex,
+        min_join_overlap=ctx.min_join_overlap,
     )
     chew_cds_hashes: set[str] | None = None
     chew_cds_sequences: list[str] | None = None
@@ -170,6 +175,18 @@ def _run_prefilter_phase(
     exact_matches: dict[str, AlleleMatch],
     index_path: Path | None,
 ) -> tuple[AlignmentResult, Path | None]:
+    residual_loci = [locus for locus in scheme.loci if locus not in exact_matches]
+    if not residual_loci:
+        return (
+            core_mod.AlignmentResult(
+                sample_id=sample.sample_id,
+                matches=[],
+                failed_loci=[],
+                backend=backend,
+                runtime_seconds=0.0,
+            ),
+            index_path,
+        )
     with core_mod.temp_dir("gmlst_cgpf_") as tmp:
         prefilter_start = core_mod.time.perf_counter()
         representative_aln: AlignmentResult | None = None

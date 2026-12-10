@@ -283,8 +283,10 @@ class StrictHashStrategy(HashStrategy):
 
         if seq_hash in self.allele_db:
             existing = self.allele_db[seq_hash]
-            # 100% verification
-            if existing.get("seq") == clean_seq:
+            # Verify against the stored sequence representation (full sequence
+            # when store_full_sequences=True, otherwise 100-bp prefix).
+            expected_seq = clean_seq if self.store_full_sequences else clean_seq[:100]
+            if existing.get("seq") == expected_seq:
                 existing["count"] += 1
                 return self._format_locus_allele(locus_id, seq_hash)
             else:

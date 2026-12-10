@@ -9,6 +9,7 @@ cgMLST exact-hash calling, chewBBACA-style policies, and scheme-free
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gmlst.readers.fasta import FastaReader
+
+logger = logging.getLogger(__name__)
 
 try:
     import pyrodigal
@@ -108,16 +111,19 @@ class ProdigalPredictor:
         if self.tool == "pyrodigal":
             try:
                 return self._predict_with_pyrodigal(sample_path, sample_id)
-            except (RuntimeError, ValueError) as exc:
+            except (RuntimeError, ValueError, OSError) as exc:
                 if self.enable_fallback and self.mode.strip().lower() == "single":
                     message = str(exc).lower()
                     if (
                         "at least 20000" in message
                         or "without having trained" in message
                     ):
-                        return self._predict_with_pyrodigal(
-                            sample_path, sample_id, "meta"
-                        )
+                        try:
+                            return self._predict_with_pyrodigal(
+                                sample_path, sample_id, "meta"
+                            )
+                        except (RuntimeError, ValueError, OSError):
+                            pass
                 if self.enable_fallback:
                     return self._predict_with_prodigal_cli(sample_path, sample_id)
                 raise
@@ -134,6 +140,11 @@ class ProdigalPredictor:
     ) -> list[PredictedGene]:
         if shutil.which(self.prodigal_bin) is None:
             if self.enable_fallback:
+                logger.warning(
+                    "Neither pyrodigal nor prodigal is available for %s; "
+                    "falling back to fixed-window CDS slicing.",
+                    sample_id,
+                )
                 return self._fallback_predict(sample_path, sample_id)
             raise ImportError("prodigal is required for schemefree gene prediction")
 
@@ -171,7 +182,7 @@ class ProdigalPredictor:
         mode = self.mode.strip().lower() if mode_override is None else mode_override
         meta_mode = mode == "meta"
         training_info = None
-        if self.training_file is not None:
+        if not meta_mode and self.training_file is not None:
             with self.training_file.open("rb") as handle:
                 training_info = pyrodigal.TrainingInfo.load(handle)
 
