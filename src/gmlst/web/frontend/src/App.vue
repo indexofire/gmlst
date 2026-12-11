@@ -32,8 +32,11 @@ import {
   aggregateGraph,
   colorMapFor,
   colorValueForNode,
+  computeGrapeTreePositions,
+  computeNodeLabelPlacement,
   edgeKey,
   edgeLength,
+  effectiveBranchWeight,
   filteredEdges,
   getDescendants,
   graphBounds,
@@ -45,11 +48,14 @@ import {
   highlightedPathNodes,
   legendItemStyle,
   autoNodeScale,
+  nodeCategoryCounts,
   nodeRadius,
   nodeShapePath,
   parseMaxWeight,
   resolveCollapsedNodeSet,
+  selectVisibleLabels,
 } from "./visualLayout.js";
+import { DEMO_METADATA_TSV, DEMO_PROFILE_TSV } from "./demoDataset.js";
 
 import {
   parseSessionPayload,
@@ -150,10 +156,15 @@ export default {
       metadataFileName: "",
       includeMissing: false,
       aggregateProfiles: true,
+      mstMethod: "grapetree_classic",
+      clusterThreshold: 1,
       showEdgeLabels: true,
       scaleNodeSize: true,
       overlapRelief: false,
       showNodeLabels: true,
+      labelMode: "auto",
+      showNodeCounts: true,
+      showDirectedArrows: false,
       nodeLabelField: "",
       nodeScale: 1,
       hiddenNonTreeEdges: 0,
@@ -242,6 +253,7 @@ export default {
         y: 0,
       },
       inspectedItem: null,
+      pinnedInspection: false,
       multiSelectedNodeIds: [],
       timelineField: "",
       timelineValue: 0,
@@ -604,9 +616,119 @@ export default {
         const label = String(node.label || "").toLowerCase();
         const shown = String(this.nodeLabelText(node) || "").toLowerCase();
         const matchesQuery = !query || label.includes(query) || shown.includes(query);
-        const matchesLegend = !legendVal || colorValueForNode(node, this.colorBy) === legendVal;
+        const matchesLegend = !legendVal
+          || nodeCategoryCounts(node, this.colorBy).some(([k]) => k === legendVal);
         return matchesQuery && matchesLegend;
       }).length;
+    },
+    zoomPercent() {
+      return Math.round((Number(this.view.scale) || 1) * 100);
+    },
+    timelineFields() {
+      const nodes = this.graphSource?.nodes;
+      if (!nodes?.length) return [];
+      return this.metadataFields.filter((f) =>
+        nodes.some((nd) => {
+          const v = nd.meta?.[f];
+          return v && /^\d{4}([-.]\d{1,2})?$/.test(String(v).trim());
+        }),
+      );
+    },
+    timelineMax() {
+      if (!this.timelineField || !this.graphSource?.nodes?.length) return 0;
+      let max = 0;
+      for (const nd of this.graphSource.nodes) {
+        const val = parseInt(String(nd.meta?.[this.timelineField] || "0"), 10) || 0;
+        if (val > max) max = val;
+      }
+      return max;
+    },
+    comparedSelectedNodes() {
+      if (!this.graphSource?.nodes || this.multiSelectedNodeIds.length < 2) return [];
+      const idSet = new Set(this.multiSelectedNodeIds);
+      return this.graphSource.nodes.filter((n) => idSet.has(String(n.id)));
+    },
+    comparedPairDistances() {
+      const nodes = this.comparedSelectedNodes;
+      if (nodes.length < 2 || !this.graphSource?.edges) return [];
+      const idSet = new Set(nodes.map((n) => String(n.id)));
+      const relevant = this.graphSource.edges.filter(
+        (e) => idSet.has(String(e.source)) && idSet.has(String(e.target)),
+      );
+      const nodeMap = new Map(nodes.map((n) => [String(n.id), n]));
+      return relevant.map((e) => {
+        const loci = (e.mismatch_loci || []).join(", ");
+        const count = Number(e.mismatch_count ?? (e.mismatch_loci || []).length);
+        return {
+          a: nodeMap.get(String(e.source))?.label || "?",
+          b: nodeMap.get(String(e.target))?.label || "?",
+          weight: e.weight,
+          loci: loci || (count > 0 ? "omitted for large trees — use Compare loci" : ""),
+        };
+      });
+    },
+    isDirectedMethod() {
+      return this.mstMethod === "grapetree_v2" || this.mstMethod === "edmonds";
+    },
+    pinnedNode() {
+      if (!this.pinnedInspection || this.inspectedItem?.kind !== "node") {
+        return null;
+      }
+      const targetId = this.inspectedItem.nodeId;
+      const rendered = this.currentRenderedGraph?.nodes || [];
+      const found = rendered.find((n) => n.id === targetId);
+      if (found) return found;
+      return (this.graphSource?.nodes || []).find((n) => n.id === targetId) || null;
+    },
+    pinnedNodeBreakdown() {
+      const node = this.pinnedNode;
+      if (!node || !this.colorBy) {
+        return [];
+      }
+      const counts = nodeCategoryCounts(node, this.colorBy);
+      if (!counts.length) return [];
+      const total = counts.reduce((sum, [, c]) => sum + c, 0) || 1;
+      const colorMap = colorMapFor(
+        this.currentCollapseSourceGraph?.nodes || this.graphSource?.nodes || [],
+        this.colorBy,
+        this.colorScheme,
+      );
+      return counts.map(([value, count]) => ({
+        value,
+        count,
+        pct: Math.round((count / total) * 100),
+        color: colorMap.get(value) || "#2563eb",
+      }));
+    },
+    pinnedNodeMetaEntries() {
+      const node = this.pinnedNode;
+      if (!node?.meta) return [];
+      return Object.entries(node.meta)
+        .filter(([key, val]) => key !== "duplicates" && String(val ?? "").trim() !== "")
+        .slice(0, 8);
+    },
+    activeCanvasBadges() {
+      const badges = [];
+      if (this.clusterFilter) {
+        badges.push({ key: "cluster", label: `Cluster ${this.clusterFilter}`, clear: () => { this.clusterFilter = ""; this.redrawFromLastData(); } });
+      }
+      if (this.manualRootId !== null) {
+        badges.push({ key: "root", label: "Manual root", clear: () => this.clearManualRoot() });
+      }
+      if (this.viewFilterMode !== "all") {
+        badges.push({ key: "focus", label: `Focus: ${this.viewFilterMode}`, clear: () => { this.viewFilterMode = "all"; this.redrawFromLastData(); } });
+      }
+      if (this.legendSelectValue) {
+        badges.push({ key: "legend", label: `${this.colorBy}: ${this.legendSelectValue}`, clear: () => this.clearNodeSearch() });
+      }
+      const hiddenCount = Object.keys(this.hiddenNodeIds).length;
+      if (hiddenCount > 0) {
+        badges.push({ key: "hidden", label: `${hiddenCount} hidden`, clear: () => this.showAllHiddenNodes() });
+      }
+      if (this.edgeWeightThreshold > 0) {
+        badges.push({ key: "weight", label: `Dist ≤ ${this.edgeWeightThreshold}`, clear: () => { this.edgeWeightThreshold = 0; this.maxWeight = ""; this.redrawFromLastData(); } });
+      }
+      return badges;
     },
     nodeSearchTotal() {
       return Array.isArray(this.currentRenderedGraph?.nodes)
@@ -676,6 +798,8 @@ export default {
     },
     shapeBy() { this.syncViewStateToUrl(); },
     layoutMode() { this.syncViewStateToUrl(); },
+    mstMethod() { this.syncViewStateToUrl(); },
+    labelMode() { this.syncViewStateToUrl(); },
     aggregateProfiles() { this.syncViewStateToUrl(); },
     nodeScale() { this.syncViewStateToUrl(); },
     edgeLengthScale() { this.syncViewStateToUrl(); },
@@ -685,6 +809,19 @@ export default {
     this._pendingNodeClick = null;
     this._debounceTimer = null;
     this._dragRaf = null;
+    this._zoomRaf = null;
+    this._zoomSettleTimer = null;
+    this._lodRaf = null;
+    this._isInteracting = false;
+    this._cam = { scale: 1, tx: 0, ty: 0 };
+    this._cachedInvCtm = null;
+    this._cachedInvCtmAt = 0;
+    this._cachedCanvasRect = null;
+    this._cachedCanvasRectAt = 0;
+    this._labelLodItems = [];
+    this._labelLodCircles = [];
+    this._labelDomEntries = [];
+    this._edgeLabelDomEntries = [];
     this._gesture = createGestureState();
     this._buildAbort = null;
     this._locusDiffAbort = null;
@@ -741,6 +878,18 @@ export default {
     if (this._dragRaf) {
       cancelAnimationFrame(this._dragRaf);
       this._dragRaf = null;
+    }
+    if (this._zoomRaf) {
+      cancelAnimationFrame(this._zoomRaf);
+      this._zoomRaf = null;
+    }
+    if (this._zoomSettleTimer) {
+      clearTimeout(this._zoomSettleTimer);
+      this._zoomSettleTimer = null;
+    }
+    if (this._lodRaf) {
+      cancelAnimationFrame(this._lodRaf);
+      this._lodRaf = null;
     }
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
@@ -1024,6 +1173,9 @@ export default {
         if (this.buildError) {
           this.dismissBuildError();
         }
+        if (this.pinnedInspection) {
+          this.closeInspector();
+        }
         if (this.legendSelectValue || this.nodeSearchActive) {
           this.clearNodeSearch();
         }
@@ -1235,21 +1387,71 @@ export default {
       const styles = getComputedStyle(document.documentElement);
       const read = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
       return {
-        edgeMin: read("--graph-edge-min", "#d6e1ee"),
+        edgeMin: read("--graph-edge-min", "#cbd5e1"),
         edgeMax: read("--graph-edge-max", "#334155"),
         edgeWeak: read("--graph-edge-weak", "#d5dee9"),
         edgeLabel: read("--graph-edge-label", "#475569"),
         labelHalo: read("--graph-label-halo", "#ffffff"),
+        nodeStroke: read("--graph-node-stroke", "#ffffff"),
         ring: read("--graph-node-ring", "rgba(15, 23, 42, 0.35)"),
         ringStroke: read("--graph-node-ring-stroke", "rgba(15, 23, 42, 0.5)"),
-        labelBg: read("--graph-label-bg", "rgba(255, 255, 255, 0.86)"),
+        labelBg: read("--graph-label-bg", "rgba(255, 255, 255, 0.9)"),
         labelStroke: read("--graph-label-stroke", "rgba(203, 213, 225, 0.9)"),
         labelText: read("--graph-label-text", "#1f2937"),
         labelTextStrong: read("--graph-label-text-strong", "#0f172a"),
-        scaleBg: read("--graph-scale-bg", "rgba(255, 255, 255, 0.85)"),
-        scaleStroke: read("--graph-scale-stroke", "rgba(203, 213, 225, 0.6)"),
+        scaleBg: read("--graph-scale-bg", "rgba(255, 255, 255, 0.88)"),
+        scaleStroke: read("--graph-scale-stroke", "rgba(203, 213, 225, 0.65)"),
         edgeConnector: read("--graph-edge-connector", "rgba(100, 116, 139, 0.55)"),
       };
+    },
+    async loadDemoDataset() {
+      this.tsvText = DEMO_PROFILE_TSV;
+      this.tsvFromFile = false;
+      this.tsvFileName = "";
+      this.metadataText = DEMO_METADATA_TSV;
+      this.metadataFromFile = false;
+      this.metadataFileName = "";
+      await this.buildMst();
+    },
+    setLayoutMode(mode) {
+      if (this.layoutMode === mode) return;
+      this.layoutMode = mode;
+      this.changeLayoutMode();
+    },
+    setEdgeLengthMode(mode) {
+      if (this.edgeLengthMode === mode && !this.edgeLengthModeAuto) return;
+      this.edgeLengthMode = mode;
+      this.onEdgeLengthModeChange();
+    },
+    setLabelMode(mode) {
+      this.labelMode = mode;
+      this.showNodeLabels = mode !== "off";
+      this.redrawFromLastData();
+    },
+    onShowNodeLabelsToggle() {
+      this.labelMode = this.showNodeLabels ? (this.labelMode === "off" ? "auto" : this.labelMode) : "off";
+      this.redrawFromLastData();
+    },
+    toggleShowNodeCounts() {
+      this.showNodeCounts = !this.showNodeCounts;
+      this.redrawFromLastData();
+    },
+    toggleDirectedArrows() {
+      this.showDirectedArrows = !this.showDirectedArrows;
+      this.redrawFromLastData();
+    },
+    closeInspector() {
+      this.pinnedInspection = false;
+      if (this.inspectedItem?.kind === "node") {
+        this.inspectedItem = null;
+        this.redrawFromLastData();
+      }
+    },
+    focusInspectedComponent() {
+      if (!this.pinnedNode) return;
+      this.viewFilterMode = this.viewFilterMode === "component" ? "all" : "component";
+      this.redrawFromLastData();
+      this.fitView();
     },
     formatNumber,
     setStatus(kind, message) {
@@ -1287,14 +1489,12 @@ export default {
       }
       const counts = new Map();
       for (const node of nodes) {
-        const value = colorField === "cluster_id" ? String(node.cluster_id) : node.meta?.[colorField];
-        if (!value) {
-          continue;
+        for (const [value, count] of nodeCategoryCounts(node, colorField)) {
+          counts.set(value, (counts.get(value) || 0) + count);
         }
-        counts.set(value, (counts.get(value) || 0) + Number(node.member_count || 1));
       }
       this.legendItems = Array.from(colorMap.entries()).map(([value, color]) => {
-        const total = counts.get(value) || 0;
+        const total = Math.round(counts.get(value) || 0);
         const visible = this.hiddenLegendValues[value] ? 0 : total;
         return {
           value,
@@ -1322,7 +1522,7 @@ export default {
       const nodes = this.graphSource?.nodes || [];
       let count = 0;
       for (const node of nodes) {
-        if (colorValueForNode(node, this.colorBy) === value) {
+        if (nodeCategoryCounts(node, this.colorBy).some(([k]) => k === value)) {
           count += 1;
         }
       }
@@ -1335,20 +1535,83 @@ export default {
     legendItemStyle(item) {
       return legendItemStyle(item, this.hiddenLegendValues);
     },
+    _setInteracting(active) {
+      const next = Boolean(active);
+      if (this._isInteracting === next) return;
+      this._isInteracting = next;
+      const canvas = this.$refs.canvas;
+      if (canvas) {
+        canvas.classList.toggle("is-interacting", next);
+      }
+    },
+    _writeTransformImmediate(tx, ty, scale) {
+      if (!this.graphGroup) return;
+      this.graphGroup.setAttribute(
+        "transform",
+        `translate(${tx} ${ty}) scale(${scale})`,
+      );
+      const readout = this.$refs.zoomReadout;
+      if (readout) {
+        readout.textContent = `${Math.round((Number(scale) || 1) * 100)}%`;
+      }
+    },
     applyViewTransform() {
       const svg = this.$refs.svg;
+      this._cam = {
+        scale: Number(this.view.scale) || 1,
+        tx: Number(this.view.tx) || 0,
+        ty: Number(this.view.ty) || 0,
+      };
       if (!this.graphGroup) {
         if (svg) {
           this._drawScaleBar(svg);
         }
         return;
       }
-      this.graphGroup.setAttribute(
-        "transform",
-        `translate(${this.view.tx} ${this.view.ty}) scale(${this.view.scale})`,
-      );
+      this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
       if (svg) {
         this._drawScaleBar(svg);
+      }
+      this._scheduleSemanticZoomLOD();
+    },
+    _scheduleSemanticZoomLOD() {
+      if (this._lodRaf) return;
+      this._lodRaf = requestAnimationFrame(() => {
+        this._lodRaf = null;
+        this._applySemanticZoomLOD();
+      });
+    },
+    _applySemanticZoomLOD() {
+      const svg = this.$refs.svg;
+      if (!svg || !this.graphGroup) return;
+      const scale = Number(this._cam?.scale || this.view.scale) || 1;
+
+      if (this._labelLodItems?.length && this._labelDomEntries?.length) {
+        const visibleIds = selectVisibleLabels(
+          this._labelLodItems,
+          this._labelLodCircles || [],
+          scale,
+          this.showNodeLabels ? this.labelMode : "off",
+        );
+        for (let i = 0; i < this._labelDomEntries.length; i += 1) {
+          const entry = this._labelDomEntries[i];
+          const show = visibleIds.has(entry.idKey);
+          if (entry.visible !== show) {
+            entry.visible = show;
+            entry.el.style.display = show ? "" : "none";
+          }
+        }
+      }
+
+      if (this.showEdgeLabels && this._edgeLabelDomEntries?.length) {
+        for (let i = 0; i < this._edgeLabelDomEntries.length; i += 1) {
+          const entry = this._edgeLabelDomEntries[i];
+          const show = entry.forceShow || entry.gapPx * scale >= 18;
+          if (entry.visible !== show) {
+            entry.visible = show;
+            entry.el.style.display = show ? "" : "none";
+          }
+        }
       }
     },
     eventClientPoint(event) {
@@ -1376,28 +1639,40 @@ export default {
         y: nativeEvent.clientY,
       };
     },
-    clientPointToSvg(point) {
+    clientPointToSvg(point, useCachedCtm = false) {
       const svg = this.$refs.svg;
       if (!svg) {
         return null;
       }
-      const matrix = svg.getScreenCTM();
-      if (!matrix) {
-        return null;
+      let invMatrix = null;
+      const now = performance.now();
+      if (useCachedCtm && this._cachedInvCtm && now - this._cachedInvCtmAt < 250) {
+        invMatrix = this._cachedInvCtm;
+      } else {
+        const matrix = svg.getScreenCTM();
+        if (!matrix) {
+          return null;
+        }
+        invMatrix = matrix.inverse();
+        this._cachedInvCtm = invMatrix;
+        this._cachedInvCtmAt = now;
       }
       const svgPoint = svg.createSVGPoint();
       svgPoint.x = point.x;
       svgPoint.y = point.y;
-      return svgPoint.matrixTransform(matrix.inverse());
+      return svgPoint.matrixTransform(invMatrix);
     },
     clientPointToGraph(point) {
-      const svgPoint = this.clientPointToSvg(point);
+      const svgPoint = this.clientPointToSvg(point, true);
       if (!svgPoint) {
         return null;
       }
+      const tx = this._cam?.tx ?? this.view.tx;
+      const ty = this._cam?.ty ?? this.view.ty;
+      const scale = this._cam?.scale ?? this.view.scale;
       return {
-        x: (svgPoint.x - this.view.tx) / this.view.scale,
-        y: (svgPoint.y - this.view.ty) / this.view.scale,
+        x: (svgPoint.x - tx) / scale,
+        y: (svgPoint.y - ty) / scale,
       };
     },
     fitView() {
@@ -1411,15 +1686,19 @@ export default {
       // Use the drawn node bounds instead of graphGroup.getBBox(): measuring
       // a 600-node MST with hundreds of text labels takes ~6s in Chromium.
       const bounds = this._graphBounds;
-      const rightPad = this.showNodeLabels
-        ? Math.max(12, Number(this._graphLabelWidth) || 0)
-        : 12;
+      const labelPad = this.showNodeLabels && this.labelMode !== "off"
+        ? Math.min(110, Math.max(24, Number(this._graphLabelWidth) || 0))
+        : 16;
+      const leftPad = this.layoutMode === "tree" ? 36 : labelPad;
+      const rightPad = labelPad;
+      const topPad = this.layoutMode === "tree" ? 28 : 42;
+      const bottomPad = this.layoutMode === "tree" ? 28 : 42;
       const bbox = bounds
         ? {
-            x: bounds.minX - 12,
-            y: bounds.minY - 12,
-            width: bounds.maxX - bounds.minX + 12 + rightPad,
-            height: bounds.maxY - bounds.minY + 24,
+            x: bounds.minX - leftPad,
+            y: bounds.minY - topPad,
+            width: bounds.maxX - bounds.minX + leftPad + rightPad,
+            height: bounds.maxY - bounds.minY + topPad + bottomPad,
           }
         : this.graphGroup.getBBox();
       if (!bbox.width || !bbox.height) {
@@ -1436,26 +1715,41 @@ export default {
       const vb = svg.viewBox.baseVal;
       const svgW = vb.width || 1400;
       const svgH = vb.height || 900;
-      const padding = 60;
-      const scaleX = (svgW - 2 * padding) / bbox.width;
-      const scaleY = (svgH - 2 * padding) / bbox.height;
-      const scale = Math.min(scaleX, scaleY, 3);
+      const paddingX = 56;
+      const paddingTop = 64;
+      const paddingBottom = 56;
+      const scaleX = (svgW - 2 * paddingX) / bbox.width;
+      const scaleY = (svgH - paddingTop - paddingBottom) / bbox.height;
+      const scale = Math.min(scaleX, scaleY, 2.2);
       const cx = bbox.x + bbox.width / 2;
       const cy = bbox.y + bbox.height / 2;
       this.view.scale = scale;
       this.view.tx = svgW / 2 - cx * scale;
-      this.view.ty = svgH / 2 - cy * scale;
+      this.view.ty = (svgH + paddingTop - paddingBottom) / 2 - cy * scale;
       this.applyViewTransform();
     },
+    _getCachedCanvasRect() {
+      const now = performance.now();
+      if (this._cachedCanvasRect && now - this._cachedCanvasRectAt < 250) {
+        return this._cachedCanvasRect;
+      }
+      const canvas = this.$refs.canvas;
+      const rect = canvas ? canvas.getBoundingClientRect() : null;
+      this._cachedCanvasRect = rect;
+      this._cachedCanvasRectAt = now;
+      return rect;
+    },
     showTooltip(node, event) {
+      if (this.dragging || this._isInteracting) {
+        return;
+      }
       const inspection = buildNodeInspection(node);
       const point = this.eventClientPoint(event);
       if (!point) {
         return;
       }
 
-      const canvas = this.$refs.canvas;
-      const canvasRect = canvas ? canvas.getBoundingClientRect() : null;
+      const canvasRect = this._getCachedCanvasRect();
       const tooltipWidth = 280;
       const tooltipHeight = inspection.lines.length * 20 + 40;
       const maxX = canvasRect ? canvasRect.width - tooltipWidth : Infinity;
@@ -1469,10 +1763,15 @@ export default {
         x: Math.max(4, Math.min(x, maxX)),
         y: Math.max(4, Math.min(y, maxY)),
       };
-      this.inspectedItem = inspection;
-      this.focusSelectedTableRow();
+      if (!this.pinnedInspection) {
+        this.inspectedItem = inspection;
+        this.focusSelectedTableRow();
+      }
     },
     showEdgeTooltip(edge, event) {
+      if (this.dragging || this._isInteracting) {
+        return;
+      }
       const mismatchLoci = edge.mismatch_loci || [];
       const mismatchCount = Number(edge.mismatch_count ?? mismatchLoci.length);
       const lines = [
@@ -1490,8 +1789,7 @@ export default {
       if (!point) {
         return;
       }
-      const canvas = this.$refs.canvas;
-      const canvasRect = canvas ? canvas.getBoundingClientRect() : null;
+      const canvasRect = this._getCachedCanvasRect();
       const tooltipWidth = 280;
       const tooltipHeight = lines.length * 20 + 40;
       const maxX = canvasRect ? canvasRect.width - tooltipWidth : Infinity;
@@ -1505,11 +1803,13 @@ export default {
         x: Math.max(4, Math.min(x, maxX)),
         y: Math.max(4, Math.min(y, maxY)),
       };
-      this.inspectedItem = {
-        kind: "edge",
-        title: `${edge.source_label} ↔ ${edge.target_label}`,
-        lines,
-      };
+      if (!this.pinnedInspection) {
+        this.inspectedItem = {
+          kind: "edge",
+          title: `${edge.source_label} ↔ ${edge.target_label}`,
+          lines,
+        };
+      }
     },
     hideTooltip() {
       this.tooltip.visible = false;
@@ -1522,9 +1822,9 @@ export default {
       if (!value || !this.colorBy) return;
       const groups = svg.querySelectorAll(".node, .pie-node");
       for (const g of groups) {
-        const legendVal = g.getAttribute("data-legend-value");
+        const legendVals = (g.getAttribute("data-legend-values") || "").split("\u001f");
         const dimmed = g.getAttribute("data-dimmed") === "1";
-        if (legendVal === value && !dimmed) {
+        if (legendVals.includes(value) && !dimmed) {
           const color = g.getAttribute("data-node-color") || "#2563eb";
           const radius = Number(g.getAttribute("data-radius")) || 8;
           const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
@@ -1533,7 +1833,7 @@ export default {
           ring.setAttribute("fill", "none");
           ring.setAttribute("stroke", color);
           ring.setAttribute("stroke-width", "3");
-          ring.setAttribute("stroke-opacity", "0.7");
+          ring.setAttribute("stroke-opacity", "0.75");
           g.insertBefore(ring, g.firstChild);
         }
       }
@@ -1639,9 +1939,8 @@ export default {
       this.redrawFromLastData();
     },
     selectGraphNode(node) {
-      // Single click inspects/highlights; re-rooting the tree is an
-      // explicit action (Inspection details → “Set as tree root”) so the
-      // layout never jumps underneath the cursor.
+      // Single click inspects/pins the floating Inspector Card; re-rooting
+      // the tree is an explicit action so the layout never jumps underneath.
       const members = Array.isArray(node.members) ? node.members : [];
       const row = {
         id: node.id,
@@ -1653,6 +1952,7 @@ export default {
         meta: node.meta || {},
       };
       this.inspectedItem = buildNodeInspection(row);
+      this.pinnedInspection = true;
       this.focusSelectedTableRow();
       this.redrawFromLastData();
     },
@@ -1662,6 +1962,7 @@ export default {
     },
     selectTableRow(row) {
       this.inspectedItem = buildNodeInspection(row);
+      this.pinnedInspection = true;
       const next = nextCompareSelection(
         this.compareLeftLabel,
         this.compareRightLabel,
@@ -1714,6 +2015,7 @@ export default {
         this.buildJob = createJobState();
         this.multiSelectedNodeIds = [];
         this.inspectedItem = null;
+        this.pinnedInspection = false;
         this.legendSelectValue = "";
         this.nodeColorPickerTarget = null;
         this.compareResultsSummary = null;
@@ -1863,14 +2165,18 @@ export default {
       g.appendChild(rightTick);
 
       const text = document.createElementNS(ns, "text");
-      text.setAttribute("x", String(barLen / 2));
+      const modeSuffix = this.edgeLengthMode === "linear" ? "" : ` · ${this.edgeLengthMode}`;
+      const labelStr = `${barWeight} allele${barWeight > 1 ? "s" : ""}${modeSuffix}`;
+      const bgWidth = Math.max(barLen + 20, labelStr.length * 6.8 + 18);
+      bg.setAttribute("width", String(bgWidth));
+      text.setAttribute("x", String(Math.max(barLen / 2, (bgWidth - 16) / 2)));
       text.setAttribute("y", "-7");
       text.setAttribute("text-anchor", "middle");
       text.setAttribute("font-size", "11");
       text.setAttribute("fill", gtheme.edgeLabel);
       text.setAttribute("font-family", '"IBM Plex Sans", sans-serif');
-      text.setAttribute("font-weight", "500");
-      text.textContent = `${barWeight} allele${barWeight > 1 ? "s" : ""}`;
+      text.setAttribute("font-weight", "600");
+      text.textContent = labelStr;
       g.appendChild(text);
 
       svg.appendChild(g);
@@ -1994,20 +2300,29 @@ export default {
       };
 
       // Branch units: one global, monotonic mapping from allele distance to
-      // drawn length. The same weight always gets the same length, whatever
-      // the layout or the node sizes. Log keeps cgMLST's 1..3000 range
-      // readable; sqrt and linear are available in the branch-length mode
-      // selector.
+      // drawn length. When longBranchMode === "shorten", excess weight beyond
+      // longBranchThreshold is smoothly compressed so outlier clades pull in.
+      const effWeight = (weight) =>
+        effectiveBranchWeight(weight, this.longBranchMode, this.longBranchThreshold);
       const maxLink = Math.max(
         1,
-        ...edges.map((edge) => Number(edge.weight) || 0),
+        ...edges.map((edge) => effWeight(edge.weight)),
       );
       const unitFor = (weight) =>
-        grapetreeGap(weight, maxLink, this.edgeLengthMode, 1);
+        grapetreeGap(effWeight(weight), maxLink, this.edgeLengthMode, 1);
       // Branch-length scale slider: ratios in data units (fitView then
       // normalises the drawing, so this changes branches relative to nodes).
       const layoutScale = Math.max(0.2, Number(this.edgeLengthScale) / 50);
       this._edgeUnitFor = unitFor;
+
+      const nodeRadiusById = new Map(
+        nodes.map((node) => [
+          node.id,
+          nodeRadius(node, this.scaleNodeSize) *
+            this.nodeScale *
+            this._autoNodeScale,
+        ]),
+      );
 
       const linkWeightByChild = new Map();
       const visit = (startId, componentIndex) => {
@@ -2089,142 +2404,76 @@ export default {
 
       const positions = new Map();
       if (layoutMode === "tree") {
-        d3.tree().nodeSize([58, 1]).separation(separation)(hierarchy);
+        // Compact adaptive row pitch keeps medium trees readable near 1.0x
+        // zoom instead of forcing fitView() down to microscopic text.
+        const rowPitch = Math.max(24, Math.min(34, 720 / Math.max(nodes.length, 10)));
+        d3.tree().nodeSize([rowPitch, 1]).separation(separation)(hierarchy);
         const descendants = hierarchy.descendants().filter((node) => node.data.id !== "__root__");
         const maxWeightedDepth = Math.max(
           ...descendants.map((node) => depth.get(node.data.id) || 0),
           1,
         );
-        const maxTreeY =
-          Math.max(...descendants.map((node) => node.y), 1) * 180 * layoutScale;
+        const rowYs = descendants.map((node) => node.x);
+        const rowSpan = Math.max(...rowYs, 0) - Math.min(...rowYs, 0);
+        const maxTreeWidth =
+          Math.max(420, Math.min(920, Math.max(rowSpan * 0.92, 480))) * layoutScale;
+        const unitPx = maxTreeWidth / maxWeightedDepth;
+        // Guarantee even zero-weight duplicate leaves get a tiny readable stub
+        // past their parent's circle radius.
+        const treeX = new Map();
+        const queueX = [...componentRoots];
+        for (const rootItemId of componentRoots) {
+          treeX.set(rootItemId, 0);
+        }
+        while (queueX.length > 0) {
+          const currentId = queueX.shift();
+          const curX = treeX.get(currentId) || 0;
+          const parentR = nodeRadiusById.get(currentId) || 10;
+          for (const childId of children.get(currentId) || []) {
+            const w = linkWeightByChild.get(childId) || 0;
+            const childR = nodeRadiusById.get(childId) || 8;
+            const stepPx = w > 0
+              ? Math.max(parentR + childR + 10, unitFor(w) * unitPx)
+              : parentR + childR + 10;
+            treeX.set(childId, curX + stepPx);
+            queueX.push(childId);
+          }
+        }
+        this._edgeUnitPx = unitPx;
+        const minX = Math.min(...rowYs, 0);
         descendants.forEach((node) => {
-          const weightedDepth = depth.get(node.data.id) || 0;
-          node.y = maxWeightedDepth > 0 ? (weightedDepth / maxWeightedDepth) * maxTreeY : node.y * 180;
-        });
-        this._edgeUnitPx = maxTreeY / maxWeightedDepth;
-        const minX = Math.min(...descendants.map((node) => node.x), 0);
-        descendants.forEach((node) => {
-          positions.set(node.data.id, [node.y, node.x - minX + 90]);
+          positions.set(node.data.id, [
+            treeX.get(node.data.id) || 0,
+            node.x - minX + 48,
+          ]);
         });
         Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
           if (positions.has(Number(nodeId))) {
             positions.set(Number(nodeId), point);
           }
         });
-        // A tidy tree is already planar: force-based "overlap relief"
-        // displaces nodes off the grid and makes edges cross, so it only
-        // applies to the radial layout.
         return {
           positions,
           rootId: effectiveRoot,
           parent,
           depth,
+          children,
           componentByNode,
           componentCount: componentRoots.length,
         };
       }
 
       if (layoutMode === "grapetree") {
-        // GrapeTree layout with locked branch lengths. Each child is placed
-        // *relative to its parent* at `radius(parent) + radius(child) +
-        // gap(weight)`, so every edge of the same allele distance has the
-        // same outline-to-outline length regardless of where it points.
-        // Children fan out around the parent's incoming direction, with the
-        // angular space split by subtree leaf counts (planar by construction
-        // for the demo trees).
-        const nodeRadiusById = new Map(
-          nodes.map((node) => [
-            node.id,
-            nodeRadius(node, this.scaleNodeSize) *
-              this.nodeScale *
-              this._autoNodeScale,
-          ]),
-        );
+        // Strictly planar convex-cone GrapeTree layout (zero crossings
+        // guaranteed for all spanning trees and forests, O(N) runtime).
         const gapScale = Math.max(0.2, Number(this.edgeLengthScale) / 50);
         const gapOf = (weight) => unitFor(weight) * gapScale;
-        const graphPositions = new Map();
-        const edgeDistance = (parentItem, childId) => {
-          const parentRadius = nodeRadiusById.get(parentItem.data.id) ?? 0;
-          const childRadius = nodeRadiusById.get(childId) ?? 10;
-          return (
-            parentRadius +
-            childRadius +
-            gapOf(linkWeightByChild.get(childId) || 0)
-          );
-        };
-
-        const leafCount = new Map();
-        const countStack = [[hierarchy, false]];
-        while (countStack.length > 0) {
-          const frame = countStack[countStack.length - 1];
-          const [item, expanded] = frame;
-          const kids = item.children || [];
-          if (!expanded && kids.length > 0) {
-            frame[1] = true;
-            for (const kid of kids) {
-              countStack.push([kid, false]);
-            }
-            continue;
-          }
-          let leaves = 0;
-          for (const kid of kids) {
-            leaves += leafCount.get(kid.data.id) || 1;
-          }
-          leafCount.set(item.data.id, leaves || 1);
-          countStack.pop();
-        }
-
-        const placeTree = (rootItem, rootOrigin) => {
-          graphPositions.set(rootItem.data.id, rootOrigin);
-          const pending = [[rootItem, rootOrigin, 0, Math.PI, true]];
-          while (pending.length > 0) {
-            const [item, origin, direction, halfWidth, isRoot] =
-              pending.pop();
-            const kids = item.children || [];
-            if (kids.length === 0) {
-              continue;
-            }
-            const weights = kids.map(
-              (kid) => leafCount.get(kid.data.id) || 1,
-            );
-            const total = weights.reduce((sum, value) => sum + value, 0) || 1;
-            let consumed = 0;
-            kids.forEach((kid, index) => {
-              const share = weights[index] / total;
-              const offsetAngle =
-                -halfWidth + 2 * halfWidth * (consumed + share / 2);
-              consumed += share;
-              const childDirection = isRoot
-                ? offsetAngle
-                : direction + offsetAngle;
-              const childId = kid.data.id;
-              const distance = edgeDistance(item, childId);
-              const childOrigin = [
-                origin[0] + Math.cos(childDirection) * distance,
-                origin[1] + Math.sin(childDirection) * distance,
-              ];
-              graphPositions.set(childId, childOrigin);
-              const childHalfWidth =
-                kids.length === 1
-                  ? halfWidth
-                  : Math.max(0.05, share * halfWidth);
-              pending.push([
-                kid,
-                childOrigin,
-                childDirection,
-                childHalfWidth,
-                false,
-              ]);
-            });
-          }
-        };
-
-        const roots = hierarchy.children || [];
-        roots.forEach((rootItem, index) => {
-          // Usually a single component: park its root at the centre. A
-          // forest is spread out so the trees do not overlap.
-          const spread = (index - (roots.length - 1) / 2) * 2400;
-          placeTree(rootItem, [LAYOUT_CENTER_X + spread, LAYOUT_CENTER_Y]);
+        const graphPositions = computeGrapeTreePositions({
+          componentRoots,
+          children,
+          linkWeightByChild,
+          gapOf,
+          nodeRadiusById,
         });
 
         Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
@@ -2239,17 +2488,18 @@ export default {
           rootId: effectiveRoot,
           parent,
           depth,
+          children,
           componentByNode,
           componentCount: componentRoots.length,
         };
       }
 
-      // Radial layout derived from the same tidy tree: the angle comes
-      // from the tidy x-ordering (sibling subtrees occupy disjoint angular
-      // sectors) and the radius from accumulated weighted depth. This keeps
-      // the drawing planar by construction — the previous greedy radial
-      // allocation could place a parent and child at overlapping angles.
-      d3.tree().nodeSize([58, 1]).separation(separation)(hierarchy);
+      // Radial layout derived from the tidy tree:
+      // 1) Fix 2π wrap-around ray collision by adding a full leaf step to spanX.
+      // 2) Enforce per-hop minimum radial clearance (parentR + childR + 16)
+      //    so 1-allele outbreak bursts form a crisp outer ring around the hub.
+      const radialRowPitch = 44;
+      d3.tree().nodeSize([radialRowPitch, 1]).separation(separation)(hierarchy);
       const radialDescendants = hierarchy
         .descendants()
         .filter((node) => node.data.id !== "__root__");
@@ -2257,45 +2507,67 @@ export default {
         ...radialDescendants.map((node) => depth.get(node.data.id) || 0),
         1,
       );
-      const radialMaxHop = Math.max(
-        ...radialDescendants.map((node) => hop.get(node.data.id) || 0),
-        1,
-      );
       const radialComponentCount = componentRoots.length;
+      const radialUnitPx =
+        (LAYOUT_MAX_RADIUS * layoutScale) / radialMaxDepth;
+      this._edgeUnitPx = radialUnitPx;
+
+      const radialNodeRadius = new Map();
+      const radQueue = [...componentRoots];
+      for (const rootItemId of componentRoots) {
+        radialNodeRadius.set(rootItemId, 0);
+      }
+      while (radQueue.length > 0) {
+        const currentId = radQueue.shift();
+        const curRad = radialNodeRadius.get(currentId) || 0;
+        const parentR = nodeRadiusById.get(currentId) || 10;
+        const kidsOfCurrent = children.get(currentId) || [];
+        const hubSpreadFloor =
+          curRad === 0 && kidsOfCurrent.length >= 6
+            ? Math.min(115, 22 + kidsOfCurrent.length * 6.5)
+            : 0;
+        for (const childId of kidsOfCurrent) {
+          const w = linkWeightByChild.get(childId) || 0;
+          const childR = nodeRadiusById.get(childId) || 8;
+          const proportionalStep = unitFor(w) * radialUnitPx;
+          const minClearStep = Math.max(parentR + childR + 18, hubSpreadFloor);
+          radialNodeRadius.set(childId, curRad + Math.max(proportionalStep, minClearStep));
+          radQueue.push(childId);
+        }
+      }
+      const maxComputedRadial = Math.max(
+        LAYOUT_MAX_RADIUS * layoutScale,
+        ...radialNodeRadius.values(),
+      );
+      const radialComponentSpacing = maxComputedRadial * 2.3 + 120;
       const radialOffset = (componentIndex) =>
         radialComponentCount > 1
           ? (componentIndex - (radialComponentCount - 1) / 2) *
-            LAYOUT_MAX_RADIUS *
-            2.2 *
-            layoutScale
+            radialComponentSpacing
           : 0;
-      this._edgeUnitPx =
-        (LAYOUT_MAX_RADIUS * layoutScale) / radialMaxDepth;
       const radialXs = radialDescendants.map((node) => node.x);
       const radialMinX = Math.min(...radialXs);
-      // +1 keeps the last leaf strictly inside the circle instead of
-      // landing on the first leaf's angle (2π).
-      const radialSpanX = Math.max(...radialXs) - radialMinX + 1;
+      const radialMaxX = Math.max(...radialXs);
+      const radialLeaves = radialDescendants.filter((node) => !node.children?.length);
+      const leafStep =
+        radialLeaves.length > 1
+          ? Math.max(radialRowPitch * 0.75, (radialMaxX - radialMinX) / (radialLeaves.length - 1))
+          : radialRowPitch;
+      // Add a full leaf step so the last subtree stays cleanly separated from
+      // the first subtree across the 12-o'clock wrap-around angle.
+      const radialSpanX = Math.max(1, radialMaxX - radialMinX + leafStep * 1.15);
       const radialPositions = new Map();
       radialDescendants.forEach((node) => {
         const id = node.data.id;
         const angle =
           ((node.x - radialMinX) / radialSpanX) * 2 * Math.PI - Math.PI / 2;
-        const weighted = (depth.get(id) || 0) / radialMaxDepth;
-        // A tiny per-hop floor keeps zero-weight chains and isolated
-        // components from collapsing onto the exact centre.
-        const hopFloor = 0.04 * ((hop.get(id) || 0) / radialMaxHop);
-        const radius =
-          Math.max(weighted, hopFloor) * LAYOUT_MAX_RADIUS * layoutScale;
+        const radius = radialNodeRadius.get(id) || 0;
         const component = componentByNode.get(id) || 0;
         radialPositions.set(id, [
           LAYOUT_CENTER_X + radialOffset(component) + radius * Math.cos(angle),
           LAYOUT_CENTER_Y + radius * Math.sin(angle),
         ]);
       });
-      // No force-based displacement: it moves nodes off their rings and
-      // turns the radial tree into crossing chords. Overlap tuning is
-      // available explicitly via the "nudge" switch (opt-in).
       const componentByNodeRadial = componentByNode;
       const componentCountRadial = componentRoots.length;
       Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
@@ -2310,6 +2582,8 @@ export default {
         rootId: effectiveRoot,
         parent,
         depth,
+        children,
+        radialComponentSpacing,
         componentByNode: componentByNodeRadial,
         componentCount: componentCountRadial,
       };
@@ -2470,21 +2744,37 @@ export default {
           const shownLabel = String(this.nodeLabelText(node) || "").toLowerCase();
           const labelMatches =
             rawLabel.includes(searchQuery) || shownLabel.includes(searchQuery);
-          const legendValue = colorValueForNode(node, this.colorBy);
+          const categoryCounts = nodeCategoryCounts(node, this.colorBy);
+          const legendValues = categoryCounts.map(([val]) => val);
+          const primaryCategory = legendValues[0] || colorValueForNode(node, this.colorBy);
+          const hasLegendSelect = Boolean(this.legendSelectValue);
+          const matchesLegendSelect = hasLegendSelect
+            ? legendValues.includes(this.legendSelectValue)
+            : true;
+          const allCategoriesHidden = Boolean(
+            this.colorBy &&
+              hiddenValues.size > 0 &&
+              legendValues.length > 0 &&
+              legendValues.every((val) => hiddenValues.has(val)),
+          );
           const highlight = resolveNodeHighlight({
             hasTextSearch: hasSearch,
             labelMatches,
-            legendSelectValue: this.legendSelectValue,
-            legendValue,
-            hiddenLegendValues: hiddenValues,
+            legendSelectValue: hasLegendSelect && matchesLegendSelect ? primaryCategory : this.legendSelectValue,
+            legendValue: primaryCategory,
+            hiddenLegendValues: allCategoriesHidden ? new Set([primaryCategory]) : new Set(),
             colorBy: this.colorBy,
             timelineVisible: this.timelineNodeVisible(node),
           });
+          const childIds = layoutData.children?.get(node.id) || [];
           return {
             ...node,
             x: point[0],
             y: point[1],
-            color: this.customNodeColors[String(node.id)] || colorMap.get(legendValue) || "#2563eb",
+            color: this.customNodeColors[String(node.id)] || colorMap.get(primaryCategory) || "#2563eb",
+            categoryCounts,
+            legendValues,
+            hasChildren: childIds.length > 0,
             radius:
               nodeRadius(node, this.scaleNodeSize) *
               this.nodeScale *
@@ -2518,6 +2808,8 @@ export default {
             ...edge,
             sourcePoint,
             targetPoint,
+            sourceRadius: sourceNode.radius,
+            targetRadius: targetNode.radius,
             midX: (sourcePoint[0] + targetPoint[0]) / 2,
             midY: (sourcePoint[1] + targetPoint[1]) / 2,
             edgeKey: edgeKeyValue,
@@ -2614,39 +2906,24 @@ export default {
     _createGraphScaffold() {
       const svg = this.$refs.svg;
       this.graphGroup = d3.select(svg).append("g").node();
-      this.applyViewTransform();
+      this._cam = {
+        scale: Number(this.view.scale) || 1,
+        tx: Number(this.view.tx) || 0,
+        ty: Number(this.view.ty) || 0,
+      };
+      this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
       const graph = d3.select(this.graphGroup);
-      const defsSeed = `viz-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
-      const nodeShadowId = `${defsSeed}-node-shadow`;
-      const nodeGlowId = `${defsSeed}-node-glow`;
-      const defs = graph.append("defs");
-      const shadowFilter = defs
-        .append("filter")
-        .attr("id", nodeShadowId)
-        .attr("x", "-40%")
-        .attr("y", "-40%")
-        .attr("width", "180%")
-        .attr("height", "180%");
-      shadowFilter.append("feDropShadow").attr("dx", 0).attr("dy", 1).attr("stdDeviation", 1.6).attr("flood-color", "#0f172a").attr("flood-opacity", 0.28);
-      const glowFilter = defs
-        .append("filter")
-        .attr("id", nodeGlowId)
-        .attr("x", "-90%")
-        .attr("y", "-90%")
-        .attr("width", "280%")
-        .attr("height", "280%");
-      glowFilter.append("feDropShadow").attr("dx", 0).attr("dy", 0).attr("stdDeviation", 2.5).attr("flood-color", "#f59e0b").attr("flood-opacity", 0.85);
       const setTooltipAccent = (accentColor) => {
         const tooltipEl = this.$refs.canvas?.querySelector(".tooltip");
         if (tooltipEl) {
           tooltipEl.style.setProperty("--tooltip-accent", accentColor || "#3b82f6");
         }
       };
+      // Zero SVG <filter> / feDropShadow elements: offscreen Gaussian blur
+      // bitmaps over large node groups choke Chromium during pan and zoom.
       return {
         svg,
         graph,
-        nodeShadowId,
-        nodeGlowId,
         setTooltipAccent,
       };
     },
@@ -2665,7 +2942,7 @@ export default {
         maxEdgeWeight,
         colorMap,
       } = prepared;
-      const { nodeShadowId, nodeGlowId, setTooltipAccent } = scaffold;
+      const { setTooltipAccent } = scaffold;
       this.edgeWeightMax = maxEdgeWeight;
       if (this.edgeWeightThreshold > maxEdgeWeight) {
         this.edgeWeightThreshold = 0;
@@ -2738,6 +3015,8 @@ export default {
         selectedNode,
         highlightedEdgeKeys,
         parentMap: layoutData.parent,
+        positionsMap: layoutData.positions,
+        radialComponentSpacing: layoutData.radialComponentSpacing,
         componentByNode: layoutData.componentByNode,
         componentCount: layoutData.componentCount,
         edgeShade,
@@ -2749,8 +3028,6 @@ export default {
         nodeContentOpacity,
         labelOpacity,
         setTooltipAccent,
-        nodeShadowId,
-        nodeGlowId,
         isLongBranch,
         longBranchMode,
         colorMap,
@@ -2782,22 +3059,82 @@ export default {
         if (edge.inHighlightedPath) {
           return 3.2;
         }
-        // Near-distance links (0-1 alleles) read as thin connectors;
-        // thicker strokes are reserved for long inter-cluster jumps.
-        const normalized = ((Number(edge.weight) || 0) - minEdgeWeight) / edgeWeightSpan;
-        return 1.2 + normalized * 1.0;
+        const w = Number(edge.weight) || 0;
+        const normalized = (w - minEdgeWeight) / edgeWeightSpan;
+        return 1.35 + normalized * 0.9;
       };
       const edgeStrokeDasharray = (edge) => {
+        // Reserve dashing exclusively for explicitly shortened long branches
+        // so normal MST edges never falsely appear truncated or uncertain.
         if (longBranchMode === "shorten" && isLongBranch(edge)) {
-          return "3 6";
+          return "5 4";
         }
-        const normalized = ((Number(edge.weight) || 0) - minEdgeWeight) / edgeWeightSpan;
-        return normalized >= 0.72 ? "5 4" : null;
+        return null;
       };
       const edgeGroup = graph.append("g").attr("class", "edges");
       const edgeHover = (_event, edge) => {
         setTooltipAccent("#334155");
         this.showEdgeTooltip(edge, _event);
+      };
+      const appendBreakTicks = (parentG, items) => {
+        const shortened = items.filter((item) => longBranchMode === "shorten" && isLongBranch(item.edge));
+        if (!shortened.length) return;
+        const tickGroup = parentG.append("g").attr("class", "edge-break-ticks");
+        shortened.forEach((item) => {
+          const { x, y, ux, uy, edge } = item;
+          const nx = -uy;
+          const ny = ux;
+          const g = tickGroup
+            .append("g")
+            .attr("class", "edge-break-tick")
+            .attr("opacity", edgeOpacity(edge))
+            .style("pointer-events", "none");
+          for (const offset of [-3.2, 3.2]) {
+            const cx = x + ux * offset;
+            const cy = y + uy * offset;
+            const tx = (nx * 0.85 + ux * 0.5) * 6;
+            const ty = (ny * 0.85 + uy * 0.5) * 6;
+            g.append("line")
+              .attr("x1", cx - tx)
+              .attr("y1", cy - ty)
+              .attr("x2", cx + tx)
+              .attr("y2", cy + ty)
+              .attr("stroke", gtheme.labelHalo)
+              .attr("stroke-width", 4)
+              .attr("stroke-linecap", "round");
+            g.append("line")
+              .attr("x1", cx - tx)
+              .attr("y1", cy - ty)
+              .attr("x2", cx + tx)
+              .attr("y2", cy + ty)
+              .attr("stroke", edgeStroke(edge))
+              .attr("stroke-width", 1.7)
+              .attr("stroke-linecap", "round");
+          }
+        });
+      };
+      const appendDirectedArrows = (parentG, items) => {
+        if (!this.showDirectedArrows || !this.isDirectedMethod) return;
+        const arrowGroup = parentG.append("g").attr("class", "edge-arrows");
+        items.forEach((item) => {
+          const { tipX, tipY, ux, uy, gapPx, edge } = item;
+          if (gapPx < 10) return;
+          const nx = -uy;
+          const ny = ux;
+          const len = 6.5;
+          const wing = 3.6;
+          const bx = tipX - ux * len;
+          const by = tipY - uy * len;
+          arrowGroup
+            .append("path")
+            .attr(
+              "d",
+              `M${tipX},${tipY} L${bx + nx * wing},${by + ny * wing} L${bx - nx * wing},${by - ny * wing} Z`,
+            )
+            .attr("fill", edgeStroke(edge))
+            .attr("opacity", edgeOpacity(edge))
+            .style("pointer-events", "none");
+        });
       };
       if (this.layoutMode === "tree") {
         // Classic rectangular phylogram drawn from the hierarchy only:
@@ -2817,10 +3154,6 @@ export default {
           this.hiddenNonTreeEdges = hidden;
         }
 
-        // MST edges are stored in arbitrary order; orient each one from
-        // the hierarchy parent to the child so the horizontal branch sits
-        // on the child's row and the connector starts exactly at the
-        // parent's x.
         const oriented = treeEdges.map((edge) => {
           const forward = parentMap.get(edge.target) === edge.source;
           return {
@@ -2828,13 +3161,14 @@ export default {
             parentId: forward ? edge.source : edge.target,
             parentPoint: forward ? edge.sourcePoint : edge.targetPoint,
             childPoint: forward ? edge.targetPoint : edge.sourcePoint,
+            childRadius: forward ? edge.targetRadius : edge.sourceRadius,
           };
         });
         const connectors = new Map();
         for (const item of oriented) {
           const entry = connectors.get(item.parentId) || {
             x: item.parentPoint[0],
-            ys: [],
+            ys: [item.parentPoint[1]],
           };
           entry.ys.push(item.childPoint[1]);
           connectors.set(item.parentId, entry);
@@ -2851,19 +3185,16 @@ export default {
           .attr("y1", (item) => Math.min(...item.ys))
           .attr("y2", (item) => Math.max(...item.ys))
           .attr("stroke", gtheme.edgeConnector)
-          .attr("stroke-width", 0.9)
-          .attr("stroke-opacity", 0.75)
+          .attr("stroke-width", 1.0)
+          .attr("stroke-opacity", 0.78)
           .style("pointer-events", "none");
 
+        const drawnBranches = oriented.filter(
+          (item) => item.childPoint[0] - item.parentPoint[0] >= 1,
+        );
         edgeGroup
           .selectAll("path.edge-branch")
-          .data(
-            oriented.filter(
-              (item) =>
-                Number(item.edge.weight) > 0 &&
-                item.childPoint[0] - item.parentPoint[0] >= 1,
-            ),
-          )
+          .data(drawnBranches)
           .enter()
           .append("path")
           .attr("class", "edge-branch")
@@ -2880,13 +3211,32 @@ export default {
           .attr("stroke-opacity", (item) => edgeOpacity(item.edge))
           .on("mousemove", (_event, item) => edgeHover(_event, item.edge))
           .on("mouseleave", this.hideTooltip);
+
+        appendBreakTicks(
+          edgeGroup,
+          drawnBranches.map((item) => ({
+            edge: item.edge,
+            x: (item.parentPoint[0] + item.childPoint[0] - (item.childRadius || 8)) / 2,
+            y: item.childPoint[1],
+            ux: 1,
+            uy: 0,
+          })),
+        );
+        appendDirectedArrows(
+          edgeGroup,
+          drawnBranches.map((item) => ({
+            edge: item.edge,
+            tipX: item.childPoint[0] - (item.childRadius || 8) - 2,
+            tipY: item.childPoint[1],
+            ux: 1,
+            uy: 0,
+            gapPx: item.childPoint[0] - item.parentPoint[0] - (item.childRadius || 8),
+          })),
+        );
       } else if (this.layoutMode === "grapetree") {
         if (this.hiddenNonTreeEdges !== 0) {
           this.hiddenNonTreeEdges = 0;
         }
-        // GrapeTree draws plain links: the distance between the two node
-        // centres already equals node radii + scaled allele distance, so a
-        // straight line is exactly proportional to the branch.
         edgeGroup
           .selectAll("line.edge-grapetree")
           .data(finalGraph.edges)
@@ -2905,23 +3255,52 @@ export default {
           .attr("stroke-opacity", (edge) => edgeOpacity(edge))
           .on("mousemove", edgeHover)
           .on("mouseleave", this.hideTooltip);
+
+        const gtMetrics = finalGraph.edges
+          .map((edge) => {
+            const dx = edge.targetPoint[0] - edge.sourcePoint[0];
+            const dy = edge.targetPoint[1] - edge.sourcePoint[1];
+            const dist = Math.hypot(dx, dy);
+            if (dist < 1e-3) return null;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            const sR = edge.sourceRadius || 8;
+            const tR = edge.targetRadius || 8;
+            const gapPx = Math.max(0, dist - sR - tR);
+            const midOffset = sR + gapPx * 0.5;
+            return {
+              edge,
+              ux,
+              uy,
+              gapPx,
+              x: edge.sourcePoint[0] + ux * midOffset,
+              y: edge.sourcePoint[1] + uy * midOffset,
+              tipX: edge.targetPoint[0] - ux * (tR + 2),
+              tipY: edge.targetPoint[1] - uy * (tR + 2),
+            };
+          })
+          .filter(Boolean);
+        appendBreakTicks(edgeGroup, gtMetrics);
+        appendDirectedArrows(edgeGroup, gtMetrics);
       } else {
-        // Radial phylogram: the radial segment encodes the branch length
-        // (straight chords mix in the tangential displacement, which made
-        // 1-allele and 500-allele branches look alike); the circular arc is
-        // layout scaffolding drawn thin and muted.
+        // Planar radial phylogram:
+        //  1) Each internal node with radius > 0 draws a single circular
+        //     shoulder arc at `parentRadius` spanning its children's angles.
+        //  2) Each child branch extends straight outward along `childAngle`
+        //     from `parentRadius` to `childRadius`.
+        // Because sibling subtrees occupy disjoint angular sectors and all
+        // descendants have radius > parentRadius, arcs and spokes never cross.
         const radialScale = Math.max(
           0.2,
           Number(this.edgeLengthScale) / 50,
         );
         const componentCount = context.componentCount || 1;
         const componentByNode = context.componentByNode || new Map();
+        const radialSpacing =
+          context.radialComponentSpacing || LAYOUT_MAX_RADIUS * 2.2 * radialScale;
         const componentOffset = (component) =>
           componentCount > 1
-            ? (component - (componentCount - 1) / 2) *
-              LAYOUT_MAX_RADIUS *
-              2.2 *
-              radialScale
+            ? (component - (componentCount - 1) / 2) * radialSpacing
             : 0;
         const componentOf = (id) => componentByNode.get(id) || 0;
         const centreFor = (component) => ({
@@ -2933,7 +3312,7 @@ export default {
           const sourceComponent = componentOf(edge.source);
           const targetComponent = componentOf(edge.target);
           if (sourceComponent !== targetComponent) {
-            return { edge, straight: true, delta: 0 };
+            return { edge, straight: true };
           }
           const centre = centreFor(sourceComponent);
           const polar = (point) => ({
@@ -2945,34 +3324,54 @@ export default {
             centre.y + radius * Math.sin(angle),
           ];
           const forward = parentMap.get(edge.target) === edge.source;
+          const parentId = forward ? edge.source : edge.target;
           const parentPolar = polar(
             forward ? edge.sourcePoint : edge.targetPoint,
           );
           const childPolar = polar(
             forward ? edge.targetPoint : edge.sourcePoint,
           );
-          // The root sits at radius 0, where atan2(0, 0) is meaningless:
-          // orient its branch along the child's angle instead.
-          const parentAngle =
-            parentPolar.radius < 1e-6
-              ? childPolar.angle
-              : parentPolar.angle;
-          const delta = Math.atan2(
-            Math.sin(childPolar.angle - parentAngle),
-            Math.cos(childPolar.angle - parentAngle),
-          );
+          const spokeAngle = childPolar.angle;
           return {
             edge,
+            parentId,
+            component: sourceComponent,
+            centre,
             parentPolar,
             childPolar,
-            parentAngle,
-            delta,
-            radialFrom: toXY(parentAngle, parentPolar.radius),
-            radialTo: toXY(parentAngle, childPolar.radius),
-            arcFrom: toXY(parentAngle, childPolar.radius),
-            arcTo: toXY(childPolar.angle, childPolar.radius),
+            spokeAngle,
+            parentRadiusPx: forward ? edge.sourceRadius : edge.targetRadius,
+            childRadiusPx: forward ? edge.targetRadius : edge.sourceRadius,
+            radialFrom: toXY(spokeAngle, parentPolar.radius),
+            radialTo: toXY(spokeAngle, childPolar.radius),
           };
         });
+
+        // Build one contiguous circular shoulder arc per parent at parentRadius.
+        const shoulderByParent = new Map();
+        for (const item of orientedRadial) {
+          if (item.straight || item.parentPolar.radius < 1e-4) continue;
+          let entry = shoulderByParent.get(item.parentId);
+          if (!entry) {
+            entry = {
+              centre: item.centre,
+              radius: item.parentPolar.radius,
+              anchorAngle: item.parentPolar.angle,
+              minDelta: 0,
+              maxDelta: 0,
+            };
+            shoulderByParent.set(item.parentId, entry);
+          }
+          const d = Math.atan2(
+            Math.sin(item.spokeAngle - entry.anchorAngle),
+            Math.cos(item.spokeAngle - entry.anchorAngle),
+          );
+          if (d < entry.minDelta) entry.minDelta = d;
+          if (d > entry.maxDelta) entry.maxDelta = d;
+        }
+        const shoulderArcs = [...shoulderByParent.values()].filter(
+          (entry) => entry.maxDelta - entry.minDelta > 1e-4,
+        );
 
         edgeGroup
           .selectAll("line.edge-cross-component")
@@ -2985,41 +3384,42 @@ export default {
           .attr("x2", (item) => item.edge.targetPoint[0])
           .attr("y2", (item) => item.edge.targetPoint[1])
           .attr("stroke", gtheme.edgeWeak)
-          .attr("stroke-width", 0.8)
+          .attr("stroke-width", 0.9)
           .attr("stroke-dasharray", "3 4")
           .attr("stroke-opacity", 0.6)
           .style("pointer-events", "none");
 
         edgeGroup
           .selectAll("path.edge-arc")
-          .data(
-            orientedRadial.filter(
-              (item) => !item.straight && Math.abs(item.delta) > 1e-4,
-            ),
-          )
+          .data(shoulderArcs)
           .enter()
           .append("path")
           .attr("class", "edge-arc")
           .attr("fill", "none")
-          .attr("d", (item) => {
-            const largeArc = Math.abs(item.delta) > Math.PI ? 1 : 0;
-            const sweep = item.delta > 0 ? 1 : 0;
-            return `M${item.arcFrom[0]},${item.arcFrom[1]} A${item.childPolar.radius},${item.childPolar.radius} 0 ${largeArc} ${sweep} ${item.arcTo[0]},${item.arcTo[1]}`;
+          .attr("d", (entry) => {
+            const startAngle = entry.anchorAngle + entry.minDelta;
+            const endAngle = entry.anchorAngle + entry.maxDelta;
+            const span = endAngle - startAngle;
+            const sx = entry.centre.x + entry.radius * Math.cos(startAngle);
+            const sy = entry.centre.y + entry.radius * Math.sin(startAngle);
+            const ex = entry.centre.x + entry.radius * Math.cos(endAngle);
+            const ey = entry.centre.y + entry.radius * Math.sin(endAngle);
+            const largeArc = span > Math.PI ? 1 : 0;
+            return `M${sx},${sy} A${entry.radius},${entry.radius} 0 ${largeArc} 1 ${ex},${ey}`;
           })
           .attr("stroke", gtheme.edgeConnector)
-          .attr("stroke-width", 0.9)
-          .attr("stroke-opacity", 0.75)
+          .attr("stroke-width", 1.0)
+          .attr("stroke-opacity", 0.78)
           .style("pointer-events", "none");
 
+        const radialBranches = orientedRadial.filter(
+          (item) =>
+            !item.straight &&
+            item.childPolar.radius - item.parentPolar.radius > 0.5,
+        );
         edgeGroup
           .selectAll("path.edge-branch-radial")
-          .data(
-            orientedRadial.filter(
-              (item) =>
-                !item.straight &&
-                item.childPolar.radius - item.parentPolar.radius > 0.5,
-            ),
-          )
+          .data(radialBranches)
           .enter()
           .append("path")
           .attr("class", "edge-branch-radial")
@@ -3036,247 +3436,248 @@ export default {
           .attr("stroke-opacity", (item) => edgeOpacity(item.edge))
           .on("mousemove", (_event, item) => edgeHover(_event, item.edge))
           .on("mouseleave", this.hideTooltip);
+
+        appendBreakTicks(
+          edgeGroup,
+          radialBranches.map((item) => {
+            const ux = Math.cos(item.spokeAngle);
+            const uy = Math.sin(item.spokeAngle);
+            const midR = (item.parentPolar.radius + item.childPolar.radius) / 2;
+            return {
+              edge: item.edge,
+              x: item.centre.x + midR * ux,
+              y: item.centre.y + midR * uy,
+              ux,
+              uy,
+            };
+          }),
+        );
+        appendDirectedArrows(
+          edgeGroup,
+          radialBranches.map((item) => {
+            const ux = Math.cos(item.spokeAngle);
+            const uy = Math.sin(item.spokeAngle);
+            const cR = item.childRadiusPx || 8;
+            const tipR = item.childPolar.radius - cR - 2;
+            return {
+              edge: item.edge,
+              tipX: item.centre.x + tipR * ux,
+              tipY: item.centre.y + tipR * uy,
+              ux,
+              uy,
+              gapPx: Math.max(0, item.childPolar.radius - item.parentPolar.radius - cR),
+            };
+          }),
+        );
       }
     },
     _renderEdgeLabels(graph, finalGraph, context) {
       if (!this.showEdgeLabels) {
         return;
       }
-      const { setTooltipAccent } = context;
+      const { setTooltipAccent, isLongBranch, longBranchMode } = context;
       const gtheme = this.graphTheme();
-      const edgeLabelGroup = graph
-        .append("g")
-        .attr("class", "edge-labels")
-        .selectAll("g")
-        // In the tree layout a zero-weight branch has zero length and is not
-        // drawn, so its label would float without a line.
-        .data(
-          this.layoutMode === "tree"
-            ? finalGraph.edges.filter((edge) => Number(edge.weight) > 0)
-            : finalGraph.edges,
-        )
-        .enter()
-        .append("g")
-        .attr("class", "edge-label")
-        .attr("transform", (edge) => {
-          const parentMap = context.parentMap || new Map();
+      const parentMap = context.parentMap || new Map();
+      const componentByNode = context.componentByNode || new Map();
+      const componentCount = context.componentCount || 1;
+      const radialScale = Math.max(0.2, Number(this.edgeLengthScale) / 50);
+      const radialSpacing =
+        context.radialComponentSpacing || LAYOUT_MAX_RADIUS * 2.2 * radialScale;
+
+      const labelItems = finalGraph.edges
+        .filter((edge) => !(longBranchMode === "hide" && isLongBranch(edge)))
+        .filter((edge) => (this.layoutMode === "tree" ? Number(edge.weight) > 0 : true))
+        .map((edge) => {
           const forward = parentMap.get(edge.target) === edge.source;
           const parentPoint = forward ? edge.sourcePoint : edge.targetPoint;
           const childPoint = forward ? edge.targetPoint : edge.sourcePoint;
+          const pR = (forward ? edge.sourceRadius : edge.targetRadius) || 8;
+          const cR = (forward ? edge.targetRadius : edge.sourceRadius) || 8;
+
           if (this.layoutMode === "tree") {
-            const x = (parentPoint[0] + childPoint[0]) / 2;
-            return `translate(${x}, ${childPoint[1] - 8})`;
+            const startX = parentPoint[0] + 4;
+            const endX = childPoint[0] - cR;
+            const gapPx = Math.max(0, endX - startX);
+            return {
+              edge,
+              x: startX + gapPx * 0.5,
+              y: childPoint[1] - 5,
+              gapPx,
+              forceShow: edge.inHighlightedPath,
+            };
           }
           if (this.layoutMode === "grapetree") {
-            const x = (parentPoint[0] + childPoint[0]) / 2;
-            const y = (parentPoint[1] + childPoint[1]) / 2;
-            return `translate(${x}, ${y - 8})`;
+            const dx = childPoint[0] - parentPoint[0];
+            const dy = childPoint[1] - parentPoint[1];
+            const dist = Math.hypot(dx, dy);
+            const gapPx = Math.max(0, dist - pR - cR);
+            if (dist < 1e-3) {
+              return { edge, x: parentPoint[0], y: parentPoint[1] - 8, gapPx: 0, forceShow: edge.inHighlightedPath };
+            }
+            const ux = dx / dist;
+            const uy = dy / dist;
+            const midOffset = pR + gapPx * 0.5;
+            // Offset cleanly perpendicular to the branch so vertical/steep
+            // edges never overwrite their own stroke.
+            let nx = -uy;
+            let ny = ux;
+            if (ny > 0.35) {
+              nx = -nx;
+              ny = -ny;
+            }
+            const perp = longBranchMode === "shorten" && isLongBranch(edge) ? 11 : 6.5;
+            return {
+              edge,
+              x: parentPoint[0] + ux * midOffset + nx * perp,
+              y: parentPoint[1] + uy * midOffset + ny * perp,
+              gapPx,
+              forceShow: edge.inHighlightedPath,
+            };
           }
-          const componentByNode = context.componentByNode || new Map();
-          const componentCount = context.componentCount || 1;
+
           const sourceComponent = componentByNode.get(edge.source) || 0;
           const targetComponent = componentByNode.get(edge.target) || 0;
           if (sourceComponent !== targetComponent) {
-            const x = (parentPoint[0] + childPoint[0]) / 2;
-            const y = (parentPoint[1] + childPoint[1]) / 2;
-            return `translate(${x}, ${y - 8})`;
+            const dx = childPoint[0] - parentPoint[0];
+            const dy = childPoint[1] - parentPoint[1];
+            const dist = Math.hypot(dx, dy);
+            return {
+              edge,
+              x: (parentPoint[0] + childPoint[0]) / 2,
+              y: (parentPoint[1] + childPoint[1]) / 2 - 6,
+              gapPx: Math.max(0, dist - pR - cR),
+              forceShow: edge.inHighlightedPath,
+            };
           }
-          const radialScale = Math.max(
-            0.2,
-            Number(this.edgeLengthScale) / 50,
-          );
           const offset =
             componentCount > 1
-              ? (sourceComponent - (componentCount - 1) / 2) *
-                LAYOUT_MAX_RADIUS *
-                2.2 *
-                radialScale
+              ? (sourceComponent - (componentCount - 1) / 2) * radialSpacing
               : 0;
           const centreX = LAYOUT_CENTER_X + offset;
           const centreY = LAYOUT_CENTER_Y;
-          const parentRadius = Math.hypot(
-            parentPoint[0] - centreX,
-            parentPoint[1] - centreY,
-          );
-          const childRadius = Math.hypot(
-            childPoint[0] - centreX,
-            childPoint[1] - centreY,
-          );
-          const midRadius = (parentRadius + childRadius) / 2;
-          // Root edges start at the centre; their label follows the child.
-          const angle =
-            parentRadius < 1e-6
-              ? Math.atan2(childPoint[1] - centreY, childPoint[0] - centreX)
-              : Math.atan2(parentPoint[1] - centreY, parentPoint[0] - centreX);
-          const x = centreX + midRadius * Math.cos(angle);
-          const y = centreY + midRadius * Math.sin(angle);
-          return `translate(${x}, ${y - 8})`;
-        })
-        .attr("opacity", (edge) => {
-          if (edge.searchDimmed) {
-            return 0.1;
+          const parentRadius = Math.hypot(parentPoint[0] - centreX, parentPoint[1] - centreY);
+          const childRadius = Math.hypot(childPoint[0] - centreX, childPoint[1] - centreY);
+          const innerPad = parentRadius < 1e-4 ? pR : 4;
+          const gapPx = Math.max(0, childRadius - parentRadius - innerPad - cR);
+          const midRadius = parentRadius + innerPad + gapPx * 0.5;
+          const angle = Math.atan2(childPoint[1] - centreY, childPoint[0] - centreX);
+          const ux = Math.cos(angle);
+          const uy = Math.sin(angle);
+          let nx = -uy;
+          let ny = ux;
+          if (ny > 0.35) {
+            nx = -nx;
+            ny = -ny;
           }
-          if (edge.legendDimmed) {
-            return 0.08;
-          }
+          return {
+            edge,
+            x: centreX + midRadius * ux + nx * 6,
+            y: centreY + midRadius * uy + ny * 6,
+            gapPx,
+            forceShow: edge.inHighlightedPath,
+          };
+        });
+
+      this._edgeLabelDomEntries = [];
+      const edgeLabelGroup = graph
+        .append("g")
+        .attr("class", "edge-labels")
+        .style("pointer-events", "none")
+        .selectAll("g")
+        .data(labelItems)
+        .enter()
+        .append("g")
+        .attr("class", "edge-label")
+        .attr("data-gap-px", (item) => item.gapPx.toFixed(1))
+        .attr("data-force-show", (item) => (item.forceShow ? "1" : "0"))
+        .attr("transform", (item) => `translate(${item.x}, ${item.y})`)
+        .attr("opacity", (item) => {
+          if (item.edge.searchDimmed) return 0.1;
+          if (item.edge.legendDimmed) return 0.08;
           return 1;
         })
-        .on("mousemove", (_event, edge) => {
-          setTooltipAccent("#334155");
-          this.showEdgeTooltip(edge, _event);
-        })
-        .on("mouseleave", this.hideTooltip);
+        .each((item, i, nodes) => {
+          this._edgeLabelDomEntries.push({
+            el: nodes[i],
+            gapPx: item.gapPx,
+            forceShow: Boolean(item.forceShow),
+            visible: true,
+          });
+        });
       edgeLabelGroup
         .append("text")
         .attr("x", 0)
-        .attr("y", 2)
-        .attr("font-size", 9)
-        .attr("font-weight", 700)
-        .attr("fill", "none")
-        .attr("stroke", gtheme.labelHalo)
-        .attr("stroke-width", 3.5)
-        .attr("stroke-linejoin", "round")
-        .attr("text-anchor", "middle")
-        .text((edge) => edge.weight);
-      edgeLabelGroup
-        .append("text")
-        .attr("x", 0)
-        .attr("y", 2)
-        .attr("font-size", 9)
+        .attr("y", 3)
+        .attr("font-size", 9.5)
         .attr("font-weight", 600)
         .attr("fill", gtheme.edgeLabel)
+        .attr("stroke", gtheme.labelHalo)
+        .attr("stroke-width", 3.2)
+        .attr("stroke-linejoin", "round")
+        .style("paint-order", "stroke")
         .attr("text-anchor", "middle")
-        .text((edge) => edge.weight);
-      edgeLabelGroup.attr("data-overlap-hidden", (edge) => {
-        // Collision detection is O(edges x nodes); skip it on large graphs
-        // and let the user zoom instead of freezing the redraw.
-        if (finalGraph.nodes.length > 1500) {
-          return "0";
-        }
-        const labelX = edge.midX;
-        const labelY = edge.midY;
-        for (const node of finalGraph.nodes) {
-          const dx = labelX - node.x;
-          const dy = labelY - node.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < node.radius + 12) {
-            return "1";
-          }
-        }
-        return "0";
-      });
-      edgeLabelGroup.style("display", (edge) => {
-        const labelX = edge.midX;
-        const labelY = edge.midY;
-        for (const node of finalGraph.nodes) {
-          const dx = labelX - node.x;
-          const dy = labelY - node.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < node.radius + 12) {
-            return "none";
-          }
-        }
-        if (!this.showEdgeLabels) {
-          return "none";
-        }
-        return null;
-      });
+        .text((item) => item.edge.weight);
     },
     _renderHalos(graph, finalGraph, context) {
-      const { hasSearch, nodeGlowId } = context;
+      const { hasSearch } = context;
       const gtheme = this.graphTheme();
-      const haloGroup = graph.append("g").attr("class", "halos");
+      const haloGroup = graph.append("g").attr("class", "halos").style("pointer-events", "none");
       haloGroup
-        .selectAll("path")
+        .selectAll("circle")
         .data(finalGraph.nodes.filter((node) => node.isRoot || node.isSelected))
         .enter()
-        .append("path")
-        .attr("d", (node) => {
-          const outerR = node.radius + (node.isSelected ? 9 : 7);
-          const innerR = node.radius + (node.isSelected ? 5 : 3);
-          const arc = d3
-            .arc()
-            .innerRadius(innerR)
-            .outerRadius(outerR)
-            .startAngle(0)
-            .endAngle(2 * Math.PI);
-          return arc();
-        })
-        .attr("transform", (node) => `translate(${node.x},${node.y})`)
-        .attr("fill", (node) => {
-          if (node.isSelected) {
-            return "rgba(245, 158, 11, 0.85)";
-          }
-          return gtheme.ring;
-        })
+        .append("circle")
+        .attr("cx", (node) => node.x)
+        .attr("cy", (node) => node.y)
+        .attr("r", (node) => node.radius + (node.isSelected ? 6 : 4.5))
+        .attr("fill", "none")
         .attr("stroke", (node) =>
-          node.isSelected ? "#fbbf24" : gtheme.ringStroke,
+          node.isSelected ? "#f59e0b" : gtheme.ringStroke,
         )
-        .attr("stroke-width", (node) => (node.isSelected ? 1.5 : 0))
-        .attr("stroke-dasharray", (node) => (node.isRoot ? "2 5" : null))
+        .attr("stroke-width", (node) => (node.isSelected ? 2.6 : 1.5))
+        .attr("stroke-dasharray", (node) =>
+          node.isSelected ? null : "3.5 2.5",
+        )
         .attr("opacity", (node) => {
-          if (node.searchDimmed) {
-            return 0.12;
-          }
-          if (node.legendDimmed) {
-            return 0.1;
-          }
-          if (hasSearch) {
-            return node.isSelected ? 0.95 : 0.7;
-          }
-          if (this.correctnessOverlay && !node.sameComponent) {
-            return 0.3;
-          }
-          return node.isSelected ? 0.95 : 0.7;
-        })
-        .attr("filter", (node) => (node.isSelected ? `url(#${nodeGlowId})` : null));
+          if (node.searchDimmed) return 0.12;
+          if (node.legendDimmed) return 0.1;
+          if (hasSearch) return node.isSelected ? 0.95 : 0.72;
+          if (this.correctnessOverlay && !node.sameComponent) return 0.3;
+          return node.isSelected ? 0.95 : 0.72;
+        });
     },
     _renderNodes(graph, finalGraph, context) {
       const {
         hasSearch,
+        hiddenValues,
         nodeGroupClass,
         nodeGroupOpacity,
         nodeContentOpacity,
-        setTooltipAccent,
-        nodeShadowId,
-        nodeGlowId,
         colorMap,
         collapseSet,
       } = context;
-      const nodesGroup = graph.append("g").attr("class", "nodes").attr("filter", `url(#${nodeShadowId})`);
-      const pieNodes = finalGraph.nodes.filter((n) => {
-        if (!this.colorBy) {
-          return false;
-        }
-        const breakdown = n.meta_breakdown?.[this.colorBy];
-        return breakdown && Object.keys(breakdown).length > 1;
-      });
+      const gtheme = this.graphTheme();
+      // Pointer events are handled exclusively by `.node-hit-area` sitting
+      // directly above `.nodes`; disabling pointer-events & SVG filters here
+      // eliminates redundant listeners and offscreen shadow rasterization.
+      const nodesGroup = graph.append("g").attr("class", "nodes").style("pointer-events", "none");
+      const pieNodes = finalGraph.nodes.filter(
+        (n) => Boolean(this.colorBy) && Array.isArray(n.categoryCounts) && n.categoryCounts.length > 1,
+      );
       const pieSet = new Set(pieNodes);
       const circleNodes = finalGraph.nodes.filter((n) => !pieSet.has(n));
-      const createNodeGroups = (selection, baseClass, useSelectedFilter = false) => {
+      const createNodeGroups = (selection, baseClass) => {
         const groups = selection
           .enter()
           .append("g")
           .attr("class", (node) => nodeGroupClass(node, baseClass))
           .attr("transform", (node) => `translate(${node.x},${node.y})`)
           .attr("opacity", nodeGroupOpacity)
-          .style("cursor", "pointer")
-          .attr("data-legend-value", (node) => colorValueForNode(node, this.colorBy))
+          .attr("data-legend-value", (node) => node.legendValues?.[0] || colorValueForNode(node, this.colorBy))
+          .attr("data-legend-values", (node) => (node.legendValues || []).join("\u001f"))
           .attr("data-node-color", (node) => node.color)
           .attr("data-radius", (node) => node.radius)
-          .attr("data-dimmed", (node) => node.legendDimmed || node.searchDimmed ? "1" : "0")
-          .on("mousemove", (_event, node) => {
-            setTooltipAccent(node.color);
-            this.showTooltip(node, _event);
-          })
-          .on("mouseleave", this.hideTooltip)
-          .on("dblclick", (event, node) => {
-            event.stopPropagation();
-            this.toggleNodeCollapse(node.id);
-          });
-        if (useSelectedFilter) {
-          groups.attr("filter", (node) => (node.isSelected ? `url(#${nodeGlowId})` : null));
-        }
+          .attr("data-dimmed", (node) => node.legendDimmed || node.searchDimmed ? "1" : "0");
         groups
           .filter((node) => hasSearch && node.searchMatch && !node.searchDimmed)
           .append("circle")
@@ -3295,131 +3696,236 @@ export default {
       circleNodeGroups
         .each((node, i, elems) => {
           const group = d3.select(elems[i]);
-          const r = node.radius + (node.isSelected ? 2 : 0);
+          const r = node.radius + (node.isSelected ? 1.8 : 0);
           const fillColor = node.color;
-          const strokeFn = (nd) => {
-            if (nd.isSelected) return '#fbbf24';
-            if (this.correctnessOverlay && nd.isRoot) return '#0f172a';
-            return 'rgba(255,255,255,0.7)';
-          };
+          const strokeColor = node.isSelected
+            ? "#f59e0b"
+            : this.correctnessOverlay && node.isRoot
+              ? gtheme.labelTextStrong
+              : gtheme.nodeStroke;
+          const strokeW = node.isSelected
+            ? 2.8
+            : this.correctnessOverlay && node.isRoot
+              ? 2.2
+              : 1.4;
           if (this.shapeBy && node.meta?.[this.shapeBy] !== undefined) {
             const shapeIdx = this.shapeIndexFor(node.meta[this.shapeBy]);
-            group.append('path')
-              .attr('d', nodeShapePath(shapeIdx, r))
-              .attr('fill', fillColor)
-              .attr('stroke', strokeFn)
-              .attr('stroke-width', 1.2);
+            group.append("path")
+              .attr("d", nodeShapePath(shapeIdx, r))
+              .attr("fill", fillColor)
+              .attr("stroke", strokeColor)
+              .attr("stroke-width", strokeW)
+              .attr("opacity", nodeContentOpacity(node));
           } else {
-            group.append('circle')
-              .attr('r', r)
-              .attr('fill', fillColor);
+            group.append("circle")
+              .attr("r", r)
+              .attr("fill", fillColor)
+              .attr("stroke", strokeColor)
+              .attr("stroke-width", strokeW)
+              .attr("opacity", nodeContentOpacity(node));
           }
-        })
-        .attr("stroke", (node) => {
-          if (node.isSelected) {
-            return "#fbbf24";
-          }
-          if (this.correctnessOverlay && node.isRoot) {
-            return "#0f172a";
-          }
-          return "#ffffff";
-        })
-        .attr("stroke-width", (node) => {
-          if (node.isSelected) {
-            return 3.6;
-          }
-          return this.correctnessOverlay && node.isRoot ? 3.2 : 1.5;
-        })
-        .attr("filter", (node) => (node.isSelected ? `url(#${nodeGlowId})` : null))
-        .attr("opacity", nodeContentOpacity)
-        .style("transition", "r 0.15s ease");
-      circleNodeGroups
-        .filter((node) => collapseSet.has(String(node.id)))
-        .append("text")
-        .attr("class", "collapse-badge")
-        .attr("x", (node) => node.radius + 6)
-        .attr("y", 4)
-        .attr("font-size", 13)
-        .attr("font-weight", 700)
-        .attr("fill", "#f59e0b")
-        .text("+");
+        });
       const pieNodeGroups = createNodeGroups(
         nodesGroup.selectAll("g.pie-node").data(pieNodes),
         "pie-node",
-        true,
       );
       pieNodeGroups.each((nodeData, i, elements) => {
-        const breakdown = nodeData.meta_breakdown[this.colorBy];
-        const entries = Object.entries(breakdown).map(([value, count]) => ({
+        const entries = nodeData.categoryCounts.map(([value, count]) => ({
+          key: value,
           value: count,
           color: colorMap.get(value) || "#2563eb",
+          hidden: hiddenValues.has(value),
         }));
-        const pie = d3.pie().value((d) => d.value).sort(null).padAngle(0.02);
-        const arc = d3.arc().innerRadius(0).outerRadius(nodeData.radius + (nodeData.isSelected ? 2 : 0));
-        const slices = d3
-          .select(elements[i])
-          .selectAll("path")
+        const outerR = nodeData.radius + (nodeData.isSelected ? 1.8 : 0);
+        const pie = d3.pie().value((d) => d.value).sort(null).padAngle(0);
+        const arc = d3.arc().innerRadius(0).outerRadius(outerR);
+        const gSel = d3.select(elements[i]);
+        gSel
+          .selectAll("path.pie-slice")
           .data(pie(entries))
           .enter()
           .append("path")
+          .attr("class", "pie-slice")
           .attr("d", arc)
-          .attr("fill", (d) => d.data.color)
-          .attr("stroke", "#ffffff")
-          .attr("stroke-width", 1)
-          .attr("opacity", nodeContentOpacity(nodeData));
-        if (nodeData.isSelected) {
-          slices.attr("stroke", "#fbbf24").attr("stroke-width", 2);
-        }
+          .attr("fill", (d) => (d.data.hidden ? "#94a3b8" : d.data.color))
+          .attr("stroke", gtheme.nodeStroke)
+          .attr("stroke-width", 1.0)
+          .attr("stroke-linejoin", "round")
+          .attr("opacity", (d) =>
+            d.data.hidden ? 0.22 : nodeContentOpacity(nodeData),
+          );
+        // Crisp outer circular rim so multi-slice pies stay razor sharp.
+        gSel
+          .append("circle")
+          .attr("class", "pie-rim")
+          .attr("r", outerR)
+          .attr("fill", "none")
+          .attr(
+            "stroke",
+            nodeData.isSelected
+              ? "#f59e0b"
+              : this.correctnessOverlay && nodeData.isRoot
+                ? gtheme.labelTextStrong
+                : gtheme.nodeStroke,
+          )
+          .attr("stroke-width", nodeData.isSelected ? 2.6 : nodeData.isRoot ? 2.0 : 1.4)
+          .style("pointer-events", "none");
       });
-      pieNodeGroups
-        .filter((node) => collapseSet.has(String(node.id)))
-        .append("text")
-        .attr("class", "collapse-badge")
-        .attr("x", (node) => node.radius + 6)
-        .attr("y", 4)
-        .attr("font-size", 13)
-        .attr("font-weight", 700)
-        .attr("fill", "#f59e0b")
-        .text("+");
+
+      // GrapeTree-style centered isolate count badges inside aggregated hubs
+      const appendCountAndCollapseBadges = (groups) => {
+        if (this.showNodeCounts) {
+          groups
+            .filter((node) => Number(node.member_count || 1) > 1 && node.radius >= 10.5)
+            .append("text")
+            .attr("class", "node-count-badge")
+            .attr("x", 0)
+            .attr("y", 0.5)
+            .attr("dy", "0.32em")
+            .attr("text-anchor", "middle")
+            .attr("font-size", (node) => Math.max(8.5, Math.min(11.5, node.radius * 0.62)))
+            .attr("font-weight", 700)
+            .attr("fill", "#ffffff")
+            .attr("stroke", "rgba(15, 23, 42, 0.78)")
+            .attr("stroke-width", 2.6)
+            .attr("stroke-linejoin", "round")
+            .style("paint-order", "stroke")
+            .text((node) => node.member_count);
+        }
+        groups
+          .filter((node) => collapseSet.has(String(node.id)))
+          .append("text")
+          .attr("class", "collapse-badge")
+          .attr("x", (node) => node.radius + 5)
+          .attr("y", (node) => -node.radius + 4)
+          .attr("font-size", 13)
+          .attr("font-weight", 700)
+          .attr("fill", "#f59e0b")
+          .attr("stroke", gtheme.labelHalo)
+          .attr("stroke-width", 2.8)
+          .style("paint-order", "stroke")
+          .text("+");
+      };
+      appendCountAndCollapseBadges(circleNodeGroups);
+      appendCountAndCollapseBadges(pieNodeGroups);
     },
     _renderLabels(graph, finalGraph, context) {
-      if (!this.showNodeLabels) {
+      this._labelLodItems = [];
+      this._labelLodCircles = finalGraph.nodes.map((node) => ({
+        id: String(node.id),
+        x: node.x,
+        y: node.y,
+        radius: node.radius,
+      }));
+      if (!this.showNodeLabels || this.labelMode === "off") {
         return;
       }
-      const { labelOpacity } = context;
-      const labelText = new Map(
-        finalGraph.nodes.map((node) => [node.id, this.nodeLabelText(node)]),
-      );
+      const { labelOpacity, parentMap, positionsMap, collapseSet } = context;
+      const gtheme = this.graphTheme();
+      const labelData = finalGraph.nodes.map((node) => {
+        const text = String(this.nodeLabelText(node) || "");
+        const parentId = parentMap?.get(node.id);
+        const parentPoint =
+          parentId !== undefined && parentId !== -1 ? positionsMap?.get(parentId) || null : null;
+        const placement = computeNodeLabelPlacement(
+          node,
+          this.layoutMode,
+          parentPoint,
+          Boolean(node.hasChildren),
+        );
+        const emphasized = Boolean(node.isSelected || node.isRoot || (context.hasSearch && node.searchMatch));
+        const fontSize = node.isRoot || node.isSelected ? 12 : 11;
+        const estWidth = Math.max(20, text.length * (fontSize * 0.58) + (emphasized ? 12 : 4));
+        const estHeight = emphasized ? 19 : 15;
+        let priority = Number(node.member_count || 1);
+        if (node.isSelected) priority += 10000;
+        if (context.hasSearch && node.searchMatch) priority += 8000;
+        if (node.isRoot) priority += 5000;
+        if (collapseSet?.has(String(node.id))) priority += 2000;
+        if (node.hasChildren) priority += 200;
+        return {
+          node,
+          idKey: String(node.id),
+          text,
+          x: node.x + placement.dx,
+          y: node.y + placement.dy,
+          textAnchor: placement.textAnchor,
+          emphasized,
+          fontSize,
+          width: estWidth,
+          height: estHeight,
+          priority,
+          alwaysShow: Boolean(node.isSelected || (context.hasSearch && node.searchMatch) || node.isRoot),
+        };
+      });
+
+      this._labelLodItems = labelData.map((d) => ({
+        id: d.idKey,
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+        textAnchor: d.textAnchor,
+        priority: d.priority,
+        alwaysShow: d.alwaysShow,
+      }));
+
+      this._labelDomEntries = [];
       const labelGroup = graph
         .append("g")
         .attr("class", "labels")
+        .style("pointer-events", "none")
         .selectAll("g")
-        .data(finalGraph.nodes)
+        .data(labelData)
         .enter()
         .append("g")
-        .attr("transform", (node) => `translate(${node.x + node.radius + 5}, ${node.y})`)
-        .attr("opacity", labelOpacity);
-      const gtheme = this.graphTheme();
+        .attr("class", (d) => (d.emphasized ? "label-item label-emphasized" : "label-item"))
+        .attr("data-node-id", (d) => d.idKey)
+        .attr("transform", (d) => `translate(${d.x}, ${d.y})`)
+        .attr("opacity", (d) => labelOpacity(d.node))
+        .each((d, i, nodes) => {
+          this._labelDomEntries.push({
+            el: nodes[i],
+            idKey: d.idKey,
+            visible: true,
+          });
+        });
+
+      // Subtle pill backing strictly for root, selected, or search-matched nodes;
+      // clean halo typography on standard nodes eliminates box clutter.
       labelGroup
+        .filter((d) => d.emphasized)
         .append("rect")
-        .attr("x", -3)
-        .attr("y", (node) => (node.isRoot ? -11 : -10))
-        .attr("width", (node) => labelText.get(node.id).length * 7 + 10)
-        .attr("height", (node) => (node.isRoot ? 18 : 16))
-        .attr("rx", 8)
+        .attr("x", (d) =>
+          d.textAnchor === "end"
+            ? -(d.width - 4)
+            : d.textAnchor === "middle"
+              ? -d.width / 2
+              : -5,
+        )
+        .attr("y", -12.5)
+        .attr("width", (d) => d.width)
+        .attr("height", 18)
+        .attr("rx", 6)
         .attr("fill", gtheme.labelBg)
-        .attr("stroke", gtheme.labelStroke)
-        .attr("stroke-width", 0.7);
+        .attr("stroke", (d) => (d.node.isSelected ? "#f59e0b" : gtheme.labelStroke))
+        .attr("stroke-width", (d) => (d.node.isSelected ? 1.2 : 0.8));
+
       labelGroup
         .append("text")
-        .attr("x", 2)
-        .attr("y", 4)
-        .attr("font-size", (node) => (node.isRoot ? 12.8 : 12))
-        .attr("fill", (node) =>
-          node.isRoot ? gtheme.labelTextStrong : gtheme.labelText,
+        .attr("x", 0)
+        .attr("y", 0)
+        .attr("text-anchor", (d) => d.textAnchor)
+        .attr("font-size", (d) => d.fontSize)
+        .attr("fill", (d) =>
+          d.emphasized ? gtheme.labelTextStrong : gtheme.labelText,
         )
-        .attr("font-weight", (node) => (node.isRoot ? 700 : 500))
-        .text((node) => labelText.get(node.id));
+        .attr("font-weight", (d) => (d.emphasized ? 700 : 500))
+        .attr("stroke", (d) => (d.emphasized ? "none" : gtheme.labelHalo))
+        .attr("stroke-width", (d) => (d.emphasized ? 0 : 3.4))
+        .attr("stroke-linejoin", "round")
+        .style("paint-order", "stroke")
+        .text((d) => d.text);
     },
     _renderHitAreas(graph, finalGraph, context) {
       const { setTooltipAccent } = context;
@@ -3477,6 +3983,7 @@ export default {
             .drag()
             .on("start", (event) => {
               event.sourceEvent.stopPropagation();
+              this._setInteracting(true);
             })
             .on("drag", (event, node) => {
               event.sourceEvent.stopPropagation();
@@ -3491,7 +3998,7 @@ export default {
                   ...this.nodePositionOverrides,
                   [node.id]: [localPoint.x, localPoint.y],
                 };
-                this.redrawFromLastData();
+                this.scheduleRedraw();
                 return;
               }
               const oldX = this.nodePositionOverrides[node.id]?.[0] ?? node.x;
@@ -3514,6 +4021,9 @@ export default {
               }
               this.nodePositionOverrides = overrides;
               this.scheduleRedraw();
+            })
+            .on("end", () => {
+              this._setInteracting(false);
             }),
         );
     },
@@ -3551,6 +4061,7 @@ export default {
       );
       this._drawScaleBar(svg);
       this._applyLegendHover();
+      this._applySemanticZoomLOD();
       if (!this.hasFittedCamera) {
         this.hasFittedCamera = true;
         this.$nextTick(() => {
@@ -3634,6 +4145,7 @@ export default {
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
       this.inspectedItem = null;
+      this.pinnedInspection = false;
       this.timelineField = "";
       this.timelineValue = 0;
       this.hiddenNonTreeEdges = 0;
@@ -3671,6 +4183,8 @@ export default {
           metadataTsv: this.metadataText,
           includeMissing: this.includeMissing,
           aggregateProfiles: this.aggregateProfiles,
+          method: this.mstMethod,
+          clusterThreshold: this.clusterThreshold,
           signal: this._buildAbort.signal,
         });
         if (this.buildJob.requestId !== reqId) return;
@@ -3681,18 +4195,35 @@ export default {
         if (this.edgeLengthModeAuto) {
           this.edgeLengthMode = this._autoEdgeLengthMode(data);
         }
-        if ((data.nodes || []).length > 1500) {
-          // Thousands of SVG text labels are unreadable and slow; keep the
-          // graph responsive and let the user opt back in.
+        const nodeCount = (data.nodes || []).length;
+        if (nodeCount > 1500) {
           if (this.showNodeLabels || this.showEdgeLabels) {
             this._autoLabelsDisabled = true;
           }
           this.showNodeLabels = false;
+          this.labelMode = "off";
           this.showEdgeLabels = false;
-        } else if (this._autoLabelsDisabled) {
-          this.showNodeLabels = true;
-          this.showEdgeLabels = true;
-          this._autoLabelsDisabled = false;
+        } else if (nodeCount > 400) {
+          if (this.showEdgeLabels) {
+            this._autoEdgeLabelsDisabled = true;
+          }
+          this.showEdgeLabels = false;
+          if (this._autoLabelsDisabled) {
+            this.showNodeLabels = true;
+            this.labelMode = "auto";
+            this._autoLabelsDisabled = false;
+          }
+        } else {
+          if (this._autoLabelsDisabled) {
+            this.showNodeLabels = true;
+            this.labelMode = "auto";
+            this.showEdgeLabels = true;
+            this._autoLabelsDisabled = false;
+            this._autoEdgeLabelsDisabled = false;
+          } else if (this._autoEdgeLabelsDisabled) {
+            this.showEdgeLabels = true;
+            this._autoEdgeLabelsDisabled = false;
+          }
         }
         this.clusterSummary = data.cluster_summary || [];
         this.heatmapLocusQuery = "";
@@ -3849,6 +4380,7 @@ export default {
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
       this.inspectedItem = null;
+      this.pinnedInspection = false;
       this.manualRootId = null;
       this.nodePositionOverrides = {};
       this.timelineField = "";
@@ -3916,81 +4448,114 @@ export default {
         this.setStatus("error", msg);
       }
     },
+    _scheduleZoomSettle() {
+      if (this._zoomSettleTimer) {
+        clearTimeout(this._zoomSettleTimer);
+      }
+      this._zoomSettleTimer = setTimeout(() => {
+        this._zoomSettleTimer = null;
+        if (!this.dragging) {
+          this._setInteracting(false);
+        }
+        this.view.scale = this._cam.scale;
+        this.view.tx = this._cam.tx;
+        this.view.ty = this._cam.ty;
+        const svg = this.$refs.svg;
+        if (svg) {
+          this._drawScaleBar(svg);
+        }
+        this._applySemanticZoomLOD();
+      }, 120);
+    },
     handleWheel(event) {
       event.preventDefault();
       if (!this.graphGroup) {
         return;
       }
+      if (this.tooltip.visible) {
+        this.tooltip.visible = false;
+      }
+      this._setInteracting(true);
       const point = this.eventClientPoint(event);
-      const svgPoint = point ? this.clientPointToSvg(point) : null;
-      const multiplier = event.deltaY < 0 ? 1.1 : 0.9;
-      const oldScale = this.view.scale;
-      const newScale = Math.min(6, Math.max(0.25, oldScale * multiplier));
+      const svgPoint = point ? this.clientPointToSvg(point, true) : null;
+      const multiplier = event.deltaY < 0 ? 1.12 : 0.89;
+      const oldScale = this._cam.scale || this.view.scale || 1;
+      const newScale = Math.min(8, Math.max(0.15, oldScale * multiplier));
       if (svgPoint && newScale !== oldScale) {
         const scaleRatio = newScale / oldScale;
-        this.view.tx = svgPoint.x - (svgPoint.x - this.view.tx) * scaleRatio;
-        this.view.ty = svgPoint.y - (svgPoint.y - this.view.ty) * scaleRatio;
+        this._cam.tx = svgPoint.x - (svgPoint.x - this._cam.tx) * scaleRatio;
+        this._cam.ty = svgPoint.y - (svgPoint.y - this._cam.ty) * scaleRatio;
       }
-      this.view.scale = newScale;
-      this.applyViewTransform();
+      this._cam.scale = newScale;
+      if (!this._zoomRaf) {
+        this._zoomRaf = requestAnimationFrame(() => {
+          this._zoomRaf = null;
+          this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
+        });
+      }
+      this._scheduleZoomSettle();
     },
     zoomIn() {
-      const oldScale = this.view.scale;
-      const newScale = Math.min(6, oldScale * 1.2);
+      const oldScale = this._cam.scale || this.view.scale || 1;
+      const newScale = Math.min(8, oldScale * 1.25);
       if (newScale === oldScale) return;
       const cx = 700, cy = 450;
       const ratio = newScale / oldScale;
-      this.view.tx = cx - (cx - this.view.tx) * ratio;
-      this.view.ty = cy - (cy - this.view.ty) * ratio;
+      this.view.tx = cx - (cx - this._cam.tx) * ratio;
+      this.view.ty = cy - (cy - this._cam.ty) * ratio;
       this.view.scale = newScale;
       this.applyViewTransform();
     },
     zoomOut() {
-      const oldScale = this.view.scale;
-      const newScale = Math.max(0.25, oldScale * 0.8);
+      const oldScale = this._cam.scale || this.view.scale || 1;
+      const newScale = Math.max(0.15, oldScale * 0.8);
       if (newScale === oldScale) return;
       const cx = 700, cy = 450;
       const ratio = newScale / oldScale;
-      this.view.tx = cx - (cx - this.view.tx) * ratio;
-      this.view.ty = cy - (cy - this.view.ty) * ratio;
+      this.view.tx = cx - (cx - this._cam.tx) * ratio;
+      this.view.ty = cy - (cy - this._cam.ty) * ratio;
       this.view.scale = newScale;
       this.applyViewTransform();
     },
     onMouseDown(event) {
       const point = this.eventClientPoint(event);
-      const svgPoint = point ? this.clientPointToSvg(point) : null;
+      // Refresh inverse CTM once at gesture start so mousemove never flushes layout.
+      const svgPoint = point ? this.clientPointToSvg(point, false) : null;
       if (!svgPoint) {
         return;
       }
       const start = {
         x: svgPoint.x,
         y: svgPoint.y,
-        tx: this.view.tx,
-        ty: this.view.ty,
+        tx: this._cam.tx,
+        ty: this._cam.ty,
       };
       this._gesture = beginPanGesture(start);
       this.dragging = true;
       this.dragStart = start;
       this.$refs.canvas?.classList.add("dragging");
-      this.hideTooltip();
+      this._setInteracting(true);
+      if (this.tooltip.visible) {
+        this.tooltip.visible = false;
+      }
     },
     onMouseMove(event) {
       if (this._gesture?.kind !== "pan" || !this.dragStart) {
         return;
       }
       const point = this.eventClientPoint(event);
-      const svgPoint = point ? this.clientPointToSvg(point) : null;
+      const svgPoint = point ? this.clientPointToSvg(point, true) : null;
       if (!svgPoint) {
         return;
       }
-      const dx = svgPoint.x - this.dragStart.x;
-      const dy = svgPoint.y - this.dragStart.y;
-      this.view.tx = this.dragStart.tx + dx;
-      this.view.ty = this.dragStart.ty + dy;
+      this._cam.tx = this.dragStart.tx + (svgPoint.x - this.dragStart.x);
+      this._cam.ty = this.dragStart.ty + (svgPoint.y - this.dragStart.y);
       if (!this._dragRaf) {
         this._dragRaf = requestAnimationFrame(() => {
-          this.applyViewTransform();
           this._dragRaf = null;
+          // Pure SVG transform mutation: zero Vue reactivity, zero scale-bar
+          // DOM churn, and zero LOD recalculation during pan!
+          this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
         });
       }
     },
@@ -4005,10 +4570,15 @@ export default {
         cancelAnimationFrame(this._dragRaf);
         this._dragRaf = null;
       }
-      this.applyViewTransform();
+      this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
+      this.view.tx = this._cam.tx;
+      this.view.ty = this._cam.ty;
       const canvas = this.$refs.canvas;
       if (canvas) {
         canvas.classList.remove("dragging");
+      }
+      if (!this._zoomSettleTimer) {
+        this._setInteracting(false);
       }
     },
     onTouchStart(event) {
@@ -4016,14 +4586,17 @@ export default {
       if (event.touches.length === 1) {
         event.preventDefault();
         const point = this.eventClientPoint(event);
-        const svgPoint = point ? this.clientPointToSvg(point) : null;
+        const svgPoint = point ? this.clientPointToSvg(point, false) : null;
         if (!svgPoint) return;
-        const start = { x: svgPoint.x, y: svgPoint.y, tx: this.view.tx, ty: this.view.ty };
+        const start = { x: svgPoint.x, y: svgPoint.y, tx: this._cam.tx, ty: this._cam.ty };
         this._gesture = beginPanGesture(start);
         this.dragging = true;
         this.dragStart = start;
         this.$refs.canvas?.classList.add("dragging");
-        this.hideTooltip();
+        this._setInteracting(true);
+        if (this.tooltip.visible) {
+          this.tooltip.visible = false;
+        }
       } else if (event.touches.length === 2) {
         event.preventDefault();
         if (this._dragRaf) {
@@ -4032,12 +4605,13 @@ export default {
         }
         this.dragging = false;
         this.dragStart = null;
+        this._setInteracting(true);
         const t0 = event.touches[0], t1 = event.touches[1];
         this._gesture = beginPinchGesture({
           dist: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY),
-          scale: this.view.scale,
-          tx: this.view.tx,
-          ty: this.view.ty,
+          scale: this._cam.scale,
+          tx: this._cam.tx,
+          ty: this._cam.ty,
           cx: (t0.clientX + t1.clientX) / 2,
           cy: (t0.clientY + t1.clientY) / 2,
         });
@@ -4047,14 +4621,14 @@ export default {
       if (event.touches.length === 1 && this._gesture?.kind === "pan" && this.dragStart) {
         event.preventDefault();
         const point = this.eventClientPoint(event);
-        const svgPoint = point ? this.clientPointToSvg(point) : null;
+        const svgPoint = point ? this.clientPointToSvg(point, true) : null;
         if (!svgPoint) return;
-        this.view.tx = this.dragStart.tx + (svgPoint.x - this.dragStart.x);
-        this.view.ty = this.dragStart.ty + (svgPoint.y - this.dragStart.y);
+        this._cam.tx = this.dragStart.tx + (svgPoint.x - this.dragStart.x);
+        this._cam.ty = this.dragStart.ty + (svgPoint.y - this.dragStart.y);
         if (!this._dragRaf) {
           this._dragRaf = requestAnimationFrame(() => {
-            this.applyViewTransform();
             this._dragRaf = null;
+            this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
           });
         }
       } else if (event.touches.length === 2 && this._gesture?.kind === "pinch") {
@@ -4063,15 +4637,21 @@ export default {
         const t0 = event.touches[0], t1 = event.touches[1];
         const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
         const ratio = dist / (pinch.dist || 1);
-        const newScale = Math.min(6, Math.max(0.25, pinch.scale * ratio));
-        const svgPoint = this.clientPointToSvg({ x: pinch.cx, y: pinch.cy });
+        const newScale = Math.min(8, Math.max(0.15, pinch.scale * ratio));
+        const svgPoint = this.clientPointToSvg({ x: pinch.cx, y: pinch.cy }, true);
         if (svgPoint) {
           const scaleRatio = newScale / pinch.scale;
-          this.view.tx = svgPoint.x - (svgPoint.x - pinch.tx) * scaleRatio;
-          this.view.ty = svgPoint.y - (svgPoint.y - pinch.ty) * scaleRatio;
+          this._cam.tx = svgPoint.x - (svgPoint.x - pinch.tx) * scaleRatio;
+          this._cam.ty = svgPoint.y - (svgPoint.y - pinch.ty) * scaleRatio;
         }
-        this.view.scale = newScale;
-        this.applyViewTransform();
+        this._cam.scale = newScale;
+        if (!this._zoomRaf) {
+          this._zoomRaf = requestAnimationFrame(() => {
+            this._zoomRaf = null;
+            this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
+          });
+        }
+        this._scheduleZoomSettle();
       }
     },
     onTouchEnd(event) {
@@ -4088,9 +4668,15 @@ export default {
           this._dragRaf = null;
         }
         if (wasActive) {
-          this.applyViewTransform();
+          this._writeTransformImmediate(this._cam.tx, this._cam.ty, this._cam.scale);
+          this.view.tx = this._cam.tx;
+          this.view.ty = this._cam.ty;
+          this.view.scale = this._cam.scale;
         }
         this.$refs.canvas?.classList.remove("dragging");
+        if (!this._zoomSettleTimer) {
+          this._setInteracting(false);
+        }
       }
     },
     _downloadBlob(filename, blob) {
@@ -4319,35 +4905,6 @@ export default {
         <h1>{{ title }}</h1>
         <p class="topbar-subtitle">MST workspace</p>
       </div>
-      <button
-        class="theme-toggle"
-        :aria-label="`Theme: ${theme}`"
-        :title="`Theme: ${theme} (click to cycle)`"
-        type="button"
-        @click="cycleTheme"
-      >
-        <svg v-if="theme === 'light'" viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
-          <path d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4.95 2.05a1 1 0 010 1.41l-.7.7a1 1 0 11-1.42-1.4l.71-.71a1 1 0 011.41 0zM18 10a1 1 0 01-1 1h-1a1 1 0 110-2h1a1 1 0 011 1zm-3.05 4.95a1 1 0 01-1.41 0l-.71-.7a1 1 0 111.42-1.42l.7.71a1 1 0 010 1.41zM10 16a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zm-4.95-1.05a1 1 0 010 1.41 1 1 0 01-1.41 0l-.71-.7a1 1 0 111.42-1.42l.7.71zM2 10a1 1 0 011-1h1a1 1 0 110 2H3a1 1 0 01-1-1zm1.05-5.66a1 1 0 011.41 0l.71.71A1 1 0 013.75 6.34l-.7-.7a1 1 0 010-1.3zM10 6a4 4 0 100 8 4 4 0 000-8z"/>
-        </svg>
-        <svg v-else-if="theme === 'dark'" viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
-          <path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"/>
-        </svg>
-        <svg v-else viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
-          <path d="M10 2a8 8 0 100 16 8 8 0 000-16zm1 2.07A6 6 0 0111 15.93V4.07z"/>
-        </svg>
-      </button>
-      <button
-        class="theme-toggle"
-        :aria-label="isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'"
-        :title="isFullscreen ? 'Exit fullscreen (Esc)' : 'Enter fullscreen'"
-        type="button"
-        @click="toggleFullscreen"
-      >
-        <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
-          <path v-if="!isFullscreen" d="M3 3h5v2H5v3H3V3zm9 0h5v5h-2V5h-3V3zM3 12h2v3h3v2H3v-5zm12 3v-3h2v5h-5v-2h3z"/>
-          <path v-else d="M7 3v4H3V5h2V3h2zm6 0h2v2h2v2h-4V3zM3 13h4v4H5v-2H3v-2zm12 0h2v2h-2v2h-2v-4h2z"/>
-        </svg>
-      </button>
       <nav v-if="hasAnyResult" class="view-tabs" aria-label="Analysis view switcher">
         <button
           v-for="tab in viewTabs"
@@ -4465,7 +5022,38 @@ export default {
           <span>{{ tab.label }}</span>
         </button>
       </nav>
-      <span class="status-pill" :class="statusKindClass">{{ statusMessage }}</span>
+      <div class="topbar-actions">
+        <span class="status-pill" :class="statusKindClass">{{ statusMessage }}</span>
+        <button
+          class="theme-toggle"
+          :aria-label="`Theme: ${theme}`"
+          :title="`Theme: ${theme} (click to cycle)`"
+          type="button"
+          @click="cycleTheme"
+        >
+          <svg v-if="theme === 'light'" viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
+            <path d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4.95 2.05a1 1 0 010 1.41l-.7.7a1 1 0 11-1.42-1.4l.71-.71a1 1 0 011.41 0zM18 10a1 1 0 01-1 1h-1a1 1 0 110-2h1a1 1 0 011 1zm-3.05 4.95a1 1 0 01-1.41 0l-.71-.7a1 1 0 111.42-1.42l.7.71a1 1 0 010 1.41zM10 16a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zm-4.95-1.05a1 1 0 010 1.41 1 1 0 01-1.41 0l-.71-.7a1 1 0 111.42-1.42l.7.71zM2 10a1 1 0 011-1h1a1 1 0 110 2H3a1 1 0 01-1-1zm1.05-5.66a1 1 0 011.41 0l.71.71A1 1 0 013.75 6.34l-.7-.7a1 1 0 010-1.3zM10 6a4 4 0 100 8 4 4 0 000-8z"/>
+          </svg>
+          <svg v-else-if="theme === 'dark'" viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
+            <path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"/>
+          </svg>
+          <svg v-else viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
+            <path d="M10 2a8 8 0 100 16 8 8 0 000-16zm1 2.07A6 6 0 0111 15.93V4.07z"/>
+          </svg>
+        </button>
+        <button
+          class="theme-toggle"
+          :aria-label="isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'"
+          :title="isFullscreen ? 'Exit fullscreen (Esc)' : 'Enter fullscreen'"
+          type="button"
+          @click="toggleFullscreen"
+        >
+          <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16" aria-hidden="true">
+            <path v-if="!isFullscreen" d="M3 3h5v2H5v3H3V3zm9 0h5v5h-2V5h-3V3zM3 12h2v3h3v2H3v-5zm12 3v-3h2v5h-5v-2h3z"/>
+            <path v-else d="M7 3v4H3V5h2V3h2zm6 0h2v2h2v2h-4V3zM3 13h4v4H5v-2H3v-2zm12 0h2v2h-2v2h-2v-4h2z"/>
+          </svg>
+        </button>
+      </div>
     </header>
 
     <main class="layout" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
@@ -4535,25 +5123,69 @@ export default {
             </div>
           </details>
 
-          <button
-            v-if="hasProfileInput || hasAnyResult"
-            class="btn btn-secondary btn-chip reset-session"
-            @click="resetSession"
-          >
-            Start over
-          </button>
+          <div class="button-row action-row-tight">
+            <button
+              class="btn btn-secondary btn-chip"
+              type="button"
+              :disabled="isBuilding"
+              @click="loadDemoDataset"
+            >
+              Load demo cgMLST
+            </button>
+            <button
+              v-if="hasProfileInput || hasAnyResult"
+              class="btn btn-secondary btn-chip reset-session"
+              type="button"
+              @click="resetSession"
+            >
+              Start over
+            </button>
+          </div>
         </section>
 
         <section class="workflow-section">
           <p class="section-title">2. Build analysis</p>
+          <div class="build-params-grid">
+            <div>
+              <label class="field-label" for="mst-method">MST algorithm</label>
+              <select id="mst-method" v-model="mstMethod">
+                <option value="grapetree_classic">GrapeTree Classic</option>
+                <option value="grapetree_v2">GrapeTree MSTreeV2</option>
+                <option value="edmonds">Edmonds (Directed)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cluster-threshold">Cluster ≤</label>
+              <input
+                id="cluster-threshold"
+                type="number"
+                min="0"
+                step="1"
+                v-model.number="clusterThreshold"
+              />
+            </div>
+          </div>
           <div class="button-stack">
-            <button class="btn btn-primary btn-full" :disabled="isBuilding" @click="buildMst">
+            <button
+              class="btn btn-primary btn-full"
+              :disabled="isBuilding || !hasProfileInput"
+              :title="hasProfileInput ? 'Build minimum spanning tree' : 'Load or paste a profile TSV first'"
+              @click="buildMst"
+            >
               {{ isBuilding ? 'Building...' : 'Build MST' }}
             </button>
-            <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="buildDistanceMatrix">
+            <button
+              class="btn btn-secondary btn-full"
+              :disabled="isBuilding || !hasProfileInput"
+              @click="buildDistanceMatrix"
+            >
               Build distance matrix
             </button>
-            <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="buildAlleleHeatmap">
+            <button
+              class="btn btn-secondary btn-full"
+              :disabled="isBuilding || !hasProfileInput"
+              @click="buildAlleleHeatmap"
+            >
               Build allele heatmap
             </button>
           </div>
@@ -4688,13 +5320,25 @@ export default {
                   {{ field }}
                 </option>
               </select>
+              <template v-if="analysisView === 'graph'">
+                <label class="field-label" for="label-mode">Label density</label>
+                <select id="label-mode" v-model="labelMode" @change="setLabelMode(labelMode)">
+                  <option value="auto">Auto (de-cluttered)</option>
+                  <option value="all">Show all labels</option>
+                  <option value="off">Hidden</option>
+                </select>
+              </template>
               <label class="switch">
                 <input
                   type="checkbox"
                   v-model="showNodeLabels"
-                  @change="redrawFromLastData"
+                  @change="onShowNodeLabelsToggle"
                 />
                 Show node labels
+              </label>
+              <label v-if="analysisView === 'graph'" class="switch">
+                <input type="checkbox" v-model="showNodeCounts" @change="redrawFromLastData" />
+                Show isolate counts inside hubs
               </label>
               <label class="switch">
                 <input type="checkbox" v-model="scaleNodeSize" @change="redrawFromLastData" />
@@ -4872,6 +5516,10 @@ export default {
                   <input type="checkbox" v-model="showEdgeLabels" @change="toggleEdgeLabels" />
                   Show edge weights
                 </label>
+                <label v-if="isDirectedMethod" class="switch">
+                  <input type="checkbox" v-model="showDirectedArrows" @change="redrawFromLastData" />
+                  Show directed parent→child arrows
+                </label>
               </template>
 
               <p v-if="hiddenNonTreeEdges" class="tip compact-tip">
@@ -4902,7 +5550,7 @@ export default {
                   <input
                     type="checkbox"
                     v-model="aggregateNodes"
-                    @change="redrawFromLastData"
+                    @change="nodePositionOverrides = {}; redrawFromLastData()"
                   />
                   Collapse identical profiles after rendering
                 </label>
@@ -4915,11 +5563,11 @@ export default {
           <summary>Compare selected ({{ multiSelectedNodeIds.length }})</summary>
           <div class="foldout-body compare-panel">
             <div class="compare-node-list">
-              <span v-for="n in selectedNodesForCompare()" :key="n.id" class="compare-chip">
+              <span v-for="n in comparedSelectedNodes" :key="n.id" class="compare-chip">
                 {{ n.label }}
               </span>
             </div>
-            <table v-if="comparePairsDistance().length" class="compare-table">
+            <table v-if="comparedPairDistances.length" class="compare-table">
               <thead>
                 <tr>
                   <th>Sample A</th>
@@ -4929,7 +5577,7 @@ export default {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(pair, i) in comparePairsDistance()" :key="i">
+                <tr v-for="(pair, i) in comparedPairDistances" :key="i">
                   <td>{{ pair.a }}</td>
                   <td>{{ pair.b }}</td>
                   <td class="compare-dist">{{ pair.weight }}</td>
@@ -5150,27 +5798,23 @@ export default {
           </button>
         </div>
         </div>
-        <div v-if="analysisView === 'graph' && timelineFieldOptions().length" class="timeline-bar">
-          <select v-model="timelineField" class="timeline-select" aria-label="Timeline field">
-            <option value="">No timeline</option>
-            <option v-for="f in timelineFieldOptions()" :key="f" :value="f">{{ f }}</option>
-          </select>
-          <template v-if="timelineField">
-            <button class="timeline-btn" @click="toggleTimelinePlay" :aria-label="timelinePlaying ? 'Pause' : 'Play'">
-              {{ timelinePlaying ? '⏸' : '▶' }}
-            </button>
-            <input
-              type="range"
-              class="timeline-slider"
-              min="0"
-              :max="timelineMaxValue()"
-              v-model.number="timelineValue"
-              @input="redrawFromLastData()"
-              :aria-label="`Timeline: ${timelineField}`"
-            />
-            <span class="timeline-value">{{ timelineValue || 'all' }}</span>
-            <button class="timeline-btn" @click="resetTimeline" aria-label="Reset timeline">↺</button>
-          </template>
+        <div v-if="analysisView === 'graph' && timelineField" class="timeline-bar">
+          <span class="timeline-label">Timeline · {{ timelineField }}</span>
+          <button class="timeline-btn" type="button" @click="toggleTimelinePlay" :aria-label="timelinePlaying ? 'Pause' : 'Play'">
+            {{ timelinePlaying ? '⏸' : '▶' }}
+          </button>
+          <input
+            type="range"
+            class="timeline-slider"
+            min="0"
+            :max="timelineMax"
+            v-model.number="timelineValue"
+            @input="redrawFromLastData()"
+            :aria-label="`Timeline: ${timelineField}`"
+          />
+          <span class="timeline-value">{{ timelineValue || 'All' }}</span>
+          <button class="timeline-btn" type="button" @click="resetTimeline" aria-label="Reset timeline" title="Show all years">↺</button>
+          <button class="timeline-btn" type="button" @click="timelineField = ''" aria-label="Close timeline" title="Close timeline">✕</button>
         </div>
         <div v-if="analysisView === 'graph'" ref="canvas" class="canvas" role="region" aria-label="Graph viewport — drag to pan, scroll to zoom, click to inspect, shift-click to recolor, right-click to hide">
           <div v-if="isBuilding" class="loading-overlay">
@@ -5179,6 +5823,195 @@ export default {
           </div>
           <template v-if="hasGraphData">
             <svg ref="svg" id="graph" viewBox="0 0 1400 900" role="img" aria-label="Minimum spanning tree graph"></svg>
+
+            <!-- Floating Top-Left MST Canvas Controls -->
+            <div class="canvas-hud-top" @mousedown.stop @wheel.stop>
+              <div class="hud-segmented" role="group" aria-label="Layout mode">
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: layoutMode === 'grapetree' }"
+                  @click="setLayoutMode('grapetree')"
+                >GrapeTree</button>
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: layoutMode === 'radial' }"
+                  @click="setLayoutMode('radial')"
+                >Radial</button>
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: layoutMode === 'tree' }"
+                  @click="setLayoutMode('tree')"
+                >Tree</button>
+              </div>
+
+              <div class="hud-segmented" role="group" aria-label="Branch length scale">
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: edgeLengthMode === 'linear' }"
+                  @click="setEdgeLengthMode('linear')"
+                >Linear</button>
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: edgeLengthMode === 'log' }"
+                  @click="setEdgeLengthMode('log')"
+                >Log</button>
+                <button
+                  type="button"
+                  class="hud-seg-btn"
+                  :class="{ active: edgeLengthMode === 'sqrt' }"
+                  @click="setEdgeLengthMode('sqrt')"
+                >Sqrt</button>
+              </div>
+
+              <div class="hud-pills">
+                <button
+                  type="button"
+                  class="hud-pill"
+                  :class="{ active: showNodeLabels && labelMode !== 'off' }"
+                  :title="`Node labels: ${labelMode} (click to cycle Auto / All / Off)`"
+                  @click="setLabelMode(labelMode === 'auto' ? 'all' : labelMode === 'all' ? 'off' : 'auto')"
+                >
+                  Labels: {{ labelMode === 'auto' ? 'Auto' : labelMode === 'all' ? 'All' : 'Off' }}
+                </button>
+                <button
+                  type="button"
+                  class="hud-pill"
+                  :class="{ active: showEdgeLabels }"
+                  @click="showEdgeLabels = !showEdgeLabels; toggleEdgeLabels()"
+                >
+                  Weights
+                </button>
+                <button
+                  type="button"
+                  class="hud-pill"
+                  :class="{ active: showNodeCounts }"
+                  title="Show isolate counts inside aggregated nodes"
+                  @click="toggleShowNodeCounts"
+                >
+                  Counts
+                </button>
+                <button
+                  v-if="isDirectedMethod"
+                  type="button"
+                  class="hud-pill"
+                  :class="{ active: showDirectedArrows }"
+                  title="Show directed MST arrows"
+                  @click="toggleDirectedArrows"
+                >
+                  Arrows
+                </button>
+                <select
+                  v-if="timelineFields.length && !timelineField"
+                  v-model="timelineField"
+                  class="hud-select"
+                  aria-label="Timeline field"
+                  title="Animate by temporal metadata field"
+                >
+                  <option value="">Timeline…</option>
+                  <option v-for="f in timelineFields" :key="f" :value="f">{{ f }}</option>
+                </select>
+              </div>
+
+              <div v-if="activeCanvasBadges.length" class="hud-active-filters">
+                <button
+                  v-for="badge in activeCanvasBadges"
+                  :key="badge.key"
+                  type="button"
+                  class="hud-filter-chip"
+                  @click="badge.clear()"
+                >
+                  <span>{{ badge.label }}</span>
+                  <span aria-hidden="true">✕</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Floating Top-Right Pinned Node Inspector Card -->
+            <aside
+              v-if="pinnedNode"
+              class="canvas-inspector"
+              aria-label="Selected node details"
+              @mousedown.stop
+              @wheel.stop
+            >
+              <div class="inspector-head">
+                <div class="inspector-title-group">
+                  <span class="inspector-swatch" :style="{ background: pinnedNode.color }"></span>
+                  <div>
+                    <div class="inspector-title">{{ pinnedNode.label }}</div>
+                    <div class="inspector-badges">
+                      <span class="inspector-badge">{{ pinnedNode.member_count || 1 }} isolate{{ (pinnedNode.member_count || 1) > 1 ? 's' : '' }}</span>
+                      <span v-if="pinnedNode.cluster_id !== undefined && pinnedNode.cluster_id !== -1" class="inspector-badge">Cluster {{ pinnedNode.cluster_id }}</span>
+                      <span v-if="pinnedNode.isRoot" class="inspector-badge inspector-badge-root">Root</span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="inspector-close"
+                  aria-label="Close inspector"
+                  @click="closeInspector"
+                >✕</button>
+              </div>
+
+              <div v-if="pinnedNodeBreakdown.length > 1" class="inspector-breakdown">
+                <div class="inspector-sublabel">{{ colorBy }} composition</div>
+                <div class="inspector-bar">
+                  <span
+                    v-for="seg in pinnedNodeBreakdown"
+                    :key="seg.value"
+                    class="inspector-bar-seg"
+                    :style="{ width: `${seg.pct}%`, background: seg.color }"
+                    :title="`${seg.value}: ${seg.count} (${seg.pct}%)`"
+                  ></span>
+                </div>
+                <div class="inspector-breakdown-list">
+                  <span v-for="seg in pinnedNodeBreakdown" :key="seg.value" class="inspector-cat-pill">
+                    <span class="dot" :style="{ background: seg.color }"></span>
+                    {{ seg.value }} <strong>{{ seg.count }}</strong>
+                  </span>
+                </div>
+              </div>
+
+              <div v-if="pinnedNodeMetaEntries.length" class="inspector-meta">
+                <div v-for="[k, v] in pinnedNodeMetaEntries" :key="k" class="inspector-meta-row">
+                  <span class="inspector-meta-key">{{ k }}</span>
+                  <span class="inspector-meta-val">{{ v }}</span>
+                </div>
+              </div>
+
+              <div class="inspector-actions">
+                <button type="button" class="hud-pill" @click="setManualRoot(pinnedNode.id)">Set root</button>
+                <button type="button" class="hud-pill" @click="toggleNodeCollapse(pinnedNode.id)">
+                  {{ collapsedNodes[String(pinnedNode.id)] ? 'Expand' : 'Collapse' }}
+                </button>
+                <button type="button" class="hud-pill" @click="focusInspectedComponent">
+                  {{ viewFilterMode === 'component' ? 'Show all' : 'Focus clade' }}
+                </button>
+                <button type="button" class="hud-pill" @click="openNodeColorPicker(pinnedNode.id, pinnedNode.color)">Recolor</button>
+                <button type="button" class="hud-pill" @click="hideNode(pinnedNode.id); closeInspector()">Hide</button>
+              </div>
+            </aside>
+
+            <!-- Floating Bottom-Right Camera & Quick Export Controls -->
+            <div class="canvas-hud-bottom" @mousedown.stop @wheel.stop>
+              <div class="hud-segmented" role="group" aria-label="Zoom controls">
+                <button type="button" class="hud-seg-btn hud-icon-btn" aria-label="Zoom out" title="Zoom out (-)" @click="zoomOut">−</button>
+                <button ref="zoomReadout" type="button" class="hud-seg-btn hud-zoom-readout" title="Fit graph to view (F)" @click="fitView">{{ zoomPercent }}%</button>
+                <button type="button" class="hud-seg-btn hud-icon-btn" aria-label="Zoom in" title="Zoom in (+)" @click="zoomIn">+</button>
+                <button type="button" class="hud-seg-btn" title="Fit to screen (F)" @click="fitView">Fit</button>
+              </div>
+              <div class="hud-segmented" role="group" aria-label="Quick export">
+                <button type="button" class="hud-seg-btn" title="Export SVG" @click="exportSvg">SVG</button>
+                <button type="button" class="hud-seg-btn" title="Export high-DPI PNG" @click="exportPng()">PNG</button>
+              </div>
+            </div>
+
             <div
               class="tooltip"
               :class="{ show: tooltip.visible }"
@@ -5195,6 +6028,7 @@ export default {
             @build-distance-matrix="buildDistanceMatrix"
             @build-allele-heatmap="buildAlleleHeatmap"
             @compare-results="openCompareWorkflow"
+            @load-demo="loadDemoDataset"
           />
         </div>
         <template v-else-if="analysisView === 'matrix'">

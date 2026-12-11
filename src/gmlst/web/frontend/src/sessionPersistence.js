@@ -22,6 +22,10 @@ export function parseSessionState(payload) {
     metadataText: inputs.metadata_tsv || "",
     includeMissing: Boolean(options.include_missing),
     aggregateProfiles: options.aggregate_profiles !== false,
+    mstMethod: options.mst_method || "grapetree_classic",
+    clusterThreshold: Number.isFinite(Number(options.cluster_threshold))
+      ? Math.max(0, Math.floor(Number(options.cluster_threshold)))
+      : 1,
     layoutMode: options.layout_mode || "grapetree",
     edgeLengthMode: options.edge_length_mode || "linear",
     edgeLengthScale: Number(options.edge_length_scale ?? 50) || 50,
@@ -36,6 +40,9 @@ export function parseSessionState(payload) {
     tableSelectionOnly: Boolean(options.table_selection_only),
     nodeScale: Number(options.node_scale ?? 1) || 1,
     showNodeLabels: options.show_node_labels !== false,
+    labelMode: options.label_mode || (options.show_node_labels === false ? "off" : "auto"),
+    showNodeCounts: options.show_node_counts !== false,
+    showDirectedArrows: Boolean(options.show_directed_arrows),
     nodeLabelField: options.node_label_field || "",
     shapeBy: options.shape_by || "",
     edgeLengthModeAuto: options.edge_length_mode_auto !== false,

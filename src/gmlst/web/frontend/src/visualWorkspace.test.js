@@ -31,8 +31,20 @@ test("URL view state round-trips shareable options and rejects invalid values", 
     aggregateProfiles: false,
   });
 
-  const invalid = parseViewStateParams("?layout=bogus&theme=neon&node_scale=99");
+  const invalid = parseViewStateParams("?layout=bogus&theme=neon&node_scale=99&method=bogus&label_mode=bogus");
   assert.deepEqual(invalid, {});
+
+  const extraQuery = serializeViewStateParams({
+    nodeScale: 1,
+    edgeLengthScale: 50,
+    mstMethod: "grapetree_v2",
+    labelMode: "all",
+  });
+  assert.deepEqual(parseViewStateParams(`?${extraQuery}`), {
+    mstMethod: "grapetree_v2",
+    labelMode: "all",
+    showNodeLabels: true,
+  });
 });
 
 test("resolveRestoredView falls back to graph when restored tab has no artifact", () => {

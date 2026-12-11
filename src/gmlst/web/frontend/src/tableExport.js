@@ -207,6 +207,10 @@ export function buildSessionJsonPayload(state) {
       analysis_view: state.analysisView,
       include_missing: state.includeMissing,
       aggregate_profiles: state.aggregateProfiles,
+      mst_method: state.mstMethod || "grapetree_classic",
+      cluster_threshold: Number.isFinite(Number(state.clusterThreshold))
+        ? Number(state.clusterThreshold)
+        : 1,
       overlap_relief: state.overlapRelief,
       layout_mode: state.layoutMode,
       edge_length_mode: state.edgeLengthMode,
@@ -239,6 +243,9 @@ export function buildSessionJsonPayload(state) {
       custom_node_colors: state._customNodeColors ?? state.customNodeColors,
       node_scale: state.nodeScale,
       show_node_labels: state.showNodeLabels,
+      label_mode: state.labelMode || "auto",
+      show_node_counts: state.showNodeCounts !== false,
+      show_directed_arrows: Boolean(state.showDirectedArrows),
       node_label_field: state.nodeLabelField,
       shape_by: state.shapeBy,
       edge_length_mode_auto: state.edgeLengthModeAuto,

@@ -41,13 +41,28 @@ async function postJson(endpoint, payload, signal) {
  * @param {object} params
  * @returns {Promise<object>}
  */
-export async function fetchMst({ tsv, metadataTsv, includeMissing, aggregateProfiles, signal }) {
-  return postJson("/api/mst", {
+export async function fetchMst({
+  tsv,
+  metadataTsv,
+  includeMissing,
+  aggregateProfiles,
+  method,
+  clusterThreshold,
+  signal,
+}) {
+  const payload = {
     tsv,
     metadata_tsv: metadataTsv,
     include_missing: includeMissing,
     aggregate_profiles: aggregateProfiles,
-  }, signal);
+  };
+  if (method) {
+    payload.method = method;
+  }
+  if (Number.isFinite(Number(clusterThreshold)) && Number(clusterThreshold) >= 0) {
+    payload.cluster_threshold = Math.floor(Number(clusterThreshold));
+  }
+  return postJson("/api/mst", payload, signal);
 }
 
 /**

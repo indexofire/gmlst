@@ -209,10 +209,60 @@ export function aggregateGraph(nodes, edges) {
   const aggNodes = [];
   for (const members of groupByKey.values()) {
     const first = members[0];
+    const totalCount = members.reduce(
+      (sum, member) => sum + Math.max(1, Number(member.member_count || 1)),
+      0,
+    );
+    const mergedMembers = [];
+    const mergedMetaValues = new Map();
+    const mergedBreakdown = {};
+
+    for (const member of members) {
+      const mCount = Math.max(1, Number(member.member_count || 1));
+      if (Array.isArray(member.members) && member.members.length) {
+        mergedMembers.push(...member.members);
+      } else if (member.label) {
+        mergedMembers.push(member.label);
+      }
+
+      const breakdown = member.meta_breakdown;
+      if (breakdown && typeof breakdown === "object" && Object.keys(breakdown).length > 0) {
+        for (const [field, counts] of Object.entries(breakdown)) {
+          if (!counts || typeof counts !== "object") continue;
+          if (!mergedBreakdown[field]) mergedBreakdown[field] = {};
+          if (!mergedMetaValues.has(field)) mergedMetaValues.set(field, []);
+          const seenVals = mergedMetaValues.get(field);
+          for (const [val, cnt] of Object.entries(counts)) {
+            if (!val || !(Number(cnt) > 0)) continue;
+            mergedBreakdown[field][val] = (mergedBreakdown[field][val] || 0) + Number(cnt);
+            if (!seenVals.includes(val)) seenVals.push(val);
+          }
+        }
+      } else if (member.meta && typeof member.meta === "object") {
+        for (const [field, rawVal] of Object.entries(member.meta)) {
+          const val = String(rawVal ?? "").trim();
+          if (!val) continue;
+          if (!mergedBreakdown[field]) mergedBreakdown[field] = {};
+          if (!mergedMetaValues.has(field)) mergedMetaValues.set(field, []);
+          const seenVals = mergedMetaValues.get(field);
+          mergedBreakdown[field][val] = (mergedBreakdown[field][val] || 0) + mCount;
+          if (!seenVals.includes(val)) seenVals.push(val);
+        }
+      }
+    }
+
+    const mergedMeta = { ...(first.meta || {}) };
+    for (const [field, values] of mergedMetaValues.entries()) {
+      if (values.length) {
+        mergedMeta[field] = values.join(" | ");
+      }
+    }
+
+    const baseLabel = String(first.label || "").replace(/\s*\(\+\d+\)$/, "");
     const label =
-      members.length === 1
+      totalCount === 1
         ? first.label
-        : `${first.label} (+${members.length - 1})`;
+        : `${baseLabel} (+${totalCount - 1})`;
     // Keep the representative id and carry its fields (cluster_id, meta,
     // profile_key, ...). Renumbering to 0..n-1 broke cluster filters and
     // every dataset-keyed override (colours, hide, table selection).
@@ -220,8 +270,10 @@ export function aggregateGraph(nodes, edges) {
       ...first,
       id: first.id,
       label,
-      meta: first.meta || {},
-      member_count: members.length,
+      meta: mergedMeta,
+      meta_breakdown: Object.keys(mergedBreakdown).length ? mergedBreakdown : first.meta_breakdown,
+      members: mergedMembers.length ? mergedMembers : first.members,
+      member_count: totalCount,
     };
     aggNodes.push(aggNode);
     for (const member of members) {
@@ -428,10 +480,22 @@ export function nodeShapePath(index, radius) {
  */
 export function autoNodeScale(nodeCount) {
   const count = Math.max(0, Number(nodeCount) || 0);
-  if (count <= 400) {
-    return 1;
+  if (count <= 25) {
+    return 0.92;
   }
-  return Math.max(0.55, Math.sqrt(400 / count));
+  if (count <= 80) {
+    return 0.84;
+  }
+  if (count <= 250) {
+    return 0.74;
+  }
+  if (count <= 600) {
+    return 0.62;
+  }
+  if (count <= 1500) {
+    return 0.50;
+  }
+  return 0.40;
 }
 
 export function nodeRadius(node, scaleNodeSize) {
@@ -443,24 +507,86 @@ export function nodeRadius(node, scaleNodeSize) {
 }
 
 /**
+ * Extract atomic `[categoryValue, sampleCount]` pairs for a node's color field.
+ *
+ * Aggregated profile nodes store joined display strings in `node.meta[field]`
+ * (e.g. `"East | North | South"`) alongside exact per-category counts in
+ * `node.meta_breakdown[field]`. Reading `meta_breakdown` first ensures color
+ * maps, legends, and pie slices operate strictly on true atomic categories.
+ *
+ * @param {object} node
+ * @param {string} colorField
+ * @returns {Array<[string, number]>}
+ */
+export function nodeCategoryCounts(node, colorField) {
+  if (!colorField || !node) {
+    return [];
+  }
+  const fallbackCount = Math.max(1, Number(node.member_count || 1));
+  if (colorField === "cluster_id") {
+    const cid = node.cluster_id;
+    if (cid === undefined || cid === null || String(cid) === "-1" || String(cid) === "") {
+      return [];
+    }
+    return [[String(cid), fallbackCount]];
+  }
+  const breakdown = node.meta_breakdown?.[colorField];
+  if (breakdown && typeof breakdown === "object") {
+    const entries = Object.entries(breakdown)
+      .filter(([key, count]) => String(key).trim() !== "" && Number(count) > 0)
+      .map(([key, count]) => [String(key).trim(), Number(count)])
+      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])));
+    if (entries.length > 0) {
+      return entries;
+    }
+  }
+  const raw = node.meta?.[colorField];
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  const text = String(raw).trim();
+  if (!text) {
+    return [];
+  }
+  if (text.includes(" | ")) {
+    const parts = text
+      .split(" | ")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length > 1) {
+      const share = fallbackCount / parts.length;
+      return parts.map((part) => [part, share]);
+    }
+  }
+  return [[text, fallbackCount]];
+}
+
+/**
  * Build the inline style object for a legend item chip.
+ *
+ * Uses theme CSS custom properties and `color-mix` so chips stay legible in
+ * both light and dark modes and work with hex or `hcl(...)` fallback colors.
  *
  * @param {object} item
  * @param {object} hiddenLegendValues
  * @returns {object}
  */
 export function legendItemStyle(item, hiddenLegendValues) {
-  const isHidden = hiddenLegendValues[item.value];
+  const isHidden = Boolean(hiddenLegendValues?.[item.value]);
   return {
-    background: isHidden ? "#e2e8f0" : `${item.color}18`,
-    borderColor: isHidden ? "#cbd5e1" : `${item.color}66`,
-    color: isHidden ? "#94a3b8" : "#1f2937",
+    background: isHidden
+      ? "var(--surface-2)"
+      : `color-mix(in srgb, ${item.color} 15%, var(--surface))`,
+    borderColor: isHidden
+      ? "var(--border)"
+      : `color-mix(in srgb, ${item.color} 50%, var(--border-strong))`,
+    color: isHidden ? "var(--text-3)" : "var(--text-1)",
     cursor: "pointer",
   };
 }
 
 /**
- * Map categorical field values to colors.
+ * Map categorical field values to colors, ordered by total isolate count.
  *
  * @param {Array<object>} nodes
  * @param {string} colorField
@@ -474,9 +600,8 @@ export function colorMapFor(nodes, colorField, schemeName) {
   const activePalette = COLOR_SCHEMES[schemeName] || PALETTE;
   const counts = new Map();
   for (const node of nodes) {
-    const value = colorField === "cluster_id" ? String(node.cluster_id) : node.meta?.[colorField];
-    if (value) {
-      counts.set(value, (counts.get(value) || 0) + 1);
+    for (const [value, count] of nodeCategoryCounts(node, colorField)) {
+      counts.set(value, (counts.get(value) || 0) + count);
     }
   }
   const values = Array.from(counts.entries())
@@ -499,6 +624,496 @@ export function colorMapFor(nodes, colorField, schemeName) {
     }
   });
   return mapping;
+}
+
+/**
+ * Compute effective branch weight for layout geometry.
+ *
+ * When `longBranchMode === "shorten"` and `weight > longBranchThreshold`,
+ * excess weight above the threshold is compressed logarithmically so distant
+ * outliers pull closer while preserving monotonic branch ordering.
+ *
+ * @param {number} weight
+ * @param {string} longBranchMode
+ * @param {number} longBranchThreshold
+ * @returns {number}
+ */
+export function effectiveBranchWeight(weight, longBranchMode, longBranchThreshold) {
+  const w = Math.max(0, Number(weight) || 0);
+  const threshold = Number(longBranchThreshold) || 0;
+  if (longBranchMode === "shorten" && threshold > 0 && w > threshold) {
+    return threshold + Math.log2(1 + (w - threshold)) * 1.5;
+  }
+  return w;
+}
+
+/**
+ * Compute outward, branch-avoiding label placement relative to a node center.
+ *
+ * @param {object} node - `{ x, y, radius, isRoot }`
+ * @param {string} layoutMode - `"grapetree" | "radial" | "tree"`
+ * @param {[number, number]|null} parentPoint
+ * @param {boolean} [hasChildren=false]
+ * @returns {{ dx: number, dy: number, textAnchor: "start"|"end"|"middle" }}
+ */
+export function computeNodeLabelPlacement(
+  node,
+  layoutMode,
+  parentPoint,
+  hasChildren = false,
+) {
+  const r = Number(node.radius) || 8;
+  if (layoutMode === "tree") {
+    if (hasChildren) {
+      return {
+        dx: -(r + 6),
+        dy: -(r + 3),
+        textAnchor: "end",
+      };
+    }
+    return {
+      dx: r + 7,
+      dy: 4,
+      textAnchor: "start",
+    };
+  }
+
+  let angle = -Math.PI / 4;
+  if (parentPoint && Array.isArray(parentPoint)) {
+    const vx = node.x - parentPoint[0];
+    const vy = node.y - parentPoint[1];
+    if (Math.hypot(vx, vy) > 1e-3) {
+      angle = Math.atan2(vy, vx);
+    }
+  } else if (layoutMode === "radial") {
+    const vx = node.x - LAYOUT_CENTER_X;
+    const vy = node.y - LAYOUT_CENTER_Y;
+    if (Math.hypot(vx, vy) > 1e-3) {
+      angle = Math.atan2(vy, vx);
+    }
+  }
+
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const pad = r + 7;
+
+  // Internal hubs / chain nodes in grapetree & radial have children continuing
+  // outward along `angle`, so offset their labels cleanly perpendicular to the
+  // incoming branch (preferring above the line) to avoid sitting on child edges.
+  if (hasChildren && !node.isRoot) {
+    let nx = -sin;
+    let ny = cos;
+    if (ny > 0.25) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const offset = r + 9;
+    return {
+      dx: nx * offset,
+      dy: ny * offset + 3,
+      textAnchor: Math.abs(nx) < 0.35 ? "middle" : nx < 0 ? "end" : "start",
+    };
+  }
+
+  if (Math.abs(cos) < 0.25) {
+    return {
+      dx: cos * pad,
+      dy: sin >= 0 ? pad + 8 : -(pad + 2),
+      textAnchor: "middle",
+    };
+  }
+  if (cos < 0) {
+    return {
+      dx: cos * pad - 2,
+      dy: sin * pad + 3.5,
+      textAnchor: "end",
+    };
+  }
+  return {
+    dx: cos * pad + 2,
+    dy: sin * pad + 3.5,
+    textAnchor: "start",
+  };
+}
+
+/**
+ * Priority-sorted screen-space label collision filter for semantic zoom LOD.
+ *
+ * @param {Array<{ id: number|string, x: number, y: number, width: number, height: number, textAnchor: string, priority: number, alwaysShow?: boolean }>} items
+ * @param {Array<{ id: number|string, x: number, y: number, radius: number }>} circles
+ * @param {number} scale
+ * @param {"auto"|"all"|"off"} [mode="auto"]
+ * @returns {Set<number|string>}
+ */
+export function selectVisibleLabels(items, circles, scale, mode = "auto") {
+  const visible = new Set();
+  if (!Array.isArray(items) || items.length === 0 || mode === "off") {
+    return visible;
+  }
+  if (mode === "all") {
+    for (const item of items) {
+      visible.add(item.id);
+    }
+    return visible;
+  }
+
+  const s = Math.max(0.05, Number(scale) || 1);
+  const sorted = [...items].sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  const margin = 3;
+  const CELL = 64;
+  const cellKey = (gx, gy) => `${gx},${gy}`;
+
+  const toScreenRect = (item) => {
+    const sx = item.x * s;
+    const sy = item.y * s;
+    const w = item.width;
+    const h = item.height;
+    let left = sx;
+    if (item.textAnchor === "end") {
+      left = sx - w;
+    } else if (item.textAnchor === "middle") {
+      left = sx - w / 2;
+    }
+    return {
+      left: left - margin,
+      right: left + w + margin,
+      top: sy - h * 0.78 - margin,
+      bottom: sy + h * 0.28 + margin,
+    };
+  };
+
+  const overlapsRect = (a, b) =>
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+  // Uniform 2D spatial hash grid for node circles (O(1) average lookup)
+  const circleGrid = new Map();
+  if (Array.isArray(circles)) {
+    for (let i = 0; i < circles.length; i += 1) {
+      const c = circles[i];
+      const cx = c.x * s;
+      const cy = c.y * s;
+      const r = Math.max(2, c.radius * s - 1);
+      const entry = { id: c.id, cx, cy, r, r2: r * r };
+      const x0 = Math.floor((cx - r) / CELL);
+      const x1 = Math.floor((cx + r) / CELL);
+      const y0 = Math.floor((cy - r) / CELL);
+      const y1 = Math.floor((cy + r) / CELL);
+      for (let gx = x0; gx <= x1; gx += 1) {
+        for (let gy = y0; gy <= y1; gy += 1) {
+          const key = cellKey(gx, gy);
+          let bucket = circleGrid.get(key);
+          if (!bucket) {
+            bucket = [];
+            circleGrid.set(key, bucket);
+          }
+          bucket.push(entry);
+        }
+      }
+    }
+  }
+
+  // Uniform 2D spatial hash grid for accepted label rectangles
+  const rectGrid = new Map();
+  const insertRect = (rect) => {
+    const x0 = Math.floor(rect.left / CELL);
+    const x1 = Math.floor(rect.right / CELL);
+    const y0 = Math.floor(rect.top / CELL);
+    const y1 = Math.floor(rect.bottom / CELL);
+    for (let gx = x0; gx <= x1; gx += 1) {
+      for (let gy = y0; gy <= y1; gy += 1) {
+        const key = cellKey(gx, gy);
+        let bucket = rectGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          rectGrid.set(key, bucket);
+        }
+        bucket.push(rect);
+      }
+    }
+  };
+
+  for (let idx = 0; idx < sorted.length; idx += 1) {
+    const item = sorted[idx];
+    const rect = toScreenRect(item);
+    if (item.alwaysShow) {
+      visible.add(item.id);
+      insertRect(rect);
+      continue;
+    }
+
+    const x0 = Math.floor(rect.left / CELL);
+    const x1 = Math.floor(rect.right / CELL);
+    const y0 = Math.floor(rect.top / CELL);
+    const y1 = Math.floor(rect.bottom / CELL);
+
+    let blocked = false;
+    rectLoop: for (let gx = x0; gx <= x1; gx += 1) {
+      for (let gy = y0; gy <= y1; gy += 1) {
+        const bucket = rectGrid.get(cellKey(gx, gy));
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k += 1) {
+          if (overlapsRect(rect, bucket[k])) {
+            blocked = true;
+            break rectLoop;
+          }
+        }
+      }
+    }
+
+    if (!blocked && circleGrid.size > 0) {
+      const innerLeft = rect.left + margin;
+      const innerRight = rect.right - margin;
+      const innerTop = rect.top + margin;
+      const innerBottom = rect.bottom - margin;
+      circleLoop: for (let gx = x0; gx <= x1; gx += 1) {
+        for (let gy = y0; gy <= y1; gy += 1) {
+          const bucket = circleGrid.get(cellKey(gx, gy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k += 1) {
+            const c = bucket[k];
+            if (c.id === item.id) continue;
+            const closestX = Math.max(innerLeft, Math.min(c.cx, innerRight));
+            const closestY = Math.max(innerTop, Math.min(c.cy, innerBottom));
+            const dx = c.cx - closestX;
+            const dy = c.cy - closestY;
+            if (dx * dx + dy * dy < c.r2) {
+              blocked = true;
+              break circleLoop;
+            }
+          }
+        }
+      }
+    }
+
+    if (!blocked) {
+      visible.add(item.id);
+      insertRect(rect);
+    }
+  }
+
+  return visible;
+}
+
+/**
+ * Strictly planar, convex-cone GrapeTree layout for spanning trees & forests.
+ *
+ * Planarity guarantee:
+ *  - Every non-root node is assigned a strictly convex angular cone of span
+ *    `<= 0.92 * Math.PI < Math.PI`.
+ *  - Every internal node partitions its cone into strictly contiguous,
+ *    pairwise-disjoint sub-cones (zero inflation, zero overlap) and steps
+ *    each child along its sub-cone's center ray.
+ *  - Because convex cones are closed under positive vector addition, every
+ *    descendant edge of a subtree stays strictly inside its own disjoint cone,
+ *    making edge crossings mathematically impossible for any tree topology or
+ *    branch-length distribution.
+ *  - Disconnected components are packed via measured bounding boxes so
+ *    separate trees never overlap.
+ *
+ * @param {object} params
+ * @param {Array<number|string>} params.componentRoots
+ * @param {Map<number|string, Array<number|string>>} params.children
+ * @param {Map<number|string, number>} params.linkWeightByChild
+ * @param {(weight: number) => number} params.gapOf
+ * @param {Map<number|string, number>} params.nodeRadiusById
+ * @returns {Map<number|string, [number, number]>}
+ */
+export function computeGrapeTreePositions({
+  componentRoots,
+  children,
+  linkWeightByChild,
+  gapOf,
+  nodeRadiusById,
+}) {
+  const leafCount = new Map();
+  for (const rootId of componentRoots) {
+    const stack = [[rootId, false]];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const [nodeId, expanded] = frame;
+      const kids = children.get(nodeId) || [];
+      if (!expanded && kids.length > 0) {
+        frame[1] = true;
+        for (let i = 0; i < kids.length; i += 1) {
+          stack.push([kids[i], false]);
+        }
+        continue;
+      }
+      let leaves = 0;
+      for (let i = 0; i < kids.length; i += 1) {
+        leaves += leafCount.get(kids[i]) || 1;
+      }
+      leafCount.set(nodeId, leaves || 1);
+      stack.pop();
+    }
+  }
+
+  const interleaveKids = (kids) => {
+    if (kids.length <= 2) return kids;
+    const sorted = [...kids].sort(
+      (a, b) => (leafCount.get(b) || 1) - (leafCount.get(a) || 1),
+    );
+    const arranged = new Array(sorted.length);
+    let left = 0;
+    let right = sorted.length - 1;
+    let toggle = true;
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (toggle) {
+        arranged[left++] = sorted[i];
+      } else {
+        arranged[right--] = sorted[i];
+      }
+      toggle = !toggle;
+    }
+    return arranged;
+  };
+
+  const MAX_CONVEX_HALF = Math.PI * 0.46; // 165.6° < 180° => strictly convex cone
+
+  const layoutComponent = (rootId) => {
+    const localPos = new Map();
+    localPos.set(rootId, [0, 0]);
+    const pending = [[rootId, 0, 0, -Math.PI, Math.PI, true]];
+
+    while (pending.length > 0) {
+      const [parentId, px, py, startAngle, endAngle, isRoot] = pending.pop();
+      const rawKids = children.get(parentId) || [];
+      if (rawKids.length === 0) {
+        continue;
+      }
+      const kids = isRoot ? interleaveKids(rawKids) : rawKids;
+      const parentR = nodeRadiusById.get(parentId) ?? 10;
+      const exponent = isRoot ? 0.9 : 0.94;
+      const weights = kids.map((kidId) => Math.pow(leafCount.get(kidId) || 1, exponent));
+      const totalWeight = weights.reduce((sum, w) => sum + w, 0) || 1;
+      const span = endAngle - startAngle;
+
+      let cursor = startAngle;
+      for (let i = 0; i < kids.length; i += 1) {
+        const kidId = kids[i];
+        const share = weights[i] / totalWeight;
+        const subStart = cursor;
+        const subEnd = i === kids.length - 1 ? endAngle : cursor + span * share;
+        cursor = subEnd;
+
+        const theta = (subStart + subEnd) / 2;
+        const halfSpan = (subEnd - subStart) / 2;
+        const childR = nodeRadiusById.get(kidId) ?? 8;
+        const rawGap = gapOf(linkWeightByChild.get(kidId) || 0);
+        const baseDist = parentR + childR + Math.max(6, rawGap);
+
+        // Optional gentle ray-only clearance when >= 3 siblings share a tight
+        // hub wedge. Stepping strictly along ray `theta` inside `(subStart,
+        // subEnd)` preserves 100% convex-cone planarity with zero crossings.
+        let dist = baseDist;
+        if (kids.length >= 3 && halfSpan < Math.PI / 2) {
+          const sinHalf = Math.sin(halfSpan);
+          if (sinHalf > 1e-4 && baseDist * sinHalf < childR + 1.5) {
+            const needed = (childR + 1.5) / Math.max(0.12, sinHalf);
+            dist = Math.min(baseDist * 1.45, Math.max(baseDist, needed));
+          }
+        }
+
+        const cx = px + Math.cos(theta) * dist;
+        const cy = py + Math.sin(theta) * dist;
+        localPos.set(kidId, [cx, cy]);
+
+        // Clamp every non-root child's outgoing interval strictly inside
+        // `[subStart, subEnd]` AND strictly narrower than 180° so every
+        // subtree lives in a convex cone.
+        const childStart = Math.max(subStart, theta - MAX_CONVEX_HALF);
+        const childEnd = Math.min(subEnd, theta + MAX_CONVEX_HALF);
+        pending.push([kidId, cx, cy, childStart, childEnd, false]);
+      }
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const [id, [x, y]] of localPos.entries()) {
+      const r = nodeRadiusById.get(id) ?? 8;
+      if (x - r < minX) minX = x - r;
+      if (x + r > maxX) maxX = x + r;
+      if (y - r < minY) minY = y - r;
+      if (y + r > maxY) maxY = y + r;
+    }
+    if (!Number.isFinite(minX)) {
+      minX = maxX = minY = maxY = 0;
+    }
+    return { localPos, minX, maxX, minY, maxY };
+  };
+
+  const components = componentRoots.map(layoutComponent);
+  const positions = new Map();
+  if (components.length === 1) {
+    const comp = components[0];
+    for (const [id, [x, y]] of comp.localPos.entries()) {
+      positions.set(id, [LAYOUT_CENTER_X + x, LAYOUT_CENTER_Y + y]);
+    }
+    return positions;
+  }
+
+  const gapBetween = 140;
+  const totalWidth =
+    components.reduce((sum, c) => sum + (c.maxX - c.minX), 0) +
+    gapBetween * Math.max(0, components.length - 1);
+  let cursorX = LAYOUT_CENTER_X - totalWidth / 2;
+
+  for (const comp of components) {
+    const offsetX = cursorX - comp.minX;
+    const offsetY = LAYOUT_CENTER_Y - (comp.minY + comp.maxY) / 2;
+    for (const [id, [x, y]] of comp.localPos.entries()) {
+      positions.set(id, [x + offsetX, y + offsetY]);
+    }
+    cursorX += comp.maxX - comp.minX + gapBetween;
+  }
+
+  return positions;
+}
+
+/**
+ * Count proper edge-segment crossings in a 2D drawing (excluding edges that
+ * share an endpoint). Useful for verifying tree planarity in tests.
+ *
+ * @param {Map<number|string, [number, number]>} positions
+ * @param {Array<{ source: number|string, target: number|string }>} edges
+ * @returns {number}
+ */
+export function countProperEdgeCrossings(positions, edges) {
+  const segments = [];
+  for (const edge of edges) {
+    const a = positions.get(edge.source);
+    const b = positions.get(edge.target);
+    if (!a || !b) continue;
+    segments.push({ source: edge.source, target: edge.target, a, b });
+  }
+  const orient = (p, q, r) =>
+    (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const eps = 1e-7;
+  let crossings = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const s1 = segments[i];
+    for (let j = i + 1; j < segments.length; j += 1) {
+      const s2 = segments[j];
+      if (
+        s1.source === s2.source ||
+        s1.source === s2.target ||
+        s1.target === s2.source ||
+        s1.target === s2.target
+      ) {
+        continue;
+      }
+      const o1 = orient(s1.a, s1.b, s2.a);
+      const o2 = orient(s1.a, s1.b, s2.b);
+      const o3 = orient(s2.a, s2.b, s1.a);
+      const o4 = orient(s2.a, s2.b, s1.b);
+      if (o1 * o2 < -eps && o3 * o4 < -eps) {
+        crossings += 1;
+      }
+    }
+  }
+  return crossings;
 }
 
 /**
@@ -642,18 +1257,40 @@ export function greedyRadialLayout(nodes, edges, rootId, depthMap) {
 export function correctBranchLengths(nodes, edges, positions, depthMap) {
   const parentMap = new Map();
   const kids = new Map(nodes.map((node) => [node.id, []]));
+  const adjacency = new Map(nodes.map((node) => [node.id, []]));
 
   for (const edge of edges) {
-    if (depthMap.get(edge.source) < depthMap.get(edge.target)) {
-      parentMap.set(edge.target, { id: edge.source, weight: edge.weight });
-      kids.get(edge.source)?.push(edge.target);
-    } else if (depthMap.get(edge.target) < depthMap.get(edge.source)) {
-      parentMap.set(edge.source, { id: edge.target, weight: edge.weight });
-      kids.get(edge.target)?.push(edge.source);
-    }
+    adjacency.get(edge.source)?.push({ id: edge.target, weight: edge.weight });
+    adjacency.get(edge.target)?.push({ id: edge.source, weight: edge.weight });
   }
 
-  const roots = nodes.filter((node) => !parentMap.has(node.id));
+  // BFS from lowest-depth node per component so zero-weight edges (equal depth)
+  // are preserved instead of silently dropped.
+  const sortedNodes = [...nodes].sort(
+    (a, b) => (depthMap.get(a.id) ?? 0) - (depthMap.get(b.id) ?? 0),
+  );
+  const visitedInit = new Set();
+  const roots = [];
+  for (const node of sortedNodes) {
+    if (visitedInit.has(node.id)) {
+      continue;
+    }
+    roots.push(node);
+    visitedInit.add(node.id);
+    const queue = [node.id];
+    while (queue.length) {
+      const current = queue.shift();
+      for (const next of adjacency.get(current) || []) {
+        if (visitedInit.has(next.id)) {
+          continue;
+        }
+        visitedInit.add(next.id);
+        parentMap.set(next.id, { id: current, weight: next.weight });
+        kids.get(current)?.push(next.id);
+        queue.push(next.id);
+      }
+    }
+  }
   if (!roots.length) {
     return positions;
   }

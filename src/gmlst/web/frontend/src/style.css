@@ -34,7 +34,7 @@
 
 body {
   margin: 0;
-  font-family: "IBM Plex Sans", "Avenir Next", "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
   color: var(--text);
   background: linear-gradient(180deg, var(--bg) 0%, var(--bg) 100%);
 }
@@ -60,10 +60,18 @@ body {
   padding: 10px 16px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-start;
+  gap: 16px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-2);
+}
+
+.topbar-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .topbar-brand {
@@ -207,24 +215,31 @@ body {
 
 .sidebar-toggle {
   position: absolute;
-  right: -13px;
-  top: 18px;
+  right: 10px;
+  top: 12px;
   z-index: 5;
-  width: 26px;
-  height: 34px;
-  border: 1px solid var(--text-3);
-  border-radius: 8px;
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 18px;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 7px;
+  background: var(--sidebar-surface);
+  color: var(--sidebar-text);
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.sidebar.collapsed .sidebar-toggle {
+  right: 14px;
 }
 
 .sidebar-toggle:hover {
-  background: var(--surface);
-  color: var(--text-1);
+  background: var(--sidebar-border);
+  color: #ffffff;
 }
 
 .workflow-section {
@@ -241,22 +256,35 @@ body {
 
 .workflow-step {
   border-radius: 10px;
-  padding: 9px 11px;
-  border-left: 0;
-  background: var(--sidebar-surface);
-  color: var(--sidebar-text);
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
   font-size: 12px;
   font-weight: 700;
 }
 
 .workflow-step.is-active {
-  background: var(--sidebar-accent);
-  color: var(--sidebar-text);
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
 }
 
 .workflow-step.is-muted {
-  background: var(--sidebar-surface);
-  color: var(--text-dimmed);
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text-3);
+}
+
+.build-params-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 82px;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.build-params-grid .field-label {
+  margin-top: 0;
 }
 
 .section-title {
@@ -717,8 +745,14 @@ input:focus-visible {
 }
 
 .cluster-card.selected {
-  background: var(--sidebar-accent);
-  border-color: var(--sidebar-accent);
+  background: #1d4ed8;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.cluster-card.selected .cluster-title,
+.cluster-card.selected .cluster-line {
+  color: #ffffff;
 }
 
 .cluster-title {
@@ -816,7 +850,8 @@ input:focus-visible {
 }
 
 .sidebar .isolate-table tbody tr.selected {
-  background: var(--sidebar-accent);
+  background: #1d4ed8;
+  color: #ffffff;
 }
 
 .isolate-table th {
@@ -966,14 +1001,37 @@ input:focus-visible {
   color: var(--text-1);
 }
 
+.empty-state-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
 .empty-state-badge {
   border-radius: 999px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   background: var(--primary);
   color: var(--on-primary);
   font-size: 12px;
   font-weight: 700;
   width: fit-content;
+}
+
+.btn-demo-pill {
+  border-radius: 999px;
+  padding: 6px 14px;
+  border: 1px solid var(--primary);
+  background: var(--primary-subtle);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-demo-pill:hover {
+  background: var(--primary);
+  color: var(--on-primary);
 }
 
 .empty-state h2 {
@@ -1141,6 +1199,10 @@ input:focus-visible {
   color: var(--text-2);
 }
 
+.sidebar .profile-preview {
+  color: var(--sidebar-text-muted);
+}
+
 .heatmap-cell-present_allele,
 .matrix-cell.heatmap-cell-present_allele {
   background: var(--data-1);
@@ -1220,14 +1282,14 @@ input:focus-visible {
 }
 
 .viz-header {
-  padding: 14px 18px;
+  padding: 11px 16px;
   border-bottom: 1px solid var(--border);
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
+  align-items: center;
   gap: 14px;
   background: linear-gradient(180deg, var(--surface) 0%, var(--surface-2) 100%);
-  box-shadow: inset 0 -1px 0 var(--border), 0 6px 14px rgba(16, 36, 58, 0.08);
+  box-shadow: inset 0 -1px 0 var(--border);
 }
 
 .viz-title-block {
@@ -1347,12 +1409,14 @@ input:focus-visible {
 
 .canvas {
   position: relative;
-  overflow: auto;
+  overflow: hidden;
   touch-action: none;
-  background:
-    radial-gradient(circle at 12% 8%, var(--graph-glow-1), transparent 40%),
-    radial-gradient(circle at 88% 84%, var(--graph-glow-2), transparent 34%),
-    linear-gradient(180deg, var(--surface) 0%, var(--surface-2) 100%);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle at 12% 8%, var(--graph-glow-1), transparent 42%),
+    radial-gradient(circle at 88% 84%, var(--graph-glow-2), transparent 36%),
+    radial-gradient(var(--graph-grid-dot) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 22px 22px;
   padding: 0;
   cursor: grab;
 }
@@ -1397,11 +1461,358 @@ input:focus-visible {
 #graph {
   width: 100%;
   height: 100%;
+  display: block;
   border: 0;
-  border-radius: 10px;
-  background: var(--graph-canvas);
+  background: transparent;
   user-select: none;
-  box-shadow: inset 0 0 0 1px var(--border), 0 16px 32px rgba(24, 44, 66, 0.1);
+}
+
+#graph > g {
+  will-change: transform;
+}
+
+.canvas.is-interacting #graph * {
+  pointer-events: none !important;
+}
+
+.canvas.is-interacting .labels text,
+.canvas.is-interacting .edge-labels text,
+.canvas.is-interacting .node-count-badge {
+  stroke: none !important;
+}
+
+.node-count-badge {
+  pointer-events: none;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-sans);
+}
+
+.edge-labels text {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-sans);
+}
+
+.labels text {
+  font-family: var(--font-sans);
+}
+
+/* ── Floating MST Canvas HUD ──────────────────────────── */
+.canvas-hud-top {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  z-index: 8;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.canvas-hud-top > * {
+  pointer-events: auto;
+}
+
+.canvas-hud-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-bg);
+  box-shadow: var(--hud-shadow);
+}
+
+.hud-seg-btn {
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.hud-seg-btn:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+.hud-seg-btn.active {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.hud-icon-btn {
+  min-width: 26px;
+  font-size: 14px;
+  padding: 4px 6px;
+}
+
+.hud-zoom-readout {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+
+.hud-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-pill {
+  border: 1px solid var(--hud-border);
+  border-radius: 8px;
+  padding: 5px 9px;
+  background: var(--hud-bg);
+  box-shadow: var(--hud-shadow);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.hud-pill:hover {
+  border-color: var(--primary);
+  color: var(--text-1);
+}
+
+.hud-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-subtle);
+  color: var(--primary);
+}
+
+.viz select.hud-select {
+  width: auto;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-bg);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--hud-shadow);
+  cursor: pointer;
+}
+
+.hud-active-filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hud-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 4px 9px;
+  background: var(--accent-subtle);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ── Floating Pinned Node Inspector Card ──────────────── */
+.canvas-inspector {
+  position: absolute;
+  top: 56px;
+  right: 14px;
+  z-index: 9;
+  width: 280px;
+  max-height: calc(100% - 116px);
+  overflow-y: auto;
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-bg);
+  box-shadow: var(--hud-shadow);
+  color: var(--text-1);
+}
+
+.inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inspector-title-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.inspector-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  margin-top: 3px;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.inspector-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-1);
+  word-break: break-word;
+}
+
+.inspector-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.inspector-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-badge-root {
+  background: var(--primary-subtle);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.inspector-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 13px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.inspector-close:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+.inspector-breakdown {
+  display: grid;
+  gap: 6px;
+}
+
+.inspector-sublabel {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-3);
+}
+
+.inspector-bar {
+  display: flex;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.inspector-bar-seg {
+  height: 100%;
+}
+
+.inspector-breakdown-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.inspector-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.inspector-cat-pill strong {
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-meta {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.inspector-meta-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.inspector-meta-key {
+  color: var(--text-3);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.inspector-meta-val {
+  color: var(--text-1);
+  text-align: right;
+  word-break: break-word;
+}
+
+.inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.inspector-actions .hud-pill {
+  box-shadow: none;
+  padding: 4px 8px;
+  font-size: 11px;
 }
 
 .scale-bar {
@@ -1623,10 +2034,10 @@ input:focus-visible {
   }
 }
 
-.nodes circle:not(.search-ring):hover {
-  filter: brightness(1.15);
-  stroke-width: 2.5;
-  stroke: var(--text-dimmed);
+/* Hover feedback handled without expensive SVG filter allocations */
+.node-hit-area circle:hover {
+  stroke: rgba(37, 99, 235, 0.35);
+  stroke-width: 2;
 }
 
 /* ── Theme toggle ────────────────────────────────────── */
@@ -1870,14 +2281,21 @@ input:focus-visible {
   color: var(--text-3);
 }
 
-/* ── Timeline bar ─────────────────────────────────────── */
+/* ── Timeline bar (shown only when a temporal field is active) ── */
 .timeline-bar {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
+  padding: 6px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
+}
+
+.timeline-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-2);
+  white-space: nowrap;
 }
 
 .timeline-select {

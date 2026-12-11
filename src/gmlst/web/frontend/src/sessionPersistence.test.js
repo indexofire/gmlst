@@ -95,6 +95,11 @@ test("parseSessionState restores view options and the graph payload", () => {
     options: {
       node_scale: 1.5,
       show_node_labels: false,
+      label_mode: "off",
+      show_node_counts: false,
+      show_directed_arrows: true,
+      mst_method: "grapetree_v2",
+      cluster_threshold: 5,
       node_label_field: "country",
       shape_by: "serovar",
       edge_length_mode_auto: false,
@@ -103,6 +108,11 @@ test("parseSessionState restores view options and the graph payload", () => {
   });
   assert.equal(state.nodeScale, 1.5);
   assert.equal(state.showNodeLabels, false);
+  assert.equal(state.labelMode, "off");
+  assert.equal(state.showNodeCounts, false);
+  assert.equal(state.showDirectedArrows, true);
+  assert.equal(state.mstMethod, "grapetree_v2");
+  assert.equal(state.clusterThreshold, 5);
   assert.equal(state.nodeLabelField, "country");
   assert.equal(state.shapeBy, "serovar");
   assert.equal(state.edgeLengthModeAuto, false);

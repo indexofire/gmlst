@@ -5,6 +5,8 @@
 
 const VALID_LAYOUTS = new Set(["tree", "radial", "grapetree"]);
 const VALID_THEMES = new Set(["light", "dark"]);
+const VALID_MST_METHODS = new Set(["grapetree_classic", "grapetree_v2", "edmonds"]);
+const VALID_LABEL_MODES = new Set(["auto", "all", "off"]);
 
 /**
  * Serialize shareable view options into a URL query string (without leading '?').
@@ -22,6 +24,12 @@ export function serializeViewStateParams(state) {
   }
   if (state.theme && state.theme !== "auto") params.set("theme", state.theme);
   if (state.aggregateProfiles === false) params.set("agg", "0");
+  if (state.mstMethod && state.mstMethod !== "grapetree_classic" && VALID_MST_METHODS.has(state.mstMethod)) {
+    params.set("method", state.mstMethod);
+  }
+  if (state.labelMode && state.labelMode !== "auto" && VALID_LABEL_MODES.has(state.labelMode)) {
+    params.set("label_mode", state.labelMode);
+  }
   return params.toString();
 }
 
@@ -36,12 +44,19 @@ export function parseViewStateParams(search) {
   const layout = params.get("layout");
   const theme = params.get("theme");
   const agg = params.get("agg");
+  const method = params.get("method");
+  const labelMode = params.get("label_mode");
 
   if (color) patch.colorBy = color;
   if (shape) patch.shapeBy = shape;
   if (layout && VALID_LAYOUTS.has(layout)) patch.layoutMode = layout;
   if (theme && VALID_THEMES.has(theme)) patch.theme = theme;
   if (agg === "0") patch.aggregateProfiles = false;
+  if (method && VALID_MST_METHODS.has(method)) patch.mstMethod = method;
+  if (labelMode && VALID_LABEL_MODES.has(labelMode)) {
+    patch.labelMode = labelMode;
+    patch.showNodeLabels = labelMode !== "off";
+  }
 
   const nodeScale = Number(params.get("node_scale"));
   if (Number.isFinite(nodeScale) && nodeScale >= 0.5 && nodeScale <= 2) {

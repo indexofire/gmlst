@@ -4,8 +4,8 @@
 
 /* ── Type Scale ───────────────────────────────────────── */
 :root {
-  --font-sans: "Inter", "IBM Plex Sans", "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+  --font-sans: "IBM Plex Sans", "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
 
   --text-xs: 11px;
   --text-sm: 12px;
@@ -136,23 +136,27 @@
 
 
   /* Graph surface (MST canvas) */
-  --graph-canvas: rgba(255, 255, 255, 0.86);
-  --graph-glow-1: rgba(119, 166, 216, 0.14);
-  --graph-glow-2: rgba(56, 112, 177, 0.12);
-  --graph-edge-min: #d6e1ee;
+  --graph-canvas: rgba(255, 255, 255, 0.92);
+  --graph-grid-dot: rgba(148, 163, 184, 0.28);
+  --graph-glow-1: rgba(119, 166, 216, 0.12);
+  --graph-glow-2: rgba(56, 112, 177, 0.09);
+  --graph-edge-min: #94a3b8;
   --graph-edge-max: #334155;
-  --graph-edge-weak: #d5dee9;
+  --graph-edge-weak: #cbd5e1;
   --graph-edge-label: #475569;
   --graph-label-halo: #ffffff;
   --graph-node-ring: rgba(15, 23, 42, 0.35);
-  --graph-node-ring-stroke: rgba(15, 23, 42, 0.5);
-  --graph-label-bg: rgba(255, 255, 255, 0.86);
-  --graph-label-stroke: rgba(203, 213, 225, 0.9);
-  --graph-label-text: #1f2937;
+  --graph-node-ring-stroke: rgba(15, 23, 42, 0.55);
+  --graph-label-bg: rgba(255, 255, 255, 0.92);
+  --graph-label-stroke: rgba(203, 213, 225, 0.92);
+  --graph-label-text: #1e293b;
   --graph-label-text-strong: #0f172a;
-  --graph-scale-bg: rgba(255, 255, 255, 0.85);
-  --graph-scale-stroke: rgba(203, 213, 225, 0.6);
-  --graph-edge-connector: rgba(100, 116, 139, 0.55);
+  --graph-scale-bg: rgba(255, 255, 255, 0.9);
+  --graph-scale-stroke: rgba(203, 213, 225, 0.72);
+  --graph-edge-connector: rgba(100, 116, 139, 0.58);
+  --hud-bg: rgba(255, 255, 255, 0.96);
+  --hud-border: rgba(203, 213, 225, 0.92);
+  --hud-shadow: 0 3px 10px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
 
   /* Overlays */
   --overlay-scrim: rgba(248, 251, 255, 0.82);
@@ -249,23 +253,27 @@
 
   /* Overlays */
     /* Graph surface (MST canvas) */
-    --graph-canvas: rgba(15, 23, 42, 0.72);
+    --graph-canvas: rgba(15, 23, 42, 0.84);
+    --graph-grid-dot: rgba(148, 163, 184, 0.18);
     --graph-glow-1: rgba(59, 130, 246, 0.1);
     --graph-glow-2: rgba(37, 99, 235, 0.08);
-    --graph-edge-min: #334155;
+    --graph-edge-min: #64748b;
     --graph-edge-max: #cbd5e1;
-    --graph-edge-weak: #1e293b;
+    --graph-edge-weak: #334155;
     --graph-edge-label: #cbd5e1;
     --graph-label-halo: #0f172a;
-    --graph-node-ring: rgba(226, 232, 240, 0.3);
-    --graph-node-ring-stroke: rgba(226, 232, 240, 0.45);
-    --graph-label-bg: rgba(15, 23, 42, 0.85);
-    --graph-label-stroke: rgba(71, 85, 105, 0.9);
+    --graph-node-ring: rgba(226, 232, 240, 0.35);
+    --graph-node-ring-stroke: rgba(226, 232, 240, 0.6);
+    --graph-label-bg: rgba(15, 23, 42, 0.9);
+    --graph-label-stroke: rgba(71, 85, 105, 0.92);
     --graph-label-text: #e2e8f0;
     --graph-label-text-strong: #f8fafc;
-    --graph-scale-bg: rgba(15, 23, 42, 0.85);
-    --graph-scale-stroke: rgba(71, 85, 105, 0.6);
-    --graph-edge-connector: rgba(148, 163, 184, 0.5);
+    --graph-scale-bg: rgba(15, 23, 42, 0.88);
+    --graph-scale-stroke: rgba(71, 85, 105, 0.7);
+    --graph-edge-connector: rgba(148, 163, 184, 0.55);
+    --hud-bg: rgba(15, 23, 42, 0.95);
+    --hud-border: rgba(71, 85, 105, 0.88);
+    --hud-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
 
   --overlay-scrim: rgba(15, 23, 42, 0.82);
 
@@ -340,23 +348,27 @@
     --heat-4: #93c5fd;
 
     /* Graph surface (MST canvas) */
-    --graph-canvas: rgba(15, 23, 42, 0.72);
+    --graph-canvas: rgba(15, 23, 42, 0.84);
+    --graph-grid-dot: rgba(148, 163, 184, 0.18);
     --graph-glow-1: rgba(59, 130, 246, 0.1);
     --graph-glow-2: rgba(37, 99, 235, 0.08);
-    --graph-edge-min: #334155;
+    --graph-edge-min: #64748b;
     --graph-edge-max: #cbd5e1;
-    --graph-edge-weak: #1e293b;
+    --graph-edge-weak: #334155;
     --graph-edge-label: #cbd5e1;
     --graph-label-halo: #0f172a;
-    --graph-node-ring: rgba(226, 232, 240, 0.3);
-    --graph-node-ring-stroke: rgba(226, 232, 240, 0.45);
-    --graph-label-bg: rgba(15, 23, 42, 0.85);
-    --graph-label-stroke: rgba(71, 85, 105, 0.9);
+    --graph-node-ring: rgba(226, 232, 240, 0.35);
+    --graph-node-ring-stroke: rgba(226, 232, 240, 0.6);
+    --graph-label-bg: rgba(15, 23, 42, 0.9);
+    --graph-label-stroke: rgba(71, 85, 105, 0.92);
     --graph-label-text: #e2e8f0;
     --graph-label-text-strong: #f8fafc;
-    --graph-scale-bg: rgba(15, 23, 42, 0.85);
-    --graph-scale-stroke: rgba(71, 85, 105, 0.6);
-    --graph-edge-connector: rgba(148, 163, 184, 0.5);
+    --graph-scale-bg: rgba(15, 23, 42, 0.88);
+    --graph-scale-stroke: rgba(71, 85, 105, 0.7);
+    --graph-edge-connector: rgba(148, 163, 184, 0.55);
+    --hud-bg: rgba(15, 23, 42, 0.95);
+    --hud-border: rgba(71, 85, 105, 0.88);
+    --hud-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
 
     --overlay-scrim: rgba(15, 23, 42, 0.82);
     --scrollbar-track: #1e293b;
@@ -365,10 +377,15 @@
   }
 }
 
-/* ── Transition for theme switch ─────────────────────── */
-*,
-*::before,
-*::after {
+/* ── Scoped transitions for UI chrome (never wildcard over SVG DOM) ── */
+.topbar,
+.sidebar,
+.viz,
+.btn,
+.view-tab,
+.hud-seg-btn,
+.hud-pill,
+.canvas-inspector {
   transition:
     background-color 0.15s ease,
     border-color 0.15s ease,

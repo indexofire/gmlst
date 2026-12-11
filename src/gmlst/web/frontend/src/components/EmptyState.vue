@@ -4,17 +4,33 @@ export default {
   props: {
     hasProfileInput: { type: Boolean, default: false },
   },
-  emits: ["build-mst", "build-distance-matrix", "build-allele-heatmap", "compare-results"],
+  emits: [
+    "build-mst",
+    "build-distance-matrix",
+    "build-allele-heatmap",
+    "compare-results",
+    "load-demo",
+  ],
 };
 </script>
 <template>
   <div class="empty-state">
     <div class="empty-state-intro">
-      <div class="empty-state-badge">Start analysis</div>
+      <div class="empty-state-badge-row">
+        <div class="empty-state-badge">Start analysis</div>
+        <button
+          type="button"
+          class="btn btn-demo-pill"
+          @click="$emit('load-demo')"
+        >
+          Try demo cgMLST outbreak (52 isolates)
+        </button>
+      </div>
       <h2>Build a view from your profile table</h2>
       <p>
         Your analysis surface appears here once you build a result. Load a profile TSV in
-        the controls, then generate an MST for the clearest first-pass overview.
+        the controls — or launch the built-in multi-clade outbreak demo — to explore an
+        interactive GrapeTree-style MST.
       </p>
     </div>
     <div class="empty-state-workflow">
