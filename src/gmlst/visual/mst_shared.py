@@ -24,7 +24,7 @@ META_COLUMNS = {
     "call_policy",
 }
 
-MISSING_TOKENS = {"", "-"} | set(CHEW_MISSING_CATEGORIES)
+MISSING_TOKENS = {"", "-", "0", "N"} | set(CHEW_MISSING_CATEGORIES)
 
 _MAX_SAMPLE_COUNT = 20_000
 _MAX_LOCI_COUNT = 5000
@@ -405,8 +405,8 @@ def _merge_metadata(
 def _is_allele_like(value: str | None) -> bool:
     """True if *value* plausibly represents an allele call."""
     v = (value or "").strip()
-    if not v:
-        return True  # blank → missing allele
+    if not v or is_missing(v):
+        return True  # blank or missing-allele token (-, 0, N, LNF, ...)
     if v.isdigit():
         return True
     if v in ("-", "--"):

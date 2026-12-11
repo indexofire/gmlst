@@ -200,3 +200,80 @@ def test_numba_and_numpy_fallback_match_for_edmonds_and_v2(
     assert _undirected_edge_set(v2_fast) == _undirected_edge_set(v2_fallback)
     assert v2_fast == v2_fallback
     assert ed_fast == ed_fallback
+
+
+def test_solve_rootless_arborescence_numba_matches_numpy_with_ties(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Numba Edmonds contraction kernel must match NumPy bit-for-bit on tied graphs."""
+    rng = np.random.default_rng(2026)
+    n = 150
+    # Discrete integer weights force many exact ties across contractions.
+    cost = rng.integers(1, 9, size=(n, n)).astype(np.float64)
+    np.fill_diagonal(cost, np.inf)
+
+    arcs_numba = solve_rootless_arborescence(cost)
+    monkeypatch.setattr(mst_edmonds, "_NUMBA", None)
+    arcs_numpy = solve_rootless_arborescence(cost)
+
+    assert len(arcs_numba) == n - 1
+    assert arcs_numba == arcs_numpy
+
+
+def test_enterobase_zero_and_n_missing_tokens_and_no_silent_locus_drop() -> None:
+    """'0', 'N', and 'n' are missing tokens and never drop loci into metadata."""
+    rows = ["FILE\tClade\tL0000\tL0001\tL0002\tL0003"]
+    # First 25 rows all have 'N' on L0000 and '0' on L0001; Clade is real text.
+    for i in range(25):
+        rows.append(f"S{i:03d}\tCC01\tN\t0\t1\t{1 + (i % 3)}")
+    # Remaining rows carry real alleles on L0000 and L0001, plus lowercase 'n'.
+    rows.append("S025\tCC02\t7\t8\t1\t1")
+    rows.append("S026\tCC02\tn\t-\t1\t1")
+    rows.append("S027\tCC02\tLNF\t0\t1\t1")
+    tsv = "\n".join(rows)
+
+    for method in ("grapetree_classic", "grapetree_v2", "edmonds"):
+        nodes, edges, meta_fields = build_mst_from_tsv(
+            tsv, include_missing=False, aggregate_profiles=True, method=method
+        )
+        assert "Clade" in meta_fields
+        for locus in ("L0000", "L0001", "L0002", "L0003"):
+            assert locus not in meta_fields
+        # S026 ('n', '-') and S027 ('LNF', '0') match S000 ('N', '0')
+        # so they must aggregate into the same profile group.
+        member_sets = [set(cast(list[str], n["members"])) for n in nodes]
+        assert any({"S000", "S026", "S027"}.issubset(ms) for ms in member_sets)
+        # S025 matches S000 on every comparable locus (L0002=1, L0003=1) -> weight 0.
+        s025_edges = [
+            e
+            for e in edges
+            if "S025" in str(e["source_label"]) or "S025" in str(e["target_label"])
+        ]
+        assert any(cast(int, e["weight"]) == 0 for e in s025_edges)
+
+
+def test_disjoint_comparable_zero_uses_full_locus_distance() -> None:
+    """Disjoint partial drafts across diverged clades must not get a weight=0 bridge."""
+    # Two diverged 8-locus clades (A_full vs B_full differ at 4 < 8 loci) plus one
+    # left-half partial draft in clade A and one right-half partial draft in clade B
+    # whose overlap is comparable == 0 (true scaled distance L = 8).
+    tsv = "\n".join(
+        [
+            "FILE\tL1\tL2\tL3\tL4\tL5\tL6\tL7\tL8",
+            "A_full\t1\t1\t1\t1\t1\t1\t1\t1",
+            "A_left\t1\t1\t1\t1\t-\t-\t-\t-",
+            "B_full\t2\t2\t1\t1\t2\t2\t1\t1",
+            "B_right\t-\t-\t-\t-\t2\t2\t1\t1",
+        ]
+    )
+    from gmlst.visual.fast_mst import build_fast_mst
+
+    for _nodes, edges, _meta in (
+        build_mst_from_tsv(tsv, method="grapetree_classic"),
+        build_fast_mst(tsv, method="grapetree_classic"),
+    ):
+        pairs = {
+            frozenset((str(e["source_label"]), str(e["target_label"]))) for e in edges
+        }
+        assert frozenset(("A_left", "B_right")) not in pairs
+        assert frozenset(("A_full", "B_full")) in pairs

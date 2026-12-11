@@ -23,6 +23,7 @@ from gmlst.visual._cli_helpers import (
     emit_rows_by_format,
     emit_versioned_json_payload,
     heatmap_rows,
+    is_force_large,
     matrix_rows,
     maybe_validate_tsv_scale,
     read_input_text,
@@ -173,6 +174,7 @@ def cmd_visual_mst(
         aggregate_profiles=aggregate_profiles,
         metadata_text=metadata_text,
         method=method,
+        force_large=is_force_large(ctx),
     )
     if output_format.lower() == "summary":
         from gmlst.visual.mst_summary import summarize_mst_payload
@@ -293,6 +295,7 @@ def cmd_visual_matrix(
         include_missing=include_missing,
         aggregate_profiles=aggregate_profiles,
         metadata_text=metadata_text,
+        force_large=is_force_large(ctx),
     )
     if output_format.lower() == "json":
         emit_versioned_json_payload(
@@ -378,6 +381,7 @@ def cmd_visual_heatmap(
         tsv_text,
         aggregate_profiles=aggregate_profiles,
         metadata_text=metadata_text,
+        force_large=is_force_large(ctx),
     )
     if output_format.lower() == "json":
         emit_versioned_json_payload(
@@ -702,6 +706,7 @@ def cmd_visual_export(
                 aggregate_profiles=aggregate_profiles,
                 metadata_text=metadata_text,
                 method=method,
+                force_large=is_force_large(ctx),
             )
             payload = {
                 "nodes": nodes,
@@ -715,6 +720,7 @@ def cmd_visual_export(
                 include_missing=include_missing,
                 aggregate_profiles=aggregate_profiles,
                 metadata_text=metadata_text,
+                force_large=is_force_large(ctx),
             )
             payload = {
                 "labels": labels,
@@ -728,6 +734,7 @@ def cmd_visual_export(
                 tsv_text,
                 aggregate_profiles=aggregate_profiles,
                 metadata_text=metadata_text,
+                force_large=is_force_large(ctx),
             )
             payload = {
                 "labels": labels,

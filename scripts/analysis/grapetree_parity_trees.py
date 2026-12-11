@@ -8,12 +8,90 @@ import math
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import overload
+from typing import Any, overload
 
 import numpy as np
 
 MISSING_TOKENS = frozenset({"", "-", "0", "N", "n"})
 PARTITION_THRESHOLDS: tuple[int, ...] = (0, 1, 2, 5, 10, 20, 50)
+_ORACLE_NUMBA_MIN_CELLS = 200_000
+
+
+def _import_numba() -> Any:
+    try:
+        import numba  # noqa: PLC0415 - optional JIT backend loaded lazily
+    except Exception:
+        return None
+    return numba
+
+
+_NUMBA: Any = _import_numba()
+_ORACLE_KERNEL: Any = None
+
+
+def _get_oracle_kernel() -> Any:
+    global _ORACLE_KERNEL
+    if _ORACLE_KERNEL is not None:
+        return _ORACLE_KERNEL
+    if _NUMBA is None:
+        return None
+    numba = _NUMBA
+
+    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
+    def kernel(
+        mat: np.ndarray,
+        out: np.ndarray,
+        use_grapetree_metric: bool,
+        has_missing: bool,
+    ) -> None:
+        g_count = mat.shape[0]
+        n_loci = mat.shape[1]
+        n_loci_f = float(n_loci)
+        half = (g_count + 1) // 2
+        for idx in numba.prange(half):
+            idx_i = np.int64(idx)
+            for turn in range(2):
+                i = idx_i if turn == 0 else np.int64(g_count - 1) - idx_i
+                if turn == 1 and i == idx_i:
+                    continue
+                row_i = mat[i]
+                for j in range(i + 1, g_count):
+                    row_j = mat[j]
+                    raw = 0
+                    if has_missing:
+                        comp = 0
+                        for k in range(n_loci):
+                            a = row_i[k]
+                            b = row_j[k]
+                            if a > 0 and b > 0:
+                                comp += 1
+                                if a != b:
+                                    raw += 1
+                        if use_grapetree_metric:
+                            dist32 = np.float32(
+                                (float(raw) + 0.01) * n_loci_f / (float(comp) + 0.01)
+                            )
+                            c = np.int32(np.rint(dist32))
+                        elif comp > 0:
+                            c = np.int32(np.rint(float(raw) * n_loci_f / float(comp)))
+                        else:
+                            c = np.int32(n_loci)
+                    else:
+                        for k in range(n_loci):
+                            if row_i[k] != row_j[k]:
+                                raw += 1
+                        if use_grapetree_metric:
+                            dist32 = np.float32(
+                                (float(raw) + 0.01) * n_loci_f / (n_loci_f + 0.01)
+                            )
+                            c = np.int32(np.rint(dist32))
+                        else:
+                            c = np.int32(raw)
+                    out[i, j] = c
+                    out[j, i] = c
+
+    _ORACLE_KERNEL = kernel
+    return _ORACLE_KERNEL
 
 
 @dataclass
@@ -411,54 +489,72 @@ def compute_oracle_mst(
     group_matrix: np.ndarray,
     *,
     metric: str = "round",
+    max_groups: int = 12_000,
+    use_numba: bool = True,
 ) -> dict[str, object]:
-    """Exact MST over scaled distances via chunked Prim (G <= 5000)."""
+    """Exact MST over scaled distances via Prim (default cap G <= 12,000)."""
     if metric not in ("round", "grapetree"):
         raise ValueError(f"Unknown metric {metric!r}; expected 'round' or 'grapetree'")
     g_count, n_loci = int(group_matrix.shape[0]), int(group_matrix.shape[1])
     if g_count <= 1:
-        return {"oracle_total_cost": 0, "oracle_total_raw": 0}
-    if g_count > 5000:
-        raise ValueError(f"Oracle MST capped at G <= 5000 (got {g_count})")
+        return {
+            "oracle_total_cost": 0,
+            "oracle_total_raw": 0,
+            "oracle_metric": metric,
+        }
+    if g_count > max_groups:
+        raise ValueError(f"Oracle MST capped at G <= {max_groups} (got {g_count})")
 
     has_missing = bool(np.any(group_matrix == 0))
     cost_mat = np.zeros((g_count, g_count), dtype=np.int32)
-    row_block = 16
-    col_block = 512
 
-    if not has_missing:
-        for i0 in range(0, g_count, row_block):
-            i1 = min(i0 + row_block, g_count)
-            a = group_matrix[i0:i1]
-            for j0 in range(i0, g_count, col_block):
-                j1 = min(j0 + col_block, g_count)
-                b = group_matrix[j0:j1]
-                diffs = np.sum(a[:, None, :] != b[None, :, :], axis=2, dtype=np.int32)
-                if metric == "round":
-                    block_cost = diffs
-                else:
-                    comp = np.full(diffs.shape, n_loci, dtype=np.int32)
-                    block_cost = scaled_cost(diffs, comp, n_loci, metric=metric)
-                cost_mat[i0:i1, j0:j1] = block_cost
-                cost_mat[j0:j1, i0:i1] = block_cost.T
-    else:
-        present = group_matrix > 0
-        for i0 in range(0, g_count, row_block):
-            i1 = min(i0 + row_block, g_count)
-            a = group_matrix[i0:i1]
-            pa = present[i0:i1]
-            for j0 in range(i0, g_count, col_block):
-                j1 = min(j0 + col_block, g_count)
-                b = group_matrix[j0:j1]
-                pb = present[j0:j1]
-                both = pa[:, None, :] & pb[None, :, :]
-                comp = np.sum(both, axis=2, dtype=np.int32)
-                raw = np.sum(
-                    (a[:, None, :] != b[None, :, :]) & both, axis=2, dtype=np.int32
-                )
-                scaled = scaled_cost(raw, comp, n_loci, metric=metric)
-                cost_mat[i0:i1, j0:j1] = scaled
-                cost_mat[j0:j1, i0:i1] = scaled.T
+    used_numba = False
+    if use_numba and _NUMBA is not None and g_count * n_loci >= _ORACLE_NUMBA_MIN_CELLS:
+        kernel = _get_oracle_kernel()
+        if kernel is not None:
+            mat_contig = np.ascontiguousarray(group_matrix, dtype=np.uint32)
+            kernel(mat_contig, cost_mat, metric == "grapetree", has_missing)
+            used_numba = True
+
+    if not used_numba:
+        row_block = 16
+        col_block = 512
+
+        if not has_missing:
+            for i0 in range(0, g_count, row_block):
+                i1 = min(i0 + row_block, g_count)
+                a = group_matrix[i0:i1]
+                for j0 in range(i0, g_count, col_block):
+                    j1 = min(j0 + col_block, g_count)
+                    b = group_matrix[j0:j1]
+                    diffs = np.sum(
+                        a[:, None, :] != b[None, :, :], axis=2, dtype=np.int32
+                    )
+                    if metric == "round":
+                        block_cost = diffs
+                    else:
+                        comp = np.full(diffs.shape, n_loci, dtype=np.int32)
+                        block_cost = scaled_cost(diffs, comp, n_loci, metric=metric)
+                    cost_mat[i0:i1, j0:j1] = block_cost
+                    cost_mat[j0:j1, i0:i1] = block_cost.T
+        else:
+            present = group_matrix > 0
+            for i0 in range(0, g_count, row_block):
+                i1 = min(i0 + row_block, g_count)
+                a = group_matrix[i0:i1]
+                pa = present[i0:i1]
+                for j0 in range(i0, g_count, col_block):
+                    j1 = min(j0 + col_block, g_count)
+                    b = group_matrix[j0:j1]
+                    pb = present[j0:j1]
+                    both = pa[:, None, :] & pb[None, :, :]
+                    comp = np.sum(both, axis=2, dtype=np.int32)
+                    raw = np.sum(
+                        (a[:, None, :] != b[None, :, :]) & both, axis=2, dtype=np.int32
+                    )
+                    scaled = scaled_cost(raw, comp, n_loci, metric=metric)
+                    cost_mat[i0:i1, j0:j1] = scaled
+                    cost_mat[j0:j1, i0:i1] = scaled.T
 
     np.fill_diagonal(cost_mat, 0)
 
@@ -490,6 +586,7 @@ def compute_oracle_mst(
     return {
         "oracle_total_cost": total_cost,
         "oracle_total_raw": total_raw,
+        "oracle_metric": metric,
     }
 
 

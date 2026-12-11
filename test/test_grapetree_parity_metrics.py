@@ -172,3 +172,50 @@ def test_scaled_cost_round_vs_grapetree_and_oracle() -> None:
     )
     oracle_full = trees.compute_oracle_mst(mat_full, metric="grapetree")
     assert int(oracle_full["oracle_total_cost"]) == 3
+    assert oracle_full["oracle_metric"] == "grapetree"
+
+
+def test_oracle_numba_matches_numpy_on_rounding_boundaries() -> None:
+    """Numba and NumPy oracle paths produce identical costs on .5 and comp==0 cases."""
+    rng = np.random.default_rng(42)
+    # 210 x 1000 = 210,000 cells >= _ORACLE_NUMBA_MIN_CELLS so Numba path runs.
+    n_groups = 210
+    n_loci = 1000
+    mat = rng.integers(1, 6, size=(n_groups, n_loci), dtype=np.uint32)
+    # Inject ~15% random missingness across most rows.
+    miss_mask = rng.random(size=(n_groups, n_loci)) < 0.15
+    mat[miss_mask] = 0
+
+    # Craft explicit .5 rounding boundary pair (raw=2, comp=800, L=1000 -> 2.5):
+    # under "round" -> 2 (banker's rounding); under "grapetree" -> 3 (+0.01 shift).
+    mat[0, :] = 1
+    mat[0, 800:] = 0
+    mat[1, :] = 1
+    mat[1, :2] = 2
+    mat[1, 800:] = 0
+
+    # Craft explicit disjoint comp == 0 pair (rows 2 and 3 share zero present loci).
+    mat[2, :] = 0
+    mat[2, :450] = 3
+    mat[3, :] = 0
+    mat[3, 550:] = 4
+
+    # Ensure no all-missing row.
+    for idx in range(n_groups):
+        if not np.any(mat[idx] > 0):
+            mat[idx, 0] = 1
+
+    for metric in ("round", "grapetree"):
+        res_numba = trees.compute_oracle_mst(mat, metric=metric, use_numba=True)
+        res_numpy = trees.compute_oracle_mst(mat, metric=metric, use_numba=False)
+        assert res_numba["oracle_metric"] == metric
+        assert res_numba["oracle_total_cost"] == res_numpy["oracle_total_cost"]
+        assert res_numba["oracle_total_raw"] == res_numpy["oracle_total_raw"]
+
+    # Also test no-missing matrix (different branch in kernel).
+    mat_dense = rng.integers(1, 4, size=(n_groups, n_loci), dtype=np.uint32)
+    for metric in ("round", "grapetree"):
+        res_numba = trees.compute_oracle_mst(mat_dense, metric=metric, use_numba=True)
+        res_numpy = trees.compute_oracle_mst(mat_dense, metric=metric, use_numba=False)
+        assert res_numba["oracle_total_cost"] == res_numpy["oracle_total_cost"]
+        assert res_numba["oracle_total_raw"] == res_numpy["oracle_total_raw"]

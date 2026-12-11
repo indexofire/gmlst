@@ -43,21 +43,21 @@ VALID_MST_METHODS: tuple[MstMethod, ...] = (
     "grapetree_classic",
 )
 
-# Method-specific guards: Edmonds is the most expensive (directed arborescence
-# + root recrafting), and grapetree_v2 builds quadratic distance/edge tables.
-# Classic Kruskal is the safe path for very large trees.
+# Method-specific guards: Edmonds builds 2-part int64 lexicographic matrices
+# and subtree-resolution recrafting; grapetree_v2 and grapetree_classic both
+# use packed integer tables and Numba-accelerated dense solvers up to 15k nodes.
 MAX_MST_NODES: dict[str, int] = {
-    "edmonds": 1000,
-    "grapetree_v2": 2000,
+    "edmonds": 2_000,
+    "grapetree_v2": 15_000,
     # The packed path makes 10k+ samples feasible; the dense distance
     # matrix is n^2 float32 (400 MB at 10k, 900 MB at 15k).
     "grapetree_classic": 15_000,
 }
-# Non-classic backends materialise per-pair/directed-edge structures; keep
-# their input small even when the node count alone would fit.
+# All three methods route large inputs through the packed integer parser,
+# so raw cell caps match the MST scale limit and node caps apply post-aggregation.
 MAX_MST_CELLS: dict[str, int] = {
-    "edmonds": 1_000_000,
-    "grapetree_v2": 2_000_000,
+    "edmonds": 50_000_000,
+    "grapetree_v2": 50_000_000,
     "grapetree_classic": 50_000_000,
 }
 # A full n x n JSON matrix is quadratic in bytes and browser memory.
@@ -71,15 +71,16 @@ def build_mst_from_tsv(
     include_missing: bool = False,
     aggregate_profiles: bool = True,
     method: MstMethod = "grapetree_classic",
+    force_large: bool = False,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[str]]:
     """Build a minimum spanning tree from profile TSV text.
 
     Returns ``(nodes, edges, metadata_fields)``. With
     ``aggregate_profiles=True`` identical profiles collapse into one MST
     node and *method* selects the backend (edmonds, grapetree_v2,
-    grapetree_classic); otherwise *method* is ignored and duplicate leaves
-    are re-attached via :func:`_restore_duplicate_leaves`. A single-node
-    input yields an edgeless tree; the result is validated before return.
+    grapetree_classic); otherwise duplicate leaves are re-attached via
+    zero-weight edges. Set ``force_large=True`` to bypass per-method
+    node and cell caps. A single-node input yields an edgeless tree.
     """
     if not tsv_text.strip():
         raise ValueError("No TSV content provided")
@@ -90,28 +91,27 @@ def build_mst_from_tsv(
 
     sample_count, loci_count = profile_scale(tsv_text)
     cells = sample_count * loci_count
-    cell_cap = MAX_MST_CELLS.get(method)
-    if cell_cap is not None and cells > cell_cap:
-        # Reject before parsing a multi-gigabyte string table: only the
-        # packed classic path scales to millions of cells.
-        raise ValueError(
-            f"too many cells for MST method {method!r}: "
-            f"{cells} > {cell_cap}; use grapetree_classic or fewer samples/loci"
-        )
-    limit = MAX_MST_NODES.get(method)
+    if not force_large:
+        cell_cap = MAX_MST_CELLS.get(method)
+        if cell_cap is not None and cells > cell_cap:
+            raise ValueError(
+                f"too many cells for MST method {method!r}: "
+                f"{cells} > {cell_cap}; use grapetree_classic or fewer samples/loci"
+            )
+        limit = MAX_MST_NODES.get(method)
+        if (
+            method != "grapetree_classic"
+            and not aggregate_profiles
+            and limit is not None
+            and sample_count > limit
+        ):
+            # Without aggregation nothing can shrink the tree, so reject before
+            # parsing. With aggregation the post-parse node count may fit.
+            raise ValueError(
+                f"too many nodes for MST method {method!r}: "
+                f"{sample_count} > {limit}; use grapetree_classic or fewer samples"
+            )
     if (
-        method != "grapetree_classic"
-        and not aggregate_profiles
-        and limit is not None
-        and sample_count > limit
-    ):
-        # Without aggregation nothing can shrink the tree, so reject before
-        # parsing. With aggregation the post-parse node count may fit.
-        raise ValueError(
-            f"too many nodes for MST method {method!r}: "
-            f"{sample_count} > {limit}; use grapetree_classic or fewer samples"
-        )
-    if method == "grapetree_classic" and (
         sample_count * loci_count >= FAST_PATH_CELLS
         or sample_count >= FAST_PATH_SAMPLES
     ):
@@ -120,7 +120,8 @@ def build_mst_from_tsv(
             metadata_text=metadata_text,
             include_missing=include_missing,
             aggregate_profiles=aggregate_profiles,
-            max_nodes=MAX_MST_NODES.get(method),
+            max_nodes=None if force_large else MAX_MST_NODES.get(method),
+            method=method,
         )
 
     metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
@@ -134,12 +135,13 @@ def build_mst_from_tsv(
         nodes, meta_breakdowns = _aggregate_profiles(nodes)
 
     # Reject oversized trees before the O(n^2) distance/edge work starts.
-    limit = MAX_MST_NODES.get(method)
-    if limit is not None and len(nodes) > limit:
-        raise ValueError(
-            f"too many nodes for MST method {method!r}: "
-            f"{len(nodes)} > {limit}; use a cheaper method or fewer samples"
-        )
+    if not force_large:
+        limit = MAX_MST_NODES.get(method)
+        if limit is not None and len(nodes) > limit:
+            raise ValueError(
+                f"too many nodes for MST method {method!r}: "
+                f"{len(nodes)} > {limit}; use a cheaper method or fewer samples"
+            )
 
     if aggregate_profiles:
         payload_mst_nodes = nodes
@@ -183,6 +185,7 @@ def build_distance_matrix_from_tsv(
     include_missing: bool,
     aggregate_profiles: bool = True,
     metadata_text: str | None = None,
+    force_large: bool = False,
 ) -> tuple[list[str], list[list[int]], list[dict[str, object]], list[str]]:
     """Build the pairwise profile-distance matrix from profile TSV text.
 
@@ -202,7 +205,7 @@ def build_distance_matrix_from_tsv(
     if aggregate_profiles:
         nodes, meta_breakdowns = _aggregate_profiles(nodes)
 
-    if len(nodes) > MAX_MATRIX_NODES:
+    if not force_large and len(nodes) > MAX_MATRIX_NODES:
         raise ValueError(
             f"too many samples for distance matrix: {len(nodes)} > {MAX_MATRIX_NODES}"
         )
@@ -353,6 +356,7 @@ def build_allele_heatmap_from_tsv(
     *,
     aggregate_profiles: bool = True,
     metadata_text: str | None = None,
+    force_large: bool = False,
 ) -> tuple[
     list[str], list[str], list[list[dict[str, str]]], list[dict[str, object]], list[str]
 ]:
@@ -374,7 +378,7 @@ def build_allele_heatmap_from_tsv(
     if aggregate_profiles:
         nodes, meta_breakdowns = _aggregate_profiles(nodes)
 
-    if len(nodes) > MAX_MATRIX_NODES:
+    if not force_large and len(nodes) > MAX_MATRIX_NODES:
         raise ValueError(
             f"too many samples for allele heatmap: {len(nodes)} > {MAX_MATRIX_NODES}"
         )

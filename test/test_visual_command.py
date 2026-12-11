@@ -1928,7 +1928,7 @@ def test_pack_profiles_counts_match_per_locus_diff() -> None:
 
 def test_pack_profiles_supports_wide_lanes() -> None:
     """A locus with >255 distinct alleles must switch to 16-bit lanes."""
-    nodes = [MstNode(str(i), (str(i),), {}, (str(i),), str(i)) for i in range(300)]
+    nodes = [MstNode(str(i), (str(i),), {}, (str(i),), str(i)) for i in range(1, 301)]
     packed = pack_profiles(nodes, normalize=False)
     assert packed is not None
     assert packed.lane_bits == 16
@@ -2334,6 +2334,7 @@ def test_build_mst_rejects_oversized_cells_for_non_classic(
 ) -> None:
     from gmlst.visual import mst
 
+    monkeypatch.setitem(mst.MAX_MST_CELLS, "edmonds", 1_000_000)
     header = "FILE\t" + "\t".join(f"L{i}" for i in range(1001))
     row = "1\t" * 1000 + "1"
     rows = [f"s{i}\t{row}" for i in range(1001)]
@@ -2343,8 +2344,56 @@ def test_build_mst_rejects_oversized_cells_for_non_classic(
         raise AssertionError("oversized method input should be rejected before parsing")
 
     monkeypatch.setattr(mst, "_parse_rows", fail_parse)
+    monkeypatch.setattr(mst, "build_fast_mst", fail_parse)
     with pytest.raises(ValueError, match="too many cells"):
         mst.build_mst_from_tsv(tsv, method="edmonds")
+
+
+def test_cli_force_large_bypasses_mst_method_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gmlst.visual import mst
+
+    monkeypatch.setitem(mst.MAX_MST_NODES, "edmonds", 2)
+    monkeypatch.setitem(mst.MAX_MST_CELLS, "edmonds", 6)
+    runner = CliRunner()
+    with runner.isolated_filesystem():
+        input_path = Path("profiles.tsv")
+        input_path.write_text(
+            "\n".join(
+                [
+                    "FILE\tL1\tL2\tL3",
+                    "s1\t1\t1\t1",
+                    "s2\t1\t1\t2",
+                    "s3\t1\t2\t2",
+                    "s4\t2\t2\t2",
+                ]
+            )
+        )
+        blocked = runner.invoke(
+            main,
+            ["visual", "mst", "--input", str(input_path), "--method", "edmonds"],
+        )
+        forced = runner.invoke(
+            main,
+            [
+                "visual",
+                "--force-large",
+                "mst",
+                "--input",
+                str(input_path),
+                "--method",
+                "edmonds",
+                "--format",
+                "json",
+            ],
+        )
+
+    assert blocked.exit_code != 0
+    assert "too many cells" in blocked.output
+    assert forced.exit_code == 0
+    assert "Warning: bypassing TSV scale limits" in forced.output
+    assert '"nodes":' in forced.output
 
 
 def test_profile_scale_ignores_blank_lines_and_metadata_columns() -> None:

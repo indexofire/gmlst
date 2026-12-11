@@ -24,6 +24,11 @@ from typing import Any
 
 import numpy as np
 
+from gmlst.visual.mst_edmonds import solve_edmonds_from_codes
+from gmlst.visual.mst_grapetree import (
+    encode_v2_packed_codes,
+    solve_grapetree_v2_from_codes,
+)
 from gmlst.visual.mst_shared import (
     META_COLUMNS,
     _detect_non_allele_columns,
@@ -279,7 +284,7 @@ def _numba_kernel(numba: Any) -> Any:
                     if comparable > 0:
                         value = (differences + 0.01) * locus_count / (comparable + 0.01)
                     else:
-                        value = 0.01 * locus_count
+                        value = float(locus_count)
                     out[left, right] = value
                     out[right, left] = value
 
@@ -356,7 +361,7 @@ def _distance_matrix(codes: np.ndarray) -> np.ndarray:
         values = np.where(
             comparable > 0,
             (differences + 0.01) * locus_count / (comparable + 0.01),
-            0.01 * locus_count,
+            float(locus_count),
         )
         out[row, row + 1 :] = values
         out[row + 1 :, row] = values
@@ -526,8 +531,12 @@ def build_fast_mst(
     include_missing: bool = False,
     aggregate_profiles: bool = True,
     max_nodes: int | None = None,
+    method: str = "grapetree_classic",
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[str]]:
     """Build the MST for a large profile table using the packed path."""
+    if method not in ("grapetree_classic", "grapetree_v2", "edmonds"):
+        raise ValueError(f"Unsupported fast MST method: {method!r}")
+
     table = parse_packed_table(tsv_text, metadata_text)
     groups = _group_profiles(table)
     group_keys = list(groups.keys())
@@ -538,21 +547,9 @@ def build_fast_mst(
     node_count = len(group_members) if aggregate_profiles else len(table.labels)
     if max_nodes is not None and node_count > max_nodes:
         raise ValueError(
-            "too many nodes for MST method 'grapetree_classic': "
+            f"too many nodes for MST method {method!r}: "
             f"{node_count} > {max_nodes}; use a cheaper method or fewer samples"
         )
-
-    distances = _distance_matrix(codes)
-    weights = _eburst_weights(
-        distances,
-        [len(members) for members in group_members],
-    )
-    costs = distances
-    np.rint(costs, out=costs)
-    for start in range(0, costs.shape[0], 512):
-        stop = min(start + 512, costs.shape[0])
-        costs[start:stop] += (weights[start:stop, None] + weights[None, :]) / 2.0
-    parents = _prim_mst(costs)
 
     with_loci = len(group_members) <= PAYLOAD_LOCI_NODES
 
@@ -617,38 +614,90 @@ def build_fast_mst(
     for index, node in enumerate(nodes):
         node["id"] = index
 
+    # Each spec is (source_group_index, target_group_index, sort_cost).
     edge_specs: list[tuple[int, int, float]] = []
-    for child in range(1, len(group_members)):
-        parent = int(parents[child])
-        if parent < 0:
-            continue
-        edge_specs.append((child, parent, float(costs[parent, child])))
-    top_children = (
+    if len(group_members) > 1:
+        if method == "grapetree_classic":
+            distances = _distance_matrix(codes)
+            weights = _eburst_weights(
+                distances,
+                [len(members) for members in group_members],
+            )
+            costs = distances
+            np.rint(costs, out=costs)
+            for start in range(0, costs.shape[0], 512):
+                stop = min(start + 512, costs.shape[0])
+                costs[start:stop] += (
+                    weights[start:stop, None] + weights[None, :]
+                ) / 2.0
+            parents = _prim_mst(costs)
+            for child in range(1, len(group_members)):
+                parent = int(parents[child])
+                if parent < 0:
+                    continue
+                edge_specs.append((parent, child, float(costs[parent, child])))
+        elif method == "grapetree_v2":
+            v2_codes = encode_v2_packed_codes(codes, table.tokens)
+            edge_specs = solve_grapetree_v2_from_codes(
+                v2_codes,
+                [len(members) for members in group_members],
+                include_missing=include_missing,
+            )
+        else:
+            rep_labels = (
+                [
+                    str(nodes[payload_index[group_index]]["label"])
+                    for group_index in range(len(group_members))
+                ]
+                if aggregate_profiles
+                else [table.labels[members[0]] for members in group_members]
+            )
+            ed_specs = solve_edmonds_from_codes(
+                codes.astype(np.int32, copy=False),
+                rep_labels,
+                include_missing=include_missing,
+            )
+            edge_specs = [(src, tgt, float(comb)) for src, tgt, comb in ed_specs]
+
+    top_edge_indices = (
         set()
         if with_loci
         else {
-            child
-            for child, _parent, _cost in sorted(edge_specs, key=lambda item: -item[2])[
-                :PAYLOAD_LOCI_TOP_EDGES
-            ]
+            idx
+            for idx, _spec in sorted(
+                enumerate(edge_specs), key=lambda item: -item[1][2]
+            )[:PAYLOAD_LOCI_TOP_EDGES]
         }
     )
-    edges: list[dict[str, object]] = []
-    for child, parent, _cost in edge_specs:
-        source_id = payload_index[parent]
-        target_id = payload_index[child]
+    rep_edges_with_cost: list[tuple[float, dict[str, object]]] = []
+    for idx, (src_group, tgt_group, sort_cost) in enumerate(edge_specs):
+        source_id = payload_index[src_group]
+        target_id = payload_index[tgt_group]
         edge = _edge_payload(
             table,
-            representative_indexes[parent],
-            representative_indexes[child],
+            representative_indexes[src_group],
+            representative_indexes[tgt_group],
             str(nodes[source_id]["label"]),
             str(nodes[target_id]["label"]),
             include_missing=include_missing,
-            with_loci=with_loci or child in top_children,
+            with_loci=with_loci or idx in top_edge_indices,
         )
         edge["source"] = source_id
         edge["target"] = target_id
-        edges.append(edge)
+        rep_edges_with_cost.append((sort_cost, edge))
+
+    if method in ("grapetree_v2", "edmonds"):
+        rep_edges_with_cost.sort(
+            key=lambda item: (
+                item[0],
+                int(item[1]["asymmetric_weight"]),  # type: ignore[arg-type] - int payload field
+                str(item[1]["source_label"]).lower(),
+                str(item[1]["target_label"]).lower(),
+                int(item[1]["source"]),  # type: ignore[arg-type] - int payload field
+                int(item[1]["target"]),  # type: ignore[arg-type] - int payload field
+            )
+        )
+    edges = [edge for _cost, edge in rep_edges_with_cost]
 
     if not aggregate_profiles:
         for group_index, members in enumerate(group_members):

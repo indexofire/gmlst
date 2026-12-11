@@ -17,6 +17,13 @@ from gmlst.commands.common import (
 from gmlst.visual.mst_shared import _MAX_COMBINED_CELLS, validate_tsv_scale
 
 
+def is_force_large(ctx: click.Context) -> bool:
+    """Return True when ``--force-large`` was passed on the visual group."""
+    if ctx.params.get("force_large"):
+        return True
+    return bool(ctx.parent is not None and ctx.parent.params.get("force_large"))
+
+
 def maybe_validate_tsv_scale(
     ctx: click.Context,
     tsv_text: str,
@@ -28,8 +35,9 @@ def maybe_validate_tsv_scale(
     Scale violations from :func:`validate_tsv_scale` are re-raised as
     Click usage errors.
     """
-    if ctx.parent is not None and ctx.parent.params.get("force_large"):
-        state = ctx.parent.ensure_object(dict)
+    if is_force_large(ctx):
+        target_ctx = ctx.parent if ctx.parent is not None else ctx
+        state = target_ctx.ensure_object(dict)
         if not state.get("force_large_warned"):
             click.echo(
                 "Warning: bypassing TSV scale limits because --force-large is active.",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from typing import cast
 
 import numpy as np
 import pytest
@@ -115,10 +116,16 @@ def test_fast_mst_edge_weights_match_profile_difference(
         for node in _aggregate_profiles(parsed)[0]
         for member in node.members
     }
-    payload_by_id = {int(node["id"]): node for node in nodes}
+    payload_by_id = {int(cast(int, node["id"])): node for node in nodes}
     for edge in edges:
-        left = member_to_node[str(payload_by_id[int(edge["source"])]["members"][0])]
-        right = member_to_node[str(payload_by_id[int(edge["target"])]["members"][0])]
+        src_members = cast(
+            list[str], payload_by_id[int(cast(int, edge["source"]))]["members"]
+        )
+        tgt_members = cast(
+            list[str], payload_by_id[int(cast(int, edge["target"]))]["members"]
+        )
+        left = member_to_node[str(src_members[0])]
+        right = member_to_node[str(tgt_members[0])]
         weight, _ = _profile_difference(
             left.profile,
             right.profile,
@@ -215,8 +222,8 @@ def test_fast_mst_mismatch_loci_are_locus_names() -> None:
     assert len(nodes) <= 2000  # locus lists are included on this path
     locus_names = set(table.loci)
     for edge in edges:
-        assert set(edge["mismatch_loci"]) <= locus_names
-        assert set(edge["asymmetric_mismatch_loci"]) <= locus_names
+        assert set(cast(list[str], edge["mismatch_loci"])) <= locus_names
+        assert set(cast(list[str], edge["asymmetric_mismatch_loci"])) <= locus_names
 
 
 def test_packed_distance_with_no_comparable_loci_matches_reference() -> None:
@@ -240,6 +247,7 @@ def test_packed_distance_with_no_comparable_loci_matches_reference() -> None:
     expected = np.asarray(_normalized_symmetric_distance(nodes, loci))
     actual = fast_mst._distance_matrix(table.codes)
     assert np.allclose(actual, expected, atol=1e-5)
+    assert float(actual[0, 1]) == pytest.approx(4.0)
 
 
 def test_fast_eburst_weights_match_reference_below_cap() -> None:
@@ -301,3 +309,47 @@ def test_fast_mst_keeps_loci_for_top_edges_above_the_cutoff() -> None:
     kept = [edge for edge in edges if edge["mismatch_loci"]]
     assert len(kept) == fast_mst.PAYLOAD_LOCI_TOP_EDGES
     assert all(edge["mismatch_loci"] == ["L1"] for edge in kept)
+
+
+@pytest.mark.parametrize("method", ["grapetree_v2", "edmonds"])
+@pytest.mark.parametrize("include_missing", [False, True])
+@pytest.mark.parametrize("aggregate_profiles", [True, False])
+def test_fast_mst_matches_slow_path_for_v2_and_edmonds(
+    method: str,
+    include_missing: bool,
+    aggregate_profiles: bool,
+) -> None:
+    """Packed fast path must produce identical trees to slow path for v2 & edmonds."""
+    base_tsv = _make_tsv(30, 18, seed=13, missing_rate=0.12)
+    lines = base_tsv.splitlines()
+    # Add duplicates and EnteroBase '0'/'N' missing tokens to exercise aggregation.
+    for idx in (1, 2, 5):
+        parts = lines[idx].split("\t")
+        parts[0] = parts[0] + "_dup"
+        lines.append("\t".join(parts))
+    lines.append(
+        "S_ZERO\tsenterica\t100\t"
+        + "\t".join(
+            "0" if k % 3 == 0 else ("N" if k % 5 == 0 else "101") for k in range(18)
+        )
+    )
+    tsv = "\n".join(lines)
+
+    nodes_slow, edges_slow, meta_slow = build_mst_from_tsv(
+        tsv,
+        include_missing=include_missing,
+        aggregate_profiles=aggregate_profiles,
+        method=method,  # type: ignore[arg-type] - parametrized valid literal
+    )
+    nodes_fast, edges_fast, meta_fast = build_fast_mst(
+        tsv,
+        include_missing=include_missing,
+        aggregate_profiles=aggregate_profiles,
+        method=method,
+    )
+
+    assert meta_fast == meta_slow
+    assert [(n["id"], n["label"], n["members"]) for n in nodes_fast] == [
+        (n["id"], n["label"], n["members"]) for n in nodes_slow
+    ]
+    assert edges_fast == edges_slow

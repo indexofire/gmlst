@@ -433,6 +433,86 @@ def _to_payload(edges: list[DirectedEdge]) -> list[dict[str, object]]:
     ]
 
 
+def encode_v2_packed_codes(
+    rep_codes: np.ndarray,
+    locus_tokens: list[tuple[str, ...]],
+) -> np.ndarray:
+    """Convert PackedTable representative codes into sorted-token int32 v2 codes."""
+    n = int(rep_codes.shape[0])
+    n_loci = int(rep_codes.shape[1]) if rep_codes.ndim == 2 else 0
+    out = np.zeros((n, n_loci), dtype=np.int32)
+    if n == 0 or n_loci == 0:
+        return out
+    for j in range(n_loci):
+        toks = locus_tokens[j]
+        if len(toks) <= 1:
+            continue
+        ranked = sorted(
+            (tok, old_code) for old_code, tok in enumerate(toks) if old_code > 0 and tok
+        )
+        if not ranked:
+            continue
+        remap = np.zeros(len(toks), dtype=np.int32)
+        for new_rank, (_tok, old_code) in enumerate(ranked, start=1):
+            remap[old_code] = new_rank
+        out[:, j] = remap[rep_codes[:, j]]
+    return out
+
+
+def solve_grapetree_v2_from_codes(
+    codes: np.ndarray,
+    group_sizes: list[int],
+    *,
+    include_missing: bool,
+) -> list[tuple[int, int, float]]:
+    """Run GrapeTree v2 (MSTreeV2) directly on sorted-token ``int32`` codes.
+
+    Returns ``[(orig_src, orig_tgt, combined_weight), ...]`` over ``0..n-1``.
+    """
+    n = int(codes.shape[0])
+    if n <= 1:
+        return []
+    n_loci = int(codes.shape[1]) if codes.ndim == 2 else 0
+    if n_loci == 0:
+        return [(0, idx, 0.0) for idx in range(1, n)]
+
+    perm = np.lexsort(codes.T)
+    p_codes = codes[perm]
+    p_sizes = [group_sizes[int(idx)] for idx in perm]
+
+    dist = _asymmetric_distance_matrix(p_codes, include_missing=include_missing)
+    weights = _harmonic_weights(dist, p_sizes)
+    work = dist.copy()
+    shortcuts, presence = _shortcut_links_and_contract(work, weights)
+
+    branches: list[tuple[int, int, float]] = []
+    if presence.size > 1:
+        sub = (
+            np.round(work[np.ix_(presence, presence)], 0).astype(np.float64)
+            + weights[presence, None]
+        )
+        np.fill_diagonal(sub, np.inf)
+        for u_sub, v_sub in solve_rootless_arborescence(sub):
+            branches.append(
+                (
+                    int(presence[u_sub]),
+                    int(presence[v_sub]),
+                    float(int(sub[u_sub, v_sub])),
+                )
+            )
+    branches.extend(shortcuts)
+
+    recrafted_pairs = _branch_recraft_v2(branches, dist, weights, n_loci)
+    return [
+        (
+            int(perm[u_p]),
+            int(perm[v_p]),
+            float(round(float(dist[u_p, v_p]))) + float(weights[u_p]),
+        )
+        for u_p, v_p in recrafted_pairs
+    ]
+
+
 def build_grapetree_v2_mst(
     nodes: list[MstNode],
     loci: list[str],
@@ -470,38 +550,13 @@ def build_grapetree_v2_mst(
         return _to_payload(zero_edges)
 
     codes = _encode_v2_profiles(nodes, n_loci)
-    perm = np.lexsort(codes.T)
-    p_codes = codes[perm]
-    p_sizes = [len(nodes[int(idx)].members) for idx in perm]
-
-    dist = _asymmetric_distance_matrix(p_codes, include_missing=include_missing)
-    weights = _harmonic_weights(dist, p_sizes)
-    work = dist.copy()
-    shortcuts, presence = _shortcut_links_and_contract(work, weights)
-
-    branches: list[tuple[int, int, float]] = []
-    if presence.size > 1:
-        sub = (
-            np.round(work[np.ix_(presence, presence)], 0).astype(np.float64)
-            + weights[presence, None]
-        )
-        np.fill_diagonal(sub, np.inf)
-        for u_sub, v_sub in solve_rootless_arborescence(sub):
-            branches.append(
-                (
-                    int(presence[u_sub]),
-                    int(presence[v_sub]),
-                    float(int(sub[u_sub, v_sub])),
-                )
-            )
-    branches.extend(shortcuts)
-
-    recrafted_pairs = _branch_recraft_v2(branches, dist, weights, n_loci)
+    group_sizes = [len(node.members) for node in nodes]
+    solved = solve_grapetree_v2_from_codes(
+        codes, group_sizes, include_missing=include_missing
+    )
 
     mst_edges: list[DirectedEdge] = []
-    for u_p, v_p in recrafted_pairs:
-        orig_src = int(perm[u_p])
-        orig_tgt = int(perm[v_p])
+    for orig_src, orig_tgt, combined in solved:
         symmetric_weight, mismatch_loci = _profile_difference(
             nodes[orig_src].profile,
             nodes[orig_tgt].profile,
@@ -514,7 +569,6 @@ def build_grapetree_v2_mst(
             loci,
             include_missing=include_missing,
         )
-        combined = float(round(float(dist[u_p, v_p]))) + float(weights[u_p])
         mst_edges.append(
             DirectedEdge(
                 source=orig_src,
@@ -558,7 +612,7 @@ def _normalized_symmetric_distance(
                 if comparable > 0:
                     distance = (diffs + 0.01) * n_total / (comparable + 0.01)
                 else:
-                    distance = 0.01 * n_total
+                    distance = float(n_total)
                 dist[i][j] = distance
                 dist[j][i] = distance
         return dist
@@ -583,7 +637,7 @@ def _normalized_symmetric_distance(
             if comparable > 0:
                 distance = (diffs + 0.01) * n_total / (comparable + 0.01)
             else:
-                distance = 0.01 * n_total
+                distance = float(n_total)
             dist[i][j] = distance
             dist[j][i] = distance
     return dist
