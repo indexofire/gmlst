@@ -220,6 +220,7 @@ export function buildSessionJsonPayload(state) {
       color_by: state.colorBy,
       color_scheme: state.colorScheme,
       theme: state.theme,
+      ...(state.locale === "zh" || state.locale === "en" ? { locale: state.locale } : {}),
       table_query: state.tableQuery,
       table_sort_key: state.tableSortKey,
       table_sort_direction: state.tableSortDirection,

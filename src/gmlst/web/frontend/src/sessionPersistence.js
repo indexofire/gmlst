@@ -34,6 +34,7 @@ export function parseSessionState(payload) {
     colorBy: options.color_by || "",
     colorScheme: options.color_scheme || "default",
     theme: options.theme || "auto",
+    ...(options.locale === "zh" || options.locale === "en" ? { locale: options.locale } : {}),
     tableQuery: options.table_query || "",
     tableSortKey: options.table_sort_key || "sample_id",
     tableSortDirection: options.table_sort_direction || "asc",

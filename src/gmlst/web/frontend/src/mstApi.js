@@ -70,13 +70,28 @@ export async function fetchMst({
  * @param {object} params
  * @returns {Promise<object>}
  */
-export async function fetchDistanceMatrix({ tsv, metadataTsv, includeMissing, aggregateProfiles, signal }) {
-  return postJson("/api/distance-matrix", {
+export async function fetchDistanceMatrix({
+  tsv,
+  metadataTsv,
+  includeMissing,
+  aggregateProfiles,
+  clusterThreshold,
+  signal,
+}) {
+  const payload = {
     tsv,
     metadata_tsv: metadataTsv,
     include_missing: includeMissing,
     aggregate_profiles: aggregateProfiles,
-  }, signal);
+  };
+  if (
+    clusterThreshold !== undefined &&
+    Number.isFinite(Number(clusterThreshold)) &&
+    Number(clusterThreshold) >= 0
+  ) {
+    payload.cluster_threshold = Math.floor(Number(clusterThreshold));
+  }
+  return postJson("/api/distance-matrix", payload, signal);
 }
 
 /**
@@ -118,4 +133,50 @@ export async function fetchCompareLoci({ tsv, metadataTsv, includeMissing, leftL
     left_label: leftLabel,
     right_label: rightLabel,
   }, signal);
+}
+
+/**
+ * List locally cached schemes available for allele sequence lookups.
+ * @param {object} [params]
+ * @returns {Promise<object>}
+ */
+export async function fetchAvailableSchemes({ signal } = {}) {
+  const init = { method: "GET" };
+  if (signal) init.signal = signal;
+  const response = await fetch("/api/schemes", init);
+  if (!response.ok) {
+    throw new Error(`request failed (status ${response.status})`);
+  }
+  return response.json();
+}
+
+/**
+ * Fetch detailed pairwise allele and nucleotide sequence differences.
+ * @param {object} params
+ * @returns {Promise<object>}
+ */
+export async function fetchPairDetail({
+  tsv,
+  metadataTsv,
+  includeMissing,
+  aggregateProfiles,
+  leftLabel,
+  rightLabel,
+  scheme,
+  alleleFasta,
+  focusLocus,
+  signal,
+}) {
+  const payload = {
+    tsv,
+    metadata_tsv: metadataTsv || "",
+    include_missing: Boolean(includeMissing),
+    aggregate_profiles: aggregateProfiles !== false,
+    left_label: leftLabel,
+    right_label: rightLabel,
+  };
+  if (scheme) payload.scheme = scheme;
+  if (alleleFasta) payload.allele_fasta = alleleFasta;
+  if (focusLocus) payload.focus_locus = focusLocus;
+  return postJson("/api/pair-detail", payload, signal);
 }

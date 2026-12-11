@@ -98,4 +98,38 @@ test("buildViewSubtitle and buildOverviewMetrics surface errors and view-specifi
     { label: "Loci", value: 3 },
     { label: "Meta", value: 1 },
   ]);
+
+  const langQuery = serializeViewStateParams({
+    nodeScale: 1,
+    edgeLengthScale: 50,
+    locale: "zh",
+  });
+  assert.deepEqual(parseViewStateParams(`?${langQuery}`), { locale: "zh" });
+  assert.deepEqual(parseViewStateParams("?lang=mars"), {});
+
+  const zhSub = buildViewSubtitle({
+    buildJob: { status: "idle", error: "" },
+    analysisView: "matrix",
+    hasMatrixData: true,
+    matrixLabels: ["a", "b"],
+    locale: "zh",
+  });
+  assert.equal(zhSub, "已渲染 2 × 2 距离矩阵。");
+  const zhMetrics = buildOverviewMetrics({
+    analysisView: "graph",
+    metadataFields: ["Region"],
+    matrixLabels: [],
+    hasMatrixData: false,
+    heatmapLabels: [],
+    heatmapLoci: [],
+    compareResultsSummary: null,
+    statsData: null,
+    summary: { nodes: 10, edges: 9, metaFields: 1 },
+    locale: "zh",
+  });
+  assert.deepEqual(zhMetrics, [
+    { label: "节点", value: 10 },
+    { label: "边数", value: 9 },
+    { label: "元数据", value: 1 },
+  ]);
 });

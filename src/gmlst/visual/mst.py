@@ -34,6 +34,7 @@ from gmlst.visual.mst_shared import (
     profile_distance,
     profile_scale,
 )
+from gmlst.visual.pair_detail import strip_aggregated_suffix
 
 MstMethod = Literal["edmonds", "grapetree_v2", "grapetree_classic"]
 
@@ -288,7 +289,9 @@ def build_locus_diff_from_tsv(
     if not loci:
         raise ValueError("No locus columns detected in TSV")
 
-    wanted = {left_label, right_label}
+    left_base = strip_aggregated_suffix(left_label)
+    right_base = strip_aggregated_suffix(right_label)
+    wanted = {left_label, right_label, left_base, right_base}
     profiles: dict[str, tuple[str, ...]] = {}
 
     def consume(row: dict[str, str]) -> None:
@@ -307,11 +310,10 @@ def build_locus_diff_from_tsv(
             if len(profiles) == len(wanted):
                 break
 
-    if left_label not in profiles or right_label not in profiles:
+    left_profile = profiles.get(left_label) or profiles.get(left_base)
+    right_profile = profiles.get(right_label) or profiles.get(right_base)
+    if left_profile is None or right_profile is None:
         raise ValueError("Requested labels not found in profile input")
-
-    left_profile = profiles[left_label]
-    right_profile = profiles[right_label]
     distance, mismatch_loci = _profile_difference(
         left_profile,
         right_profile,

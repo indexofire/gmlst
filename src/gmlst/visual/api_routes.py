@@ -31,6 +31,8 @@ from gmlst.visual.mst import (
     build_result_comparison_from_tsv,
 )
 from gmlst.visual.mst_shared import _MAX_MST_CELLS, validate_tsv_scale
+from gmlst.visual.pair_detail import build_pair_detail_from_tsv
+from gmlst.visual.sequence_diff import list_available_schemes
 
 api_bp = Blueprint("api", __name__, url_prefix="")
 
@@ -288,3 +290,50 @@ def api_compare_results() -> tuple[Any, int]:
         return jsonify({"error": "Result comparison failed"}), 500
 
     return jsonify(comparison), 200
+
+
+@api_bp.get("/api/schemes")
+def api_schemes() -> tuple[Any, int]:
+    """GET locally cached MLST/cgMLST schemes available for sequence diffs."""
+    return jsonify({"schemes": list_available_schemes()}), 200
+
+
+@api_bp.post("/api/pair-detail")
+def api_pair_detail() -> tuple[Any, int]:
+    """POST ``{tsv, left_label, right_label, ...}`` for locus + sequence diff."""
+    try:
+        payload = _require_payload_dict()
+        tsv_text = _parse_text(payload, "tsv")
+        validate_tsv_scale(tsv_text, max_cells=_MAX_MST_CELLS)
+        metadata_text = _parse_text(payload, "metadata_tsv")
+        if metadata_text:
+            validate_tsv_scale(metadata_text)
+        left_label = _parse_text(payload, "left_label")
+        right_label = _parse_text(payload, "right_label")
+        include_missing = _parse_bool(payload, "include_missing", default=False)
+        aggregate_profiles = _parse_bool(
+            payload,
+            "aggregate_profiles",
+            default=True,
+        )
+        scheme_id = _parse_text(payload, "scheme")
+        allele_fasta = _parse_text(payload, "allele_fasta")
+        focus_locus = _parse_text(payload, "focus_locus")
+        detail = build_pair_detail_from_tsv(
+            tsv_text,
+            left_label=left_label,
+            right_label=right_label,
+            include_missing=include_missing,
+            aggregate_profiles=aggregate_profiles,
+            metadata_text=metadata_text,
+            scheme_id=scheme_id,
+            allele_fasta=allele_fasta,
+            focus_locus=focus_locus,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        current_app.logger.exception("Pair detail generation failed", exc_info=exc)
+        return jsonify({"error": "Pair detail generation failed"}), 500
+
+    return jsonify(detail), 200

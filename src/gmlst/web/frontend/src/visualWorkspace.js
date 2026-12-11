@@ -7,6 +7,7 @@ const VALID_LAYOUTS = new Set(["tree", "radial", "grapetree"]);
 const VALID_THEMES = new Set(["light", "dark"]);
 const VALID_MST_METHODS = new Set(["grapetree_classic", "grapetree_v2", "edmonds"]);
 const VALID_LABEL_MODES = new Set(["auto", "all", "off"]);
+const VALID_LOCALES = new Set(["zh", "en"]);
 
 /**
  * Serialize shareable view options into a URL query string (without leading '?').
@@ -30,6 +31,9 @@ export function serializeViewStateParams(state) {
   if (state.labelMode && state.labelMode !== "auto" && VALID_LABEL_MODES.has(state.labelMode)) {
     params.set("label_mode", state.labelMode);
   }
+  if (state.locale && VALID_LOCALES.has(state.locale)) {
+    params.set("lang", state.locale);
+  }
   return params.toString();
 }
 
@@ -46,6 +50,7 @@ export function parseViewStateParams(search) {
   const agg = params.get("agg");
   const method = params.get("method");
   const labelMode = params.get("label_mode");
+  const lang = params.get("lang");
 
   if (color) patch.colorBy = color;
   if (shape) patch.shapeBy = shape;
@@ -57,6 +62,7 @@ export function parseViewStateParams(search) {
     patch.labelMode = labelMode;
     patch.showNodeLabels = labelMode !== "off";
   }
+  if (lang && VALID_LOCALES.has(lang)) patch.locale = lang;
 
   const nodeScale = Number(params.get("node_scale"));
   if (Number.isFinite(nodeScale) && nodeScale >= 0.5 && nodeScale <= 2) {
@@ -123,35 +129,59 @@ export function buildViewSubtitle({
   summaryData,
   statsData,
   statsLine,
+  locale = "en",
 }) {
+  const isZh = locale === "zh";
   if (buildJob?.status === "error" && buildJob.error) {
-    return `Error: ${buildJob.error}`;
+    return isZh ? `错误：${buildJob.error}` : `Error: ${buildJob.error}`;
   }
   switch (analysisView) {
     case "matrix":
       return hasMatrixData
-        ? `Rendered ${matrixLabels.length} × ${matrixLabels.length} distance matrix.`
-        : "No distance matrix yet — build one from your profile table.";
+        ? isZh
+          ? `已渲染 ${matrixLabels.length} × ${matrixLabels.length} 距离矩阵。`
+          : `Rendered ${matrixLabels.length} × ${matrixLabels.length} distance matrix.`
+        : isZh
+          ? "尚未构建距离矩阵 — 请从左侧分型表构建。"
+          : "No distance matrix yet — build one from your profile table.";
     case "heatmap":
       return hasHeatmapData
-        ? `Rendered ${heatmapLabels.length} × ${heatmapLoci.length} allele heatmap.`
-        : "No allele heatmap yet — build one from your profile table.";
+        ? isZh
+          ? `已渲染 ${heatmapLabels.length} × ${heatmapLoci.length} 等位基因热图。`
+          : `Rendered ${heatmapLabels.length} × ${heatmapLoci.length} allele heatmap.`
+        : isZh
+          ? "尚未构建等位基因热图 — 请从左侧分型表构建。"
+          : "No allele heatmap yet — build one from your profile table.";
     case "compare":
       return hasCompareData
-        ? `Compared ${compareResultRows.length} samples across two result sets.`
-        : "No comparison yet — compare two result TSVs to see differences.";
+        ? isZh
+          ? `已完成 ${compareResultRows.length} 株样本的两组结果比对。`
+          : `Compared ${compareResultRows.length} samples across two result sets.`
+        : isZh
+          ? "尚未运行比对 — 请粘贴两组结果 TSV 进行差异分析。"
+          : "No comparison yet — compare two result TSVs to see differences.";
     case "summary":
       return summaryData
-        ? `${summaryData.sample_count} samples · ${summaryData.mst_summary.edges} edges · ${summaryData.cluster_count} clusters`
-        : "Build an MST first to see the analysis summary.";
+        ? isZh
+          ? `${summaryData.sample_count} 样本 · ${summaryData.mst_summary.edges} 条边 · ${summaryData.cluster_count} 个分簇`
+          : `${summaryData.sample_count} samples · ${summaryData.mst_summary.edges} edges · ${summaryData.cluster_count} clusters`
+        : isZh
+          ? "请先构建 MST 以查看分析摘要。"
+          : "Build an MST first to see the analysis summary.";
     case "stats":
       return statsData
-        ? `${statsData.nodeCount} samples · ${statsData.edgeCount} edges · median weight ${statsData.weightMedian}`
-        : "Build an MST first to see statistics.";
+        ? isZh
+          ? `${statsData.nodeCount} 样本 · ${statsData.edgeCount} 条边 · 中位边权 ${statsData.weightMedian}`
+          : `${statsData.nodeCount} samples · ${statsData.edgeCount} edges · median weight ${statsData.weightMedian}`
+        : isZh
+          ? "请先构建 MST 以查看统计分布。"
+          : "Build an MST first to see statistics.";
     default:
       return hasGraphData
         ? statsLine
-        : "No graph rendered yet — build an MST to see sample relationships.";
+        : isZh
+          ? "尚未渲染拓扑图 — 构建 MST 即可查看样本间进化关系。"
+          : "No graph rendered yet — build an MST to see sample relationships.";
   }
 }
 
@@ -168,42 +198,44 @@ export function buildOverviewMetrics({
   compareResultsSummary,
   statsData,
   summary,
+  locale = "en",
 }) {
+  const isZh = locale === "zh";
   const metaFields = metadataFields.length;
   switch (analysisView) {
     case "matrix":
       return [
-        { label: "Samples", value: matrixLabels.length || "-" },
-        { label: "Cells", value: hasMatrixData ? matrixLabels.length ** 2 : "-" },
-        { label: "Meta", value: metaFields },
+        { label: isZh ? "样本" : "Samples", value: matrixLabels.length || "-" },
+        { label: isZh ? "单元格" : "Cells", value: hasMatrixData ? matrixLabels.length ** 2 : "-" },
+        { label: isZh ? "元数据" : "Meta", value: metaFields },
       ];
     case "heatmap":
       return [
-        { label: "Samples", value: heatmapLabels.length || "-" },
-        { label: "Loci", value: heatmapLoci.length || "-" },
-        { label: "Meta", value: metaFields },
+        { label: isZh ? "样本" : "Samples", value: heatmapLabels.length || "-" },
+        { label: isZh ? "位点" : "Loci", value: heatmapLoci.length || "-" },
+        { label: isZh ? "元数据" : "Meta", value: metaFields },
       ];
     case "compare":
       return [
-        { label: "Matched", value: compareResultsSummary?.matched_samples ?? "-" },
-        { label: "Different ST", value: compareResultsSummary?.different_st ?? "-" },
+        { label: isZh ? "匹配" : "Matched", value: compareResultsSummary?.matched_samples ?? "-" },
+        { label: isZh ? "ST 差异" : "Different ST", value: compareResultsSummary?.different_st ?? "-" },
         {
-          label: "Locus diff",
+          label: isZh ? "位点差异" : "Locus diff",
           value: compareResultsSummary?.samples_with_locus_differences ?? "-",
         },
       ];
     case "summary":
     case "stats":
       return [
-        { label: "Samples", value: statsData?.nodeCount ?? "-" },
-        { label: "Edges", value: statsData?.edgeCount ?? "-" },
-        { label: "Meta", value: metaFields },
+        { label: isZh ? "样本" : "Samples", value: statsData?.nodeCount ?? "-" },
+        { label: isZh ? "边数" : "Edges", value: statsData?.edgeCount ?? "-" },
+        { label: isZh ? "元数据" : "Meta", value: metaFields },
       ];
     default:
       return [
-        { label: "Nodes", value: summary.nodes },
-        { label: "Edges", value: summary.edges },
-        { label: "Meta", value: summary.metaFields },
+        { label: isZh ? "节点" : "Nodes", value: summary.nodes },
+        { label: isZh ? "边数" : "Edges", value: summary.edges },
+        { label: isZh ? "元数据" : "Meta", value: summary.metaFields },
       ];
   }
 }

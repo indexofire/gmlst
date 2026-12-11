@@ -96,13 +96,23 @@
   --ring: #93c5fd;
   --ring-width: 2px;
 
-  /* Sidebar (dark panel in both themes for identity) */
-  --sidebar-bg: #1e293b;
-  --sidebar-surface: #334155;
-  --sidebar-border: #475569;
-  --sidebar-text: #e2e8f0;
-  --sidebar-text-muted: #a8bcd4;
-  --sidebar-accent: #60a5fa;
+  /* Sidebar — Precision Bio-Studio (theme-adaptive porcelain + white cards) */
+  --sidebar-rail-bg: #f1f5f9;
+  --sidebar-bg: #f8fafc;
+  --sidebar-surface: #ffffff;
+  --sidebar-surface-subtle: #f1f5f9;
+  --sidebar-input-bg: #ffffff;
+  --sidebar-border: #e2e8f0;
+  --sidebar-border-strong: #cbd5e1;
+  --sidebar-text: #0f172a;
+  --sidebar-text-2: #334155;
+  --sidebar-text-muted: #64748b;
+  --sidebar-accent: #1e40af;
+  --sidebar-accent-subtle: #dbeafe;
+  --sidebar-cta-bg: linear-gradient(180deg, #1d4ed8 0%, #1e40af 100%);
+  --sidebar-cta-text: #ffffff;
+  --sidebar-switch-track: #cbd5e1;
+  --sidebar-card-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
 
   /* Graph specific */
   --graph-bg: #ffffff;
@@ -213,13 +223,23 @@
   --ring: #3b82f6;
   --ring-width: 2px;
 
-  /* Sidebar stays dark */
+  /* Sidebar — Precision Bio-Studio (obsidian rail + elevated graphite cards) */
+  --sidebar-rail-bg: #0b1120;
   --sidebar-bg: #0f172a;
-  --sidebar-surface: #1e293b;
-  --sidebar-border: #334155;
-  --sidebar-text: #e2e8f0;
-  --sidebar-text-muted: #a8bcd4;
+  --sidebar-surface: #162033;
+  --sidebar-surface-subtle: #0b1120;
+  --sidebar-input-bg: #0b1120;
+  --sidebar-border: rgba(148, 163, 184, 0.15);
+  --sidebar-border-strong: rgba(148, 163, 184, 0.28);
+  --sidebar-text: #f8fafc;
+  --sidebar-text-2: #cbd5e1;
+  --sidebar-text-muted: #94a3b8;
   --sidebar-accent: #60a5fa;
+  --sidebar-accent-subtle: rgba(59, 130, 246, 0.2);
+  --sidebar-cta-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  --sidebar-cta-text: #ffffff;
+  --sidebar-switch-track: #334155;
+  --sidebar-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
 
   /* Graph specific */
   --graph-bg: #1e293b;
@@ -316,12 +336,22 @@
     --info: #60a5fa;
     --info-subtle: #1e3a5f;
     --ring: #3b82f6;
+    --sidebar-rail-bg: #0b1120;
     --sidebar-bg: #0f172a;
-    --sidebar-surface: #1e293b;
-    --sidebar-border: #334155;
-    --sidebar-text: #e2e8f0;
-    --sidebar-text-muted: #a8bcd4;
+    --sidebar-surface: #162033;
+    --sidebar-surface-subtle: #0b1120;
+    --sidebar-input-bg: #0b1120;
+    --sidebar-border: rgba(148, 163, 184, 0.15);
+    --sidebar-border-strong: rgba(148, 163, 184, 0.28);
+    --sidebar-text: #f8fafc;
+    --sidebar-text-2: #cbd5e1;
+    --sidebar-text-muted: #94a3b8;
     --sidebar-accent: #60a5fa;
+    --sidebar-accent-subtle: rgba(59, 130, 246, 0.2);
+    --sidebar-cta-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+    --sidebar-cta-text: #ffffff;
+    --sidebar-switch-track: #334155;
+    --sidebar-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
     --graph-bg: #1e293b;
     --graph-grid: #334155;
     --graph-edge: #475569;

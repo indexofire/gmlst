@@ -118,3 +118,14 @@ test("parseSessionState restores view options and the graph payload", () => {
   assert.equal(state.edgeLengthModeAuto, false);
   assert.deepEqual(state.graphData, response);
 });
+
+test("parseSessionState restores valid locale and omits it when absent", () => {
+  const withoutLocale = parseSessionState({ options: {} });
+  assert.equal("locale" in withoutLocale, false);
+
+  const withZh = parseSessionState({ options: { locale: "zh" } });
+  assert.equal(withZh.locale, "zh");
+
+  const withInvalid = parseSessionState({ options: { locale: "fr" } });
+  assert.equal("locale" in withInvalid, false);
+});

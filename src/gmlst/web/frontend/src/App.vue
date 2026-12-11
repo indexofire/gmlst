@@ -55,7 +55,7 @@ import {
   resolveCollapsedNodeSet,
   selectVisibleLabels,
 } from "./visualLayout.js";
-import { DEMO_METADATA_TSV, DEMO_PROFILE_TSV } from "./demoDataset.js";
+import { DEMO_ALLELE_FASTA, DEMO_METADATA_TSV, DEMO_PROFILE_TSV } from "./demoDataset.js";
 
 import {
   parseSessionPayload,
@@ -84,7 +84,15 @@ import LegendBar from "./components/LegendBar.vue";
 import SummaryView from "./components/SummaryView.vue";
 import StatsView from "./components/StatsView.vue";
 import { formatNumber } from "./format.js";
-import { fetchMst, fetchDistanceMatrix, fetchAlleleHeatmap, fetchCompareResults, fetchCompareLoci } from "./mstApi.js";
+import {
+  fetchMst,
+  fetchDistanceMatrix,
+  fetchAlleleHeatmap,
+  fetchCompareResults,
+  fetchCompareLoci,
+  fetchAvailableSchemes,
+  fetchPairDetail,
+} from "./mstApi.js";
 import { parseSessionState } from "./sessionPersistence.js";
 import { buildGraphStats } from "./mstStats.js";
 import {
@@ -112,16 +120,29 @@ import {
   resolveRestoredView,
   serializeViewStateParams,
 } from "./visualWorkspace.js";
+import {
+  LOCALE_STORAGE_KEY,
+  detectInitialLocale,
+  translate,
+} from "./i18n.js";
 
 const VISUAL_TITLE_FALLBACK = "gmlst visual web";
 
-const VIEW_TITLES = {
-  graph: "Minimum spanning tree",
-  matrix: "Distance matrix",
-  heatmap: "Allele heatmap",
-  stats: "Statistics",
-  summary: "Analysis summary",
-  compare: "Result comparison",
+const VIEW_TITLE_KEYS = {
+  graph: "views.graphTitle",
+  matrix: "views.matrixTitle",
+  heatmap: "views.heatmapTitle",
+  stats: "views.statsTitle",
+  summary: "views.summaryTitle",
+  compare: "views.compareTitle",
+};
+
+const TABLE_COL_KEYS = {
+  sample_id: "studio.colSample",
+  ST: "studio.colSt",
+  cluster_id: "studio.colCluster",
+  member_count: "studio.colMembers",
+  profile_key: "studio.colProfile",
 };
 
 export default {
@@ -143,9 +164,11 @@ export default {
         VISUAL_TITLE_FALLBACK,
       buildJob: createJobState(),
       locusDiffJob: createJobState(),
+      pairDetailJob: createJobState(),
       sidebarCollapsed: false,
       isFullscreen: false,
       theme: "auto",
+      locale: "en",
       tsvText: "",
       // Large files are kept in memory but never mirrored into the textarea:
       // a 4 MB TSV in a DOM <textarea> costs ~15 s of layout on first paint.
@@ -169,14 +192,9 @@ export default {
       nodeScale: 1,
       hiddenNonTreeEdges: 0,
       analysisView: "graph",
-      viewTabs: [
-        { id: "graph", label: "Graph" },
-        { id: "matrix", label: "Matrix" },
-        { id: "heatmap", label: "Heatmap" },
-        { id: "stats", label: "Stats" },
-        { id: "summary", label: "Summary" },
-        { id: "compare", label: "Compare" },
-      ],
+      sidebarTab: "data",
+      dataSubTab: "profile",
+      samplesSubTab: "table",
       layoutMode: "grapetree",
       edgeLengthMode: "linear",
       edgeLengthModeAuto: true,
@@ -198,7 +216,9 @@ export default {
       aggregateNodes: false,
       correctnessOverlay: true,
       viewFilterMode: "all",
-      statusMessage: "Load a profile TSV to begin",
+      statusMessage: "",
+      statusKey: "status.idleLoadPrompt",
+      statusParams: {},
       buildError: "",
       statusKind: "",
       metadataFields: [],
@@ -225,12 +245,21 @@ export default {
       compareLeftLabel: "",
       compareRightLabel: "",
       locusDiff: null,
+      alleleFastaText: "",
+      alleleFastaFileName: "",
+      isDemoAlleleFasta: false,
+      availableSchemes: [],
+      selectedSequenceScheme: "auto",
+      pairDetail: null,
+      pairDetailOpen: false,
+      systemPrefersDark: false,
       summary: {
         nodes: "-",
         edges: "-",
         metaFields: "-",
       },
-      statsLine: "No graph rendered yet.",
+      statsLine: "",
+      statsMeta: null,
       legendItems: [],
       hiddenLegendValues: {},
       hoveredLegendValue: null,
@@ -272,6 +301,47 @@ export default {
     };
   },
   computed: {
+    viewTabs() {
+      return [
+        { id: "graph", label: this.t("views.graph") },
+        { id: "matrix", label: this.t("views.matrix") },
+        { id: "heatmap", label: this.t("views.heatmap") },
+        { id: "stats", label: this.t("views.stats") },
+        { id: "summary", label: this.t("views.summary") },
+        { id: "compare", label: this.t("views.compare") },
+      ];
+    },
+    displayStatusMessage() {
+      if (this.statusKey) {
+        return this.t(this.statusKey, this.statusParams);
+      }
+      return this.statusMessage;
+    },
+    localizedStatsLine() {
+      const m = this.statsMeta;
+      if (!m) return this.t("status.statsEmpty");
+      if (m.kind === "mst") {
+        return m.samples
+          ? this.t("status.statsMstWithSamples", { nodes: m.nodes, edges: m.edges, samples: m.samples })
+          : this.t("status.statsMst", { nodes: m.nodes, edges: m.edges });
+      }
+      if (m.kind === "matrix") return this.t("status.statsMatrix", { size: m.size });
+      if (m.kind === "heatmap") {
+        return this.t("status.statsHeatmap", { samples: m.samples, loci: m.loci });
+      }
+      if (m.kind === "compare") return this.t("status.statsCompare", { count: m.count });
+      return this.t("status.statsEmpty");
+    },
+    themeLabel() {
+      if (this.theme === "light") return this.t("topbar.themeLight");
+      if (this.theme === "dark") return this.t("topbar.themeDark");
+      return this.t("topbar.themeAuto");
+    },
+    labelModeText() {
+      if (this.labelMode === "all") return this.t("studio.labelAll");
+      if (this.labelMode === "off") return this.t("studio.labelOff");
+      return this.t("studio.labelAuto");
+    },
     isBuilding() {
       return this.buildJob.status === "loading";
     },
@@ -287,9 +357,9 @@ export default {
     tsvPlaceholder() {
       if (this.tsvFromFile) {
         const source = this.tsvFileName || "file";
-        return `Loaded from ${source} — paste text here to replace it`;
+        return this.t("studio.loadedFromFilePlaceholder", { source });
       }
-      return "Paste cgMLST TSV or #Strain profile here";
+      return this.t("studio.pasteTsvPlaceholder");
     },
     metadataInputValue() {
       return this.metadataFromFile ? "" : this.metadataText;
@@ -297,9 +367,9 @@ export default {
     metadataPlaceholder() {
       if (this.metadataFromFile) {
         const source = this.metadataFileName || "file";
-        return `Loaded from ${source} — paste text here to replace it`;
+        return this.t("studio.loadedFromFilePlaceholder", { source });
       }
-      return "Optional metadata table with ID column or first-column sample IDs";
+      return this.t("studio.metaPlaceholder");
     },
     profilePreview() {
       const text = this.tsvText.trim();
@@ -310,9 +380,7 @@ export default {
       const delimiter = header.includes("\t") ? "\t" : ",";
       const columns = header.split(delimiter).length;
       const samples = Math.max(lines.length - 1, 0);
-      const sampleLabel = samples === 1 ? "sample" : "samples";
-      const columnLabel = columns === 1 ? "column" : "columns";
-      return `Detected ${samples} ${sampleLabel} · ${columns} ${columnLabel}`;
+      return this.t("studio.profilePreview", { samples, columns });
     },
     hasGraphData() {
       return Boolean(this.graphSource?.nodes?.length);
@@ -338,7 +406,8 @@ export default {
       return Boolean(this.compareLeftTsv.trim() && this.compareRightTsv.trim());
     },
     vizTitle() {
-      return VIEW_TITLES[this.analysisView] || "Analysis";
+      const key = VIEW_TITLE_KEYS[this.analysisView];
+      return key ? this.t(key) : this.t("views.fallbackTitle");
     },
     viewSubtitle() {
       return buildViewSubtitle({
@@ -354,7 +423,8 @@ export default {
         compareResultRows: this.compareResultRows,
         summaryData: this.summaryData,
         statsData: this.statsData,
-        statsLine: this.statsLine,
+        statsLine: this.localizedStatsLine,
+        locale: this.locale,
       });
     },
     overviewMetrics() {
@@ -368,6 +438,7 @@ export default {
         compareResultsSummary: this.compareResultsSummary,
         statsData: this.statsData,
         summary: this.summary,
+        locale: this.locale,
       });
     },
     statusKindClass() {
@@ -444,21 +515,13 @@ export default {
       const s = this.statsData;
       const suggestions = [];
       if (s.outliers.length > 0) {
-        suggestions.push(
-          `${s.outliers.length} edges exceed weight 50; check those nodes for imported/divergent strains or data quality issues`,
-        );
+        suggestions.push(this.t("summary.suggestOutliers", { count: s.outliers.length }));
       }
-      suggestions.push(
-        "Compare metadata composition across clusters to identify transmission links",
-      );
+      suggestions.push(this.t("summary.suggestMetadata"));
       if (s.zeroWeightCount > 0) {
-        suggestions.push(
-          `${s.zeroWeightCount} zero-weight edges indicate duplicate profiles — verify they are expected`,
-        );
+        suggestions.push(this.t("summary.suggestZeroWeight", { count: s.zeroWeightCount }));
       }
-      suggestions.push(
-        "High-degree nodes are potential hub strains worth investigating for outbreak links",
-      );
+      suggestions.push(this.t("summary.suggestHubs"));
       return {
         sample_count: s.nodeCount,
         mst_summary: {
@@ -472,6 +535,21 @@ export default {
         outliers: s.outliers,
         suggested_analysis: suggestions,
       };
+    },
+    isDarkTheme() {
+      return this.theme === "dark" || (this.theme === "auto" && this.systemPrefersDark);
+    },
+    pairDetailLoading() {
+      return this.pairDetailJob.status === "loading";
+    },
+    pairDetailError() {
+      return this.pairDetailJob.error || "";
+    },
+    matrixTableRowsEffective() {
+      return this.matrixTableRows.length ? this.matrixTableRows : this.tableRows;
+    },
+    heatmapTableRowsEffective() {
+      return this.heatmapTableRows.length ? this.heatmapTableRows : this.tableRows;
     },
     filteredDistanceMatrixView() {
       const limit = this.matrixRenderLimit;
@@ -710,23 +788,53 @@ export default {
     activeCanvasBadges() {
       const badges = [];
       if (this.clusterFilter) {
-        badges.push({ key: "cluster", label: `Cluster ${this.clusterFilter}`, clear: () => { this.clusterFilter = ""; this.redrawFromLastData(); } });
+        badges.push({
+          key: "cluster",
+          label: this.t("hud.badgeCluster", { id: this.clusterFilter }),
+          clear: () => { this.clusterFilter = ""; this.redrawFromLastData(); },
+        });
       }
       if (this.manualRootId !== null) {
-        badges.push({ key: "root", label: "Manual root", clear: () => this.clearManualRoot() });
+        badges.push({
+          key: "root",
+          label: this.t("hud.badgeManualRoot"),
+          clear: () => this.clearManualRoot(),
+        });
       }
       if (this.viewFilterMode !== "all") {
-        badges.push({ key: "focus", label: `Focus: ${this.viewFilterMode}`, clear: () => { this.viewFilterMode = "all"; this.redrawFromLastData(); } });
+        const modeLabel =
+          this.viewFilterMode === "component"
+            ? this.t("studio.focusComponent")
+            : this.viewFilterMode === "path"
+              ? this.t("studio.focusPath")
+              : this.viewFilterMode;
+        badges.push({
+          key: "focus",
+          label: this.t("hud.badgeFocus", { mode: modeLabel }),
+          clear: () => { this.viewFilterMode = "all"; this.redrawFromLastData(); },
+        });
       }
       if (this.legendSelectValue) {
-        badges.push({ key: "legend", label: `${this.colorBy}: ${this.legendSelectValue}`, clear: () => this.clearNodeSearch() });
+        badges.push({
+          key: "legend",
+          label: `${this.colorBy}: ${this.legendSelectValue}`,
+          clear: () => this.clearNodeSearch(),
+        });
       }
       const hiddenCount = Object.keys(this.hiddenNodeIds).length;
       if (hiddenCount > 0) {
-        badges.push({ key: "hidden", label: `${hiddenCount} hidden`, clear: () => this.showAllHiddenNodes() });
+        badges.push({
+          key: "hidden",
+          label: this.t("hud.badgeHidden", { count: hiddenCount }),
+          clear: () => this.showAllHiddenNodes(),
+        });
       }
       if (this.edgeWeightThreshold > 0) {
-        badges.push({ key: "weight", label: `Dist ≤ ${this.edgeWeightThreshold}`, clear: () => { this.edgeWeightThreshold = 0; this.maxWeight = ""; this.redrawFromLastData(); } });
+        badges.push({
+          key: "weight",
+          label: this.t("hud.badgeDistLe", { value: this.edgeWeightThreshold }),
+          clear: () => { this.edgeWeightThreshold = 0; this.maxWeight = ""; this.redrawFromLastData(); },
+        });
       }
       return badges;
     },
@@ -774,10 +882,33 @@ export default {
         active: this.edgeWeightThreshold <= 0 || bin.lowerBound <= this.edgeWeightThreshold,
       }));
     },
+    studioPaneMeta() {
+      const map = {
+        data: { title: this.t("studio.paneDataTitle"), subtitle: this.t("studio.paneDataSub") },
+        style: { title: this.t("studio.paneStyleTitle"), subtitle: this.t("studio.paneStyleSub") },
+        topology: { title: this.t("studio.paneTopologyTitle"), subtitle: this.t("studio.paneTopologySub") },
+        samples: { title: this.t("studio.paneSamplesTitle"), subtitle: this.t("studio.paneSamplesSub") },
+        export: { title: this.t("studio.paneExportTitle"), subtitle: this.t("studio.paneExportSub") },
+      };
+      return map[this.sidebarTab] || map.data;
+    },
+    maxClusterSamples() {
+      let max = 1;
+      for (const c of this.clusterSummary || []) {
+        const n = Number(c.sample_count) || 0;
+        if (n > max) max = n;
+      }
+      return max;
+    },
   },
   watch: {
     analysisView() {
       this.syncCanvasInteraction();
+    },
+    "multiSelectedNodeIds.length"(nextLen, prevLen) {
+      if (nextLen >= 2 && prevLen < 2 && this.analysisView === "graph") {
+        this.samplesSubTab = "inspect";
+      }
     },
     hoveredLegendValue() {
       this._applyLegendHover();
@@ -803,6 +934,16 @@ export default {
     aggregateProfiles() { this.syncViewStateToUrl(); },
     nodeScale() { this.syncViewStateToUrl(); },
     edgeLengthScale() { this.syncViewStateToUrl(); },
+    locale(next) {
+      document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+      this.syncViewStateToUrl();
+      if (this.hasGraphData && this.analysisView === "graph") {
+        this.$nextTick(() => this.redrawFromLastData());
+      }
+    },
+  },
+  created() {
+    this.initLocale();
   },
   mounted() {
     this._boundCanvas = null;
@@ -825,8 +966,10 @@ export default {
     this._gesture = createGestureState();
     this._buildAbort = null;
     this._locusDiffAbort = null;
+    this._pairDetailAbort = null;
     this._suppressUrlSync = false;
     this.initTheme();
+    this.loadAvailableSchemes();
     if (window.innerWidth <= 700) {
       this.sidebarCollapsed = true;
     }
@@ -848,7 +991,9 @@ export default {
     this._boundKeydown = (event) => this.handleGlobalKeydown(event);
     window.addEventListener("keydown", this._boundKeydown);
     this._themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+    this.systemPrefersDark = Boolean(this._themeMedia.matches);
     this._onThemeMediaChange = () => {
+      this.systemPrefersDark = Boolean(this._themeMedia?.matches);
       if (this.theme === "auto" && this.hasGraphData) {
         this.$nextTick(() => this.redrawFromLastData());
       }
@@ -870,6 +1015,10 @@ export default {
     if (this._locusDiffAbort) {
       this._locusDiffAbort.abort();
       this._locusDiffAbort = null;
+    }
+    if (this._pairDetailAbort) {
+      this._pairDetailAbort.abort();
+      this._pairDetailAbort = null;
     }
     if (this._redrawRaf) {
       cancelAnimationFrame(this._redrawRaf);
@@ -922,6 +1071,74 @@ export default {
     }
   },
   methods: {
+    t(key, params) {
+      return translate(this.locale, key, params);
+    },
+    initLocale() {
+      let saved = "";
+      try {
+        saved = localStorage.getItem(LOCALE_STORAGE_KEY) || "";
+      } catch {
+        saved = "";
+      }
+      const next = detectInitialLocale({
+        search: typeof location !== "undefined" ? location.search : "",
+        storageLocale: saved,
+        navigatorLanguage: typeof navigator !== "undefined" ? navigator.language : "",
+      });
+      this.locale = next;
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+      }
+    },
+    setLocale(nextLocale) {
+      if (nextLocale !== "zh" && nextLocale !== "en") return;
+      this.locale = nextLocale;
+      try {
+        localStorage.setItem(LOCALE_STORAGE_KEY, nextLocale);
+      } catch {
+        // Ignore storage quota / private mode errors
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = nextLocale === "zh" ? "zh-CN" : "en";
+      }
+    },
+    tableColumnLabel(column) {
+      const key = TABLE_COL_KEYS[column.key];
+      return key ? this.t(key) : column.label;
+    },
+    clusterOptionLabel(option) {
+      if (this.locale !== "zh") return option.label;
+      return String(option.label || "").replace(/^Cluster\s+/i, "分簇 ");
+    },
+    inspectKindLabel(kind) {
+      if (kind === "node") return this.t("studio.kindNode");
+      if (kind === "edge") return this.t("studio.kindEdge");
+      if (kind === "layout") return this.t("studio.kindLayout");
+      return kind;
+    },
+    formatInspectLine(line) {
+      const text = String(line || "");
+      if (this.locale !== "zh") return text;
+      if (text.startsWith("members: ")) {
+        return this.t("inspector.lineMembers", { value: text.slice(9) });
+      }
+      if (text.startsWith("samples: ")) {
+        return this.t("inspector.lineSamples", { value: text.slice(9) });
+      }
+      const moreMatch = text.match(/^… \+(\d+) more$/);
+      if (moreMatch) {
+        return this.t("inspector.lineMore", { count: moreMatch[1] });
+      }
+      return text;
+    },
+    formatDiffType(diffType) {
+      if (diffType === "allele_difference") return this.t("studio.diffTypeAllele");
+      if (diffType === "left_missing") return this.t("studio.diffTypeLeftMissing");
+      if (diffType === "right_missing") return this.t("studio.diffTypeRightMissing");
+      if (diffType === "both_missing") return this.t("studio.diffTypeBothMissing");
+      return diffType;
+    },
     toggleFullscreen() {
       if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen().then(() => {
@@ -946,6 +1163,9 @@ export default {
       Object.assign(this, patch);
       if (patch.theme) {
         document.documentElement.setAttribute("data-theme", patch.theme);
+      }
+      if (patch.locale) {
+        document.documentElement.lang = patch.locale === "zh" ? "zh-CN" : "en";
       }
     },
     onLongBranchModeChange() {
@@ -1093,6 +1313,14 @@ export default {
     toggleSidebar() {
       this.sidebarCollapsed = !this.sidebarCollapsed;
     },
+    selectSidebarTab(tabId) {
+      if (!this.sidebarCollapsed && this.sidebarTab === tabId) {
+        this.sidebarCollapsed = true;
+        return;
+      }
+      this.sidebarTab = tabId;
+      this.sidebarCollapsed = false;
+    },
     onNodeSearch() {
       this.legendSelectValue = "";
       this.nodeSearchActive = Boolean(this.nodeSearchQuery.trim());
@@ -1105,6 +1333,8 @@ export default {
       this.redrawFromLastData();
     },
     focusNodeSearchInput() {
+      this.sidebarCollapsed = false;
+      this.sidebarTab = "style";
       this.$nextTick(() => {
         const input = document.getElementById("node-search");
         if (input && typeof input.focus === "function") {
@@ -1151,14 +1381,13 @@ export default {
           return;
         }
         event.preventDefault();
-        const searchInput = document.getElementById("node-search");
-        if (this.analysisView === "graph" && this.hasGraphData && searchInput) {
-          if (this.sidebarCollapsed) {
-            this.sidebarCollapsed = false;
-          }
-          searchInput.focus();
+        if (this.analysisView === "graph" && this.hasGraphData) {
+          this.focusNodeSearchInput();
         } else {
-          document.getElementById("tsv-input")?.focus();
+          this.sidebarCollapsed = false;
+          this.sidebarTab = "data";
+          this.dataSubTab = "profile";
+          this.$nextTick(() => document.getElementById("tsv-input")?.focus());
         }
         return;
       }
@@ -1238,17 +1467,14 @@ export default {
         this.attachCanvasListeners();
         if (Array.isArray(this.graphSource?.nodes) && Array.isArray(this.graphSource?.edges)) {
           this.redrawFromLastData();
+          if (!this.hasFittedCamera) {
+            this.$nextTick(() => this.fitView());
+          }
         }
       });
     },
-    viewAvailable(viewId) {
-      switch (viewId) {
-        case "summary":
-        case "stats":
-          return this.hasGraphData;
-        default:
-          return true;
-      }
+    viewAvailable(_viewId) {
+      return true;
     },
     isViewBuilt(viewId) {
       switch (viewId) {
@@ -1270,36 +1496,51 @@ export default {
       switch (viewId) {
         case "matrix":
           return this.hasMatrixData
-            ? "Distance matrix"
-            : "Not built yet — click to build the distance matrix";
+            ? this.t("views.hintMatrixBuilt")
+            : this.t("views.hintMatrixUnbuilt");
         case "heatmap":
           return this.hasHeatmapData
-            ? "Allele heatmap"
-            : "Not built yet — click to build the allele heatmap";
+            ? this.t("views.hintHeatmapBuilt")
+            : this.t("views.hintHeatmapUnbuilt");
         case "compare":
-          if (this.hasCompareData) return "Result comparison";
+          if (this.hasCompareData) return this.t("views.hintCompareBuilt");
           return this.canCompare
-            ? "Ready to compare — click to run the comparison"
-            : "Not compared yet — paste two result TSVs in the sidebar, then compare";
+            ? this.t("views.hintCompareReady")
+            : this.t("views.hintCompareUnbuilt");
         case "summary":
           return this.hasGraphData
-            ? "Analysis summary"
-            : "Build an MST first to see the analysis summary";
+            ? this.t("views.hintSummaryBuilt")
+            : this.t("views.hintSummaryUnbuilt");
         case "stats":
           return this.hasGraphData
-            ? "Statistics"
-            : "Build an MST first to see statistics";
-        default:
-          return VIEW_TITLES[viewId] || viewId;
+            ? this.t("views.hintStatsBuilt")
+            : this.t("views.hintStatsUnbuilt");
+        default: {
+          const key = VIEW_TITLE_KEYS[viewId];
+          return key ? this.t(key) : viewId;
+        }
       }
     },
     switchAnalysisView(viewId) {
       this.analysisView = viewId;
+      if (
+        (viewId === "stats" || viewId === "summary") &&
+        !this.hasGraphData &&
+        this.hasProfileInput &&
+        !this.isBuilding
+      ) {
+        this.buildMst(viewId);
+      }
     },
     onTsvInput(event) {
       this.tsvFromFile = false;
       this.tsvFileName = "";
       this.tsvText = event.target.value;
+      if (this.isDemoAlleleFasta) {
+        this.alleleFastaText = "";
+        this.alleleFastaFileName = "";
+        this.isDemoAlleleFasta = false;
+      }
     },
     onMetadataInput(event) {
       this.metadataFromFile = false;
@@ -1315,9 +1556,33 @@ export default {
         this.tsvText = await readFileWithSizeCheck(file);
         this.tsvFromFile = true;
         this.tsvFileName = file.name;
-        this.setStatus("ok", "Profile loaded");
+        if (this.isDemoAlleleFasta) {
+          this.alleleFastaText = "";
+          this.alleleFastaFileName = "";
+          this.isDemoAlleleFasta = false;
+        }
+        this.setStatusKey("ok", "status.profileLoaded");
       } catch (error) {
         this.setStatus("error", error.message);
+      }
+    },
+    async onAlleleFastaFileChange(event) {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await readFileWithSizeCheck(file);
+        this.onPairUploadFasta(text, file.name);
+        this.setStatusKey("ok", "status.fastaLoaded", { name: file.name });
+      } catch (error) {
+        this.setStatus("error", error.message);
+      }
+    },
+    async loadAvailableSchemes() {
+      try {
+        const data = await fetchAvailableSchemes();
+        this.availableSchemes = Array.isArray(data?.schemes) ? data.schemes : [];
+      } catch {
+        this.availableSchemes = [];
       }
     },
     async onMetadataFileChange(event) {
@@ -1329,7 +1594,7 @@ export default {
         this.metadataText = await readFileWithSizeCheck(file);
         this.metadataFromFile = true;
         this.metadataFileName = file.name;
-        this.setStatus("ok", "Metadata loaded");
+        this.setStatusKey("ok", "status.metadataLoaded");
       } catch (error) {
         this.setStatus("error", error.message);
       }
@@ -1342,9 +1607,9 @@ export default {
       try {
         const payload = parseSessionPayload(await readFileWithSizeCheck(file));
         this.applySessionPayload(payload);
-        this.setStatus("ok", "Session restored");
+        this.setStatusKey("ok", "status.sessionRestored");
       } catch (error) {
-        this.setStatus("error", `Failed to load session: ${error.message}`);
+        this.setStatusKey("error", "status.sessionLoadFailed", { error: error.message });
       }
     },
     nodeLabelText(node) {
@@ -1411,6 +1676,9 @@ export default {
       this.metadataText = DEMO_METADATA_TSV;
       this.metadataFromFile = false;
       this.metadataFileName = "";
+      this.alleleFastaText = DEMO_ALLELE_FASTA;
+      this.alleleFastaFileName = "demo_cgmlst_alleles.fasta";
+      this.isDemoAlleleFasta = true;
       await this.buildMst();
     },
     setLayoutMode(mode) {
@@ -1456,7 +1724,15 @@ export default {
     formatNumber,
     setStatus(kind, message) {
       this.statusKind = kind;
+      this.statusKey = "";
+      this.statusParams = {};
       this.statusMessage = message;
+    },
+    setStatusKey(kind, key, params = {}) {
+      this.statusKind = kind;
+      this.statusKey = key;
+      this.statusParams = params;
+      this.statusMessage = "";
     },
     clearSvg() {
       this._graphBounds = null;
@@ -1475,8 +1751,12 @@ export default {
       this.summary.nodes = nodeCount;
       this.summary.edges = edgeCount;
       this.summary.metaFields = this.metadataFields.length;
-      const sampleText = sampleCount ? ` from ${sampleCount} samples` : "";
-      this.statsLine = `Rendered ${nodeCount} nodes and ${edgeCount} edges${sampleText}.`;
+      this.statsMeta = {
+        kind: "mst",
+        nodes: nodeCount,
+        edges: edgeCount,
+        samples: sampleCount || 0,
+      };
     },
     onThresholdChange() {
       this.maxWeight = this.edgeWeightThreshold > 0 ? String(this.edgeWeightThreshold) : "";
@@ -1530,7 +1810,11 @@ export default {
       this.nodeSearchQuery = "";
       this.legendSelectValue = value;
       this.redrawFromLastData();
-      this.setStatus("ok", `Selected ${count} nodes with ${this.colorBy} = ${value}`);
+      this.setStatusKey("ok", "status.selectedLegendNodes", {
+        count,
+        field: this.colorBy,
+        value,
+      });
     },
     legendItemStyle(item) {
       return legendItemStyle(item, this.hiddenLegendValues);
@@ -1775,15 +2059,15 @@ export default {
       const mismatchLoci = edge.mismatch_loci || [];
       const mismatchCount = Number(edge.mismatch_count ?? mismatchLoci.length);
       const lines = [
-        `distance: ${edge.weight}`,
-        `source: ${edge.source_label}`,
-        `target: ${edge.target_label}`,
-        `mismatch loci: ${mismatchCount}`,
+        this.t("inspector.lineDistance", { value: edge.weight }),
+        this.t("inspector.lineSource", { value: edge.source_label }),
+        this.t("inspector.lineTarget", { value: edge.target_label }),
+        this.t("inspector.lineMismatchLoci", { value: mismatchCount }),
       ];
       if (mismatchLoci.length) {
-        lines.push(`loci: ${mismatchLoci.join(", ")}`);
+        lines.push(this.t("inspector.lineLoci", { value: mismatchLoci.join(", ") }));
       } else if (mismatchCount > 0) {
-        lines.push("locus list omitted for large trees — use Compare for details");
+        lines.push(this.t("inspector.lineLociOmitted"));
       }
       const point = this.eventClientPoint(event);
       if (!point) {
@@ -1852,7 +2136,7 @@ export default {
       this.redrawFromLastData();
     },
     clearDraggedLayout() {
-      if (Object.keys(this.nodePositionOverrides).length > 0 && !confirm("Reset all dragged node positions?")) return;
+      if (Object.keys(this.nodePositionOverrides).length > 0 && !confirm(this.t("studio.resetDragConfirm"))) return;
       this.nodePositionOverrides = {};
       this.redrawFromLastData();
     },
@@ -2024,9 +2308,9 @@ export default {
         // Restored sessions carry the full inputs; keep multi-megabyte text out
         // of the textareas (see the note on tsvFromFile).
         this.tsvFromFile = this.tsvText.length > 50_000;
-        this.tsvFileName = this.tsvFromFile ? "saved session" : "";
+        this.tsvFileName = this.tsvFromFile ? this.t("studio.savedSessionSource") : "";
         this.metadataFromFile = this.metadataText.length > 50_000;
-        this.metadataFileName = this.metadataFromFile ? "saved session" : "";
+        this.metadataFileName = this.metadataFromFile ? this.t("studio.savedSessionSource") : "";
         this.nodeSearchActive = Boolean(this.nodeSearchQuery.trim());
         this.hoveredLegendValue = null;
         if (this.edgeLengthModeAuto && this.graphSource) {
@@ -2036,6 +2320,9 @@ export default {
           document.documentElement.setAttribute("data-theme", this.theme);
         } else {
           document.documentElement.removeAttribute("data-theme");
+        }
+        if (restored.locale === "zh" || restored.locale === "en") {
+          this.setLocale(restored.locale);
         }
       } finally {
         this._suppressUrlSync = false;
@@ -2165,9 +2452,20 @@ export default {
       g.appendChild(rightTick);
 
       const text = document.createElementNS(ns, "text");
-      const modeSuffix = this.edgeLengthMode === "linear" ? "" : ` · ${this.edgeLengthMode}`;
-      const labelStr = `${barWeight} allele${barWeight > 1 ? "s" : ""}${modeSuffix}`;
-      const bgWidth = Math.max(barLen + 20, labelStr.length * 6.8 + 18);
+      const modeSuffix =
+        this.edgeLengthMode === "log"
+          ? this.t("hud.scaleBarModeLog")
+          : this.edgeLengthMode === "sqrt"
+            ? this.t("hud.scaleBarModeSqrt")
+            : "";
+      const baseStr =
+        barWeight === 1
+          ? this.t("hud.scaleBarOneAllele")
+          : this.t("hud.scaleBarAlleles", { n: barWeight });
+      const labelStr = `${baseStr}${modeSuffix}`;
+      const cjkCount = (labelStr.match(/[\u4e00-\u9fff]/g) || []).length;
+      const estTextW = cjkCount * 11.5 + (labelStr.length - cjkCount) * 6.8;
+      const bgWidth = Math.max(barLen + 20, estTextW + 20);
       bg.setAttribute("width", String(bgWidth));
       text.setAttribute("x", String(Math.max(barLen / 2, (bgWidth - 16) / 2)));
       text.setAttribute("y", "-7");
@@ -2618,19 +2916,23 @@ export default {
     },
     refreshInspectionSummary(layoutData) {
       const lines = [];
-      lines.push(`root id: ${layoutData.rootId ?? "-"}`);
-      lines.push(`components: ${layoutData.componentCount}`);
-      lines.push(`view filter: ${this.viewFilterMode}`);
-      lines.push(`layout mode: ${this.layoutMode}`);
+      lines.push(this.t("inspector.lineRootId", { value: layoutData.rootId ?? "-" }));
+      lines.push(this.t("inspector.lineComponents", { value: layoutData.componentCount }));
+      lines.push(this.t("inspector.lineViewFilter", { value: this.viewFilterMode }));
+      lines.push(this.t("inspector.lineLayoutMode", { value: this.layoutMode }));
       if (this.manualRootId !== null) {
-        lines.push(`manual root override: ${this.manualRootId}`);
+        lines.push(this.t("inspector.lineManualRoot", { value: this.manualRootId }));
       }
       if (Object.keys(this.nodePositionOverrides).length > 0) {
-        lines.push(`dragged nodes: ${Object.keys(this.nodePositionOverrides).length}`);
+        lines.push(
+          this.t("inspector.lineDraggedNodes", {
+            value: Object.keys(this.nodePositionOverrides).length,
+          }),
+        );
       }
       this.inspectedItem = {
         kind: "layout",
-        title: "Layout diagnostics",
+        title: this.t("inspector.layoutDiagnosticsTitle"),
         lines,
       };
     },
@@ -4108,7 +4410,7 @@ export default {
       this.buildError = "";
       this.buildJob = dismissJobError(this.buildJob);
       if (this.statusKind === "error") {
-        this.setStatus("idle", this.hasAnyResult ? "Ready" : "Load a profile TSV to begin");
+        this.setStatusKey("idle", this.hasAnyResult ? "status.ready" : "status.idleLoadPrompt");
       }
     },
     _resetViewState(data, view) {
@@ -4129,7 +4431,12 @@ export default {
       this.compareLeftLabel = "";
       this.compareRightLabel = "";
       this.locusDiff = null;
-      this.suggestedColorFields = data.suggested_color_fields || [];
+      this.pairDetail = null;
+      this.pairDetailOpen = false;
+      this.pairDetailJob = createJobState();
+      if (Array.isArray(data.suggested_color_fields)) {
+        this.suggestedColorFields = data.suggested_color_fields;
+      }
       // Node ids and category values are dataset-specific: never carry
       // collapse/hide/colour/search state across a new result.
       this.manualRootId = null;
@@ -4170,14 +4477,16 @@ export default {
         this.colorBy = data.default_color_field;
       }
     },
-    async buildMst() {
+    async buildMst(targetView = "graph") {
       if (this.isBuilding) return;
+      const resolvedView =
+        typeof targetView === "string" && targetView ? targetView : "graph";
       this.buildJob = startJob(this.buildJob);
       const reqId = this.buildJob.requestId;
       if (this._buildAbort) this._buildAbort.abort();
       this._buildAbort = new AbortController();
       try {
-        this.setStatus("ok", "Building MST...");
+        this.setStatusKey("ok", "status.buildingMst");
         const data = await fetchMst({
           tsv: this.tsvText,
           metadataTsv: this.metadataText,
@@ -4189,7 +4498,7 @@ export default {
         });
         if (this.buildJob.requestId !== reqId) return;
 
-        this._resetViewState(data, "graph");
+        this._resetViewState(data, resolvedView);
         this.graphData = data;
         this.hasFittedCamera = false;
         if (this.edgeLengthModeAuto) {
@@ -4228,19 +4537,21 @@ export default {
         this.clusterSummary = data.cluster_summary || [];
         this.heatmapLocusQuery = "";
         this.edgeWeightThreshold = this.maxWeight ? Number(this.maxWeight) : 0;
-        await this.$nextTick();
-        this.redrawFromLastData();
-        await this.$nextTick();
-        this.fitView();
+        if (resolvedView === "graph") {
+          await this.$nextTick();
+          this.redrawFromLastData();
+          await this.$nextTick();
+          this.fitView();
+        }
         this.buildError = "";
         this.buildJob = finishJob(this.buildJob, reqId);
-        this.setStatus(
+        this.setStatusKey(
           "ok",
-          this.aggregateProfiles ? "Profile MST rendered" : "Sample MST rendered",
+          this.aggregateProfiles ? "status.mstProfileRendered" : "status.mstSampleRendered",
         );
       } catch (error) {
         if (isAbortError(error)) return;
-        const msg = error.message || "Failed to build MST";
+        const msg = error.message || this.t("status.mstFailed");
         this.buildJob = failJob(this.buildJob, reqId, msg);
         this.buildError = msg;
         this.setStatus("error", msg);
@@ -4254,12 +4565,13 @@ export default {
       if (this._buildAbort) this._buildAbort.abort();
       this._buildAbort = new AbortController();
       try {
-        this.setStatus("ok", "Building distance matrix...");
+        this.setStatusKey("ok", "status.buildingMatrix");
         const data = await fetchDistanceMatrix({
           tsv: this.tsvText,
           metadataTsv: this.metadataText,
           includeMissing: this.includeMissing,
           aggregateProfiles: this.aggregateProfiles,
+          clusterThreshold: this.clusterThreshold,
           signal: this._buildAbort.signal,
         });
         if (this.buildJob.requestId !== reqId) return;
@@ -4271,13 +4583,13 @@ export default {
         this.matrixTableRows = data.table_rows || [];
         this.clearSvg();
         this.updateSummary(this.matrixLabels.length, "-", this.matrixLabels.length);
-        this.statsLine = `Rendered ${this.matrixLabels.length} × ${this.matrixLabels.length} distance matrix.`;
+        this.statsMeta = { kind: "matrix", size: this.matrixLabels.length };
         this.buildError = "";
         this.buildJob = finishJob(this.buildJob, reqId);
-        this.setStatus("ok", "Distance matrix rendered");
+        this.setStatusKey("ok", "status.matrixRendered");
       } catch (error) {
         if (isAbortError(error)) return;
-        const msg = error.message || "Failed to build distance matrix";
+        const msg = error.message || this.t("status.matrixFailed");
         this.buildJob = failJob(this.buildJob, reqId, msg);
         this.buildError = msg;
         this.setStatus("error", msg);
@@ -4291,7 +4603,7 @@ export default {
       if (this._buildAbort) this._buildAbort.abort();
       this._buildAbort = new AbortController();
       try {
-        this.setStatus("ok", "Building allele heatmap...");
+        this.setStatusKey("ok", "status.buildingHeatmap");
         const data = await fetchAlleleHeatmap({
           tsv: this.tsvText,
           metadataTsv: this.metadataText,
@@ -4308,13 +4620,17 @@ export default {
         this.heatmapLocusQuery = "";
         this.clearSvg();
         this.updateSummary(this.heatmapLabels.length, "-", this.heatmapLabels.length);
-        this.statsLine = `Rendered ${this.heatmapLabels.length} × ${this.heatmapLoci.length} allele heatmap.`;
+        this.statsMeta = {
+          kind: "heatmap",
+          samples: this.heatmapLabels.length,
+          loci: this.heatmapLoci.length,
+        };
         this.buildError = "";
         this.buildJob = finishJob(this.buildJob, reqId);
-        this.setStatus("ok", "Allele heatmap rendered");
+        this.setStatusKey("ok", "status.heatmapRendered");
       } catch (error) {
         if (isAbortError(error)) return;
-        const msg = error.message || "Failed to build allele heatmap";
+        const msg = error.message || this.t("status.heatmapFailed");
         this.buildJob = failJob(this.buildJob, reqId, msg);
         this.buildError = msg;
         this.setStatus("error", msg);
@@ -4322,7 +4638,7 @@ export default {
       }
     },
     resetSession() {
-      if (!window.confirm("Clear the loaded data and the current analysis result?")) {
+      if (!window.confirm(this.t("studio.resetConfirm"))) {
         return;
       }
       this.stopTimeline();
@@ -4334,18 +4650,28 @@ export default {
         this._locusDiffAbort.abort();
         this._locusDiffAbort = null;
       }
+      if (this._pairDetailAbort) {
+        this._pairDetailAbort.abort();
+        this._pairDetailAbort = null;
+      }
       if (this._pendingNodeClick) {
         window.clearTimeout(this._pendingNodeClick);
         this._pendingNodeClick = null;
       }
       this.buildJob = createJobState();
       this.locusDiffJob = createJobState();
+      this.pairDetailJob = createJobState();
       this.tsvText = "";
       this.tsvFromFile = false;
       this.tsvFileName = "";
       this.metadataText = "";
       this.metadataFromFile = false;
       this.metadataFileName = "";
+      this.alleleFastaText = "";
+      this.alleleFastaFileName = "";
+      this.isDemoAlleleFasta = false;
+      this.pairDetail = null;
+      this.pairDetailOpen = false;
       this.compareLeftTsv = "";
       this.compareRightTsv = "";
       this.lastData = null;
@@ -4390,10 +4716,10 @@ export default {
       this.buildError = "";
       this.analysisView = "graph";
       this.summary = { nodes: "-", edges: "-", metaFields: "-" };
-      this.statsLine = "No graph rendered yet.";
-      this.setStatus("idle", "Load a profile TSV to begin");
+      this.statsMeta = null;
+      this.setStatusKey("idle", "status.idleLoadPrompt");
       this.clearSvg();
-      for (const inputId of ["file-input", "metadata-file-input", "session-file-input"]) {
+      for (const inputId of ["file-input", "metadata-file-input", "allele-fasta-file-input", "session-file-input"]) {
         const inputEl = document.getElementById(inputId);
         if (inputEl) {
           inputEl.value = "";
@@ -4401,11 +4727,9 @@ export default {
       }
     },
     openCompareWorkflow() {
-      const details = this.$refs.compareWorkflow;
-      if (details) {
-        details.open = true;
-        details.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
+      this.sidebarCollapsed = false;
+      this.sidebarTab = "data";
+      this.dataSubTab = "compare";
       this.$nextTick(() => {
         const leftInput = document.getElementById("compare-left-tsv");
         if (leftInput) {
@@ -4420,7 +4744,7 @@ export default {
       if (this._buildAbort) this._buildAbort.abort();
       this._buildAbort = new AbortController();
       try {
-        this.setStatus("ok", "Comparing result sets...");
+        this.setStatusKey("ok", "status.comparingResults");
         const data = await fetchCompareResults({
           leftTsv: this.compareLeftTsv,
           rightTsv: this.compareRightTsv,
@@ -4436,13 +4760,13 @@ export default {
         this.compareResultRows = data.rows || [];
         this.compareStatusFilter = "";
         this.clearSvg();
-        this.statsLine = `Compared ${data.rows.length} samples across two result sets.`;
+        this.statsMeta = { kind: "compare", count: data.rows.length };
         this.buildError = "";
         this.buildJob = finishJob(this.buildJob, reqId);
-        this.setStatus("ok", "Comparison summary rendered");
+        this.setStatusKey("ok", "status.compareRendered");
       } catch (error) {
         if (isAbortError(error)) return;
-        const msg = error.message || "Failed to compare result sets";
+        const msg = error.message || this.t("status.compareFailed");
         this.buildJob = failJob(this.buildJob, reqId, msg);
         this.buildError = msg;
         this.setStatus("error", msg);
@@ -4694,12 +5018,12 @@ export default {
       const raw = new XMLSerializer().serializeToString(svg);
       const content = `<?xml version="1.0" encoding="UTF-8"?>\n${raw}`;
       this._downloadBlob("gmlst_mst.svg", new Blob([content], { type: "image/svg+xml;charset=utf-8" }));
-      this.setStatus("ok", "SVG exported");
+      this.setStatusKey("ok", "status.svgExported");
     },
     async exportPng(scale = 2) {
       const svg = this.$refs.svg;
       if (!svg) {
-        this.setStatus("error", "Build a graph before exporting PNG");
+        this.setStatusKey("error", "status.needGraphPng");
         return;
       }
       const bbox = svg.getBoundingClientRect();
@@ -4725,7 +5049,7 @@ export default {
       canvas.toBlob((blob) => {
         if (blob) {
           this._downloadBlob("gmlst_mst.png", blob);
-          this.setStatus("ok", "PNG exported");
+          this.setStatusKey("ok", "status.pngExported");
         }
       }, "image/png");
     },
@@ -4737,20 +5061,20 @@ export default {
     },
     exportNewick() {
       if (!this.currentLayout || !this.currentRenderedGraph) {
-        this.setStatus("error", "Build a graph before exporting Newick");
+        this.setStatusKey("error", "status.needGraphNewick");
         return;
       }
       const newick = buildNewickString(this.currentLayout, this.currentRenderedGraph);
       if (!newick) {
-        this.setStatus("error", "No root node found for Newick export");
+        this.setStatusKey("error", "status.noRootNewick");
         return;
       }
       this._downloadBlob("gmlst_tree.nwk", newickBlob(newick));
-      this.setStatus("ok", "Newick tree exported");
+      this.setStatusKey("ok", "status.newickExported");
     },
     exportGraphJson() {
       if (!this.graphSource || !this.currentRenderedGraph) {
-        this.setStatus("error", "Build a graph before exporting JSON");
+        this.setStatusKey("error", "status.needGraphJson");
         return;
       }
       this.downloadJson(
@@ -4760,17 +5084,17 @@ export default {
           this.currentRenderedGraph,
         ),
       );
-      this.setStatus("ok", "Current graph JSON exported");
+      this.setStatusKey("ok", "status.graphJsonExported");
     },
     exportTableTsv() {
       if (!this.filteredTableRows.length) {
-        this.setStatus("error", "Build or filter a graph before exporting table TSV");
+        this.setStatusKey("error", "status.needGraphTable");
         return;
       }
       this._downloadBlob("gmlst_table.tsv", new Blob([tableRowsToTsv(this.filteredTableRows, this.tableColumns)], {
         type: "text/tab-separated-values;charset=utf-8",
       }));
-      this.setStatus("ok", "Table TSV exported");
+      this.setStatusKey("ok", "status.tableTsvExported");
     },
     matrixTitle(rowLabel, colLabel, value) {
       return matrixCellTitle(rowLabel, colLabel, value);
@@ -4780,7 +5104,7 @@ export default {
     },
     async compareLoci() {
       if (!this.compareLeftLabel || !this.compareRightLabel) {
-        this.setStatus("error", "Choose two samples to compare");
+        this.setStatusKey("error", "status.chooseTwoSamples");
         return;
       }
       this.locusDiffJob = startJob(this.locusDiffJob);
@@ -4799,10 +5123,10 @@ export default {
         if (this.locusDiffJob.requestId !== reqId) return;
         this.locusDiff = data;
         this.locusDiffJob = finishJob(this.locusDiffJob, reqId);
-        this.setStatus("ok", "Locus difference report ready");
+        this.setStatusKey("ok", "status.locusDiffReady");
       } catch (error) {
         if (isAbortError(error)) return;
-        const msg = error.message || "Failed to compare loci";
+        const msg = error.message || this.t("status.compareLociFailed");
         this.locusDiffJob = failJob(this.locusDiffJob, reqId, msg);
         this.setStatus("error", msg);
       }
@@ -4831,15 +5155,84 @@ export default {
       this.compareRightLabel = payload.right_label;
       await this.compareLoci();
     },
+    async inspectPairDetail(leftLabel, rightLabel, { focusLocus = "" } = {}) {
+      if (!leftLabel || !rightLabel || leftLabel === rightLabel) {
+        return;
+      }
+      this.compareLeftLabel = leftLabel;
+      this.compareRightLabel = rightLabel;
+      this.pairDetailOpen = true;
+      this.pairDetailJob = startJob(this.pairDetailJob);
+      const reqId = this.pairDetailJob.requestId;
+      if (this._pairDetailAbort) this._pairDetailAbort.abort();
+      this._pairDetailAbort = new AbortController();
+      try {
+        const data = await fetchPairDetail({
+          tsv: this.tsvText,
+          metadataTsv: this.metadataText,
+          includeMissing: this.includeMissing,
+          aggregateProfiles: this.aggregateProfiles,
+          leftLabel,
+          rightLabel,
+          scheme: this.selectedSequenceScheme,
+          alleleFasta: this.alleleFastaText,
+          focusLocus,
+          signal: this._pairDetailAbort.signal,
+        });
+        if (this.pairDetailJob.requestId !== reqId) return;
+        this.pairDetail = data;
+        if (Array.isArray(data.available_schemes)) {
+          this.availableSchemes = data.available_schemes;
+        }
+        this.pairDetailJob = finishJob(this.pairDetailJob, reqId);
+        this.setStatusKey("ok", "status.pairDiffReady", {
+          left: data.left_label,
+          right: data.right_label,
+          distance: data.summary.distance,
+        });
+      } catch (error) {
+        if (isAbortError(error)) return;
+        const msg = error.message || this.t("status.pairDetailFailed");
+        this.pairDetailJob = failJob(this.pairDetailJob, reqId, msg);
+        this.setStatus("error", msg);
+      }
+    },
+    onPairSelectScheme(schemeId) {
+      this.selectedSequenceScheme = schemeId;
+      if (this.pairDetailOpen && this.compareLeftLabel && this.compareRightLabel) {
+        this.inspectPairDetail(this.compareLeftLabel, this.compareRightLabel);
+      }
+    },
+    onPairUploadFasta(text, fileName) {
+      this.alleleFastaText = text || "";
+      this.alleleFastaFileName = fileName || "custom_alleles.fasta";
+      this.isDemoAlleleFasta = false;
+      if (this.pairDetailOpen && this.compareLeftLabel && this.compareRightLabel) {
+        this.inspectPairDetail(this.compareLeftLabel, this.compareRightLabel);
+      }
+    },
+    onPairClearFasta() {
+      this.alleleFastaText = "";
+      this.alleleFastaFileName = "";
+      this.isDemoAlleleFasta = false;
+      if (this.pairDetailOpen && this.compareLeftLabel && this.compareRightLabel) {
+        this.inspectPairDetail(this.compareLeftLabel, this.compareRightLabel);
+      }
+    },
+    onPairFocusLocus(locus) {
+      if (this.compareLeftLabel && this.compareRightLabel && locus) {
+        this.inspectPairDetail(this.compareLeftLabel, this.compareRightLabel, { focusLocus: locus });
+      }
+    },
     exportCompareJson() {
       if (!this.locusDiff) {
-        this.setStatus("error", "Run a locus comparison before exporting");
+        this.setStatusKey("error", "status.needCompareJson");
         return;
       }
       this._downloadBlob("gmlst_locus_diff.json", new Blob([comparePayloadToJson(this.locusDiff)], {
         type: "application/json;charset=utf-8",
       }));
-      this.setStatus("ok", "Locus diff JSON exported");
+      this.setStatusKey("ok", "status.compareJsonExported");
     },
     fillCompareFromPair(leftLabel, rightLabel) {
       const next = compareSelectionFromPair(
@@ -4860,13 +5253,13 @@ export default {
       );
       const labels = base.labels;
       if (!labels.length || !lociView.loci.length) {
-        this.setStatus("error", "Build or filter an allele heatmap before exporting TSV");
+        this.setStatusKey("error", "status.needHeatmapTsv");
         return;
       }
       this._downloadBlob("gmlst_heatmap.tsv", new Blob([heatmapToTsv(labels, lociView.loci, lociView.cells)], {
         type: "text/tab-separated-values;charset=utf-8",
       }));
-      this.setStatus("ok", "Heatmap TSV exported");
+      this.setStatusKey("ok", "status.heatmapTsvExported");
     },
     exportHeatmapJson() {
       const base = this.filteredHeatmapBaseView;
@@ -4877,22 +5270,22 @@ export default {
       );
       const labels = base.labels;
       if (!labels.length || !lociView.loci.length) {
-        this.setStatus("error", "Build or filter an allele heatmap before exporting JSON");
+        this.setStatusKey("error", "status.needHeatmapJson");
         return;
       }
       this._downloadBlob("gmlst_heatmap.json", new Blob(
         [heatmapPayloadToJson({ labels, loci: lociView.loci, cells: lociView.cells })],
         { type: "application/json;charset=utf-8" },
       ));
-      this.setStatus("ok", "Heatmap JSON exported");
+      this.setStatusKey("ok", "status.heatmapJsonExported");
     },
     exportSessionJson() {
       if (!this.graphSource) {
-        this.setStatus("error", "Build a graph before exporting session JSON");
+        this.setStatusKey("error", "status.needGraphSession");
         return;
       }
       this.downloadJson("gmlst_session.json", buildSessionJsonPayload(this));
-      this.setStatus("ok", "Session JSON exported");
+      this.setStatusKey("ok", "status.sessionJsonExported");
     },
   },
 };
@@ -4903,9 +5296,9 @@ export default {
     <header class="topbar card">
       <div class="topbar-brand">
         <h1>{{ title }}</h1>
-        <p class="topbar-subtitle">MST workspace</p>
+        <p class="topbar-subtitle">{{ t("topbar.subtitle") }}</p>
       </div>
-      <nav v-if="hasAnyResult" class="view-tabs" aria-label="Analysis view switcher">
+      <nav class="view-tabs" :aria-label="t('topbar.viewSwitcherAria')">
         <button
           v-for="tab in viewTabs"
           :key="tab.id"
@@ -5023,11 +5416,29 @@ export default {
         </button>
       </nav>
       <div class="topbar-actions">
-        <span class="status-pill" :class="statusKindClass">{{ statusMessage }}</span>
+        <span class="status-pill" :class="statusKindClass">{{ displayStatusMessage }}</span>
+        <div class="lang-switch" role="group" :aria-label="t('topbar.langSwitchAria')">
+          <button
+            type="button"
+            class="lang-switch-btn"
+            data-lang="zh"
+            :class="{ active: locale === 'zh' }"
+            :aria-pressed="String(locale === 'zh')"
+            @click="setLocale('zh')"
+          >中文</button>
+          <button
+            type="button"
+            class="lang-switch-btn"
+            data-lang="en"
+            :class="{ active: locale === 'en' }"
+            :aria-pressed="String(locale === 'en')"
+            @click="setLocale('en')"
+          >EN</button>
+        </div>
         <button
           class="theme-toggle"
-          :aria-label="`Theme: ${theme}`"
-          :title="`Theme: ${theme} (click to cycle)`"
+          :aria-label="t('topbar.themeAria', { mode: themeLabel })"
+          :title="t('topbar.themeTitle', { mode: themeLabel })"
           type="button"
           @click="cycleTheme"
         >
@@ -5043,8 +5454,8 @@ export default {
         </button>
         <button
           class="theme-toggle"
-          :aria-label="isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'"
-          :title="isFullscreen ? 'Exit fullscreen (Esc)' : 'Enter fullscreen'"
+          :aria-label="isFullscreen ? t('topbar.fullscreenExit') : t('topbar.fullscreenEnter')"
+          :title="isFullscreen ? t('topbar.fullscreenExitTitle') : t('topbar.fullscreenEnter')"
           type="button"
           @click="toggleFullscreen"
         >
@@ -5057,718 +5468,1158 @@ export default {
     </header>
 
     <main class="layout" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
-      <aside class="sidebar card" :class="{ collapsed: sidebarCollapsed }" aria-label="Analysis controls">
-        <button
-          class="sidebar-toggle"
-          type="button"
-          :aria-expanded="String(!sidebarCollapsed)"
-          :title="sidebarCollapsed ? 'Expand controls' : 'Collapse controls'"
-          @click="toggleSidebar"
-        >
-          {{ sidebarCollapsed ? '›' : '‹' }}
-        </button>
-        <div v-show="!sidebarCollapsed" class="sidebar-scroll">
-        <section class="workflow-section">
-          <p class="section-title">1. Load data</p>
-          <label class="field-label" for="file-input">Profile TSV file</label>
-          <input id="file-input" type="file" @change="onFileChange" />
-          <label class="field-label" for="tsv-input">Or paste profile text</label>
-          <textarea
-            id="tsv-input"
-            :value="tsvInputValue"
-            :placeholder="tsvPlaceholder"
-            aria-label="TSV profile data input"
-            @input="onTsvInput"
-          ></textarea>
-          <p v-if="profilePreview" class="tip compact-tip profile-preview">
-            {{ profilePreview }}
-          </p>
+      <aside class="sidebar card" :class="{ collapsed: sidebarCollapsed }" :aria-label="t('rail.studioAria')">
+        <nav class="studio-rail" role="tablist" aria-orientation="vertical" :aria-label="t('rail.panelsAria')">
+          <button
+            type="button"
+            role="tab"
+            class="rail-btn"
+            data-rail="data"
+            :class="{ active: !sidebarCollapsed && sidebarTab === 'data' }"
+            :aria-selected="String(!sidebarCollapsed && sidebarTab === 'data')"
+            :title="t('rail.dataTitle')"
+            @click="selectSidebarTab('data')"
+          >
+            <span v-if="hasProfileInput" class="rail-dot" aria-hidden="true"></span>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <ellipse cx="10" cy="5" rx="6.5" ry="2.5" />
+              <path d="M3.5 5v5c0 1.38 2.91 2.5 6.5 2.5s6.5-1.12 6.5-2.5V5" />
+              <path d="M3.5 10v5c0 1.38 2.91 2.5 6.5 2.5s6.5-1.12 6.5-2.5v-5" />
+            </svg>
+            <span class="rail-label">{{ t("rail.data") }}</span>
+          </button>
 
-          <details class="foldout">
-            <summary>Optional metadata and saved session</summary>
-            <div class="foldout-body">
-              <label class="field-label" for="metadata-file-input">Metadata TSV/CSV file</label>
-              <input id="metadata-file-input" type="file" @change="onMetadataFileChange" />
-              <label class="field-label" for="metadata-input">Or paste metadata text</label>
-              <textarea
-                id="metadata-input"
-                :value="metadataInputValue"
-                :placeholder="metadataPlaceholder"
-                aria-label="Metadata TSV input"
-                @input="onMetadataInput"
-              ></textarea>
-              <label class="field-label" for="session-file-input">Restore session JSON</label>
-              <input id="session-file-input" type="file" @change="onSessionFileChange" />
+          <button
+            type="button"
+            role="tab"
+            class="rail-btn"
+            data-rail="style"
+            :class="{ active: !sidebarCollapsed && sidebarTab === 'style', muted: !lastData }"
+            :aria-selected="String(!sidebarCollapsed && sidebarTab === 'style')"
+            :title="t('rail.styleTitle')"
+            @click="selectSidebarTab('style')"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <circle cx="7.2" cy="8.2" r="1.1" fill="currentColor" stroke="none" />
+              <circle cx="10.4" cy="6.6" r="1.1" fill="currentColor" stroke="none" />
+              <circle cx="13.2" cy="8.8" r="1.1" fill="currentColor" stroke="none" />
+              <path d="M12.2 13.5a1.8 1.8 0 0 0 1.8 1.8h.8" />
+            </svg>
+            <span class="rail-label">{{ t("rail.style") }}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="rail-btn"
+            data-rail="topology"
+            :class="{ active: !sidebarCollapsed && sidebarTab === 'topology', muted: !hasGraphData }"
+            :aria-selected="String(!sidebarCollapsed && sidebarTab === 'topology')"
+            :title="t('rail.topologyTitle')"
+            @click="selectSidebarTab('topology')"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="4.5" cy="10" r="2" />
+              <circle cx="14.5" cy="5" r="2" />
+              <circle cx="14.5" cy="10" r="2" />
+              <circle cx="14.5" cy="15" r="2" />
+              <path d="M6.5 10H12.5M9.5 10V5h3M9.5 10v5h3" />
+            </svg>
+            <span class="rail-label">{{ t("rail.topology") }}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="rail-btn"
+            data-rail="samples"
+            :class="{ active: !sidebarCollapsed && sidebarTab === 'samples', muted: !tableRows.length }"
+            :aria-selected="String(!sidebarCollapsed && sidebarTab === 'samples')"
+            :title="t('rail.samplesTitle')"
+            @click="selectSidebarTab('samples')"
+          >
+            <span
+              v-if="multiSelectedNodeIds.length >= 2"
+              class="rail-badge accent"
+            >{{ multiSelectedNodeIds.length }}</span>
+            <span
+              v-else-if="tableRows.length"
+              class="rail-badge"
+            >{{ tableRows.length > 999 ? '999+' : tableRows.length }}</span>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3.5" width="14" height="13" rx="2" />
+              <path d="M3 8h14M8.5 8v8.5" />
+            </svg>
+            <span class="rail-label">{{ t("rail.samples") }}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="rail-btn"
+            data-rail="export"
+            :class="{ active: !sidebarCollapsed && sidebarTab === 'export', muted: !lastData }"
+            :aria-selected="String(!sidebarCollapsed && sidebarTab === 'export')"
+            :title="t('rail.exportTitle')"
+            @click="selectSidebarTab('export')"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 3.5v9M6.5 9l3.5 3.5L13.5 9" />
+              <path d="M4 14.5v1a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1" />
+            </svg>
+            <span class="rail-label">{{ t("rail.export") }}</span>
+          </button>
+
+          <div class="rail-spacer"></div>
+
+          <button
+            class="rail-collapse-btn"
+            type="button"
+            :aria-expanded="String(!sidebarCollapsed)"
+            :title="sidebarCollapsed ? t('rail.expandSidebar') : t('rail.collapseSidebar')"
+            @click="toggleSidebar"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path v-if="sidebarCollapsed" d="M8 5l5 5-5 5" />
+              <path v-else d="M12 5l-5 5 5 5" />
+            </svg>
+          </button>
+        </nav>
+
+        <div v-show="!sidebarCollapsed" class="studio-drawer">
+          <div class="studio-drawer-head">
+            <div class="studio-head-copy">
+              <h2 class="studio-pane-title">{{ studioPaneMeta.title }}</h2>
+              <span class="studio-pane-sub">{{ studioPaneMeta.subtitle }}</span>
             </div>
-          </details>
-
-          <details ref="compareWorkflow" class="foldout">
-            <summary>Alternate workflow: compare two result TSV files</summary>
-            <div class="foldout-body">
-              <label class="field-label" for="compare-left-tsv">Left result TSV</label>
-              <textarea
-                id="compare-left-tsv"
-                v-model="compareLeftTsv"
-                placeholder="Paste left result TSV for comparison"
-              ></textarea>
-              <label class="field-label" for="compare-right-tsv">Right result TSV</label>
-              <textarea
-                id="compare-right-tsv"
-                v-model="compareRightTsv"
-                placeholder="Paste right result TSV for comparison"
-              ></textarea>
-              <button class="btn btn-secondary btn-full" :disabled="isBuilding" @click="compareResults">
-                Compare result sets
-              </button>
-            </div>
-          </details>
-
-          <div class="button-row action-row-tight">
-            <button
-              class="btn btn-secondary btn-chip"
-              type="button"
-              :disabled="isBuilding"
-              @click="loadDemoDataset"
-            >
-              Load demo cgMLST
-            </button>
-            <button
-              v-if="hasProfileInput || hasAnyResult"
-              class="btn btn-secondary btn-chip reset-session"
-              type="button"
-              @click="resetSession"
-            >
-              Start over
-            </button>
-          </div>
-        </section>
-
-        <section class="workflow-section">
-          <p class="section-title">2. Build analysis</p>
-          <div class="build-params-grid">
-            <div>
-              <label class="field-label" for="mst-method">MST algorithm</label>
-              <select id="mst-method" v-model="mstMethod">
-                <option value="grapetree_classic">GrapeTree Classic</option>
-                <option value="grapetree_v2">GrapeTree MSTreeV2</option>
-                <option value="edmonds">Edmonds (Directed)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label" for="cluster-threshold">Cluster ≤</label>
-              <input
-                id="cluster-threshold"
-                type="number"
-                min="0"
-                step="1"
-                v-model.number="clusterThreshold"
-              />
-            </div>
-          </div>
-          <div class="button-stack">
-            <button
-              class="btn btn-primary btn-full"
-              :disabled="isBuilding || !hasProfileInput"
-              :title="hasProfileInput ? 'Build minimum spanning tree' : 'Load or paste a profile TSV first'"
-              @click="buildMst"
-            >
-              {{ isBuilding ? 'Building...' : 'Build MST' }}
-            </button>
-            <button
-              class="btn btn-secondary btn-full"
-              :disabled="isBuilding || !hasProfileInput"
-              @click="buildDistanceMatrix"
-            >
-              Build distance matrix
-            </button>
-            <button
-              class="btn btn-secondary btn-full"
-              :disabled="isBuilding || !hasProfileInput"
-              @click="buildAlleleHeatmap"
-            >
-              Build allele heatmap
-            </button>
-          </div>
-          <label class="switch">
-            <input type="checkbox" v-model="aggregateProfiles" />
-            Aggregate identical profiles before building the graph
-          </label>
-          <label class="switch">
-            <input type="checkbox" v-model="includeMissing" />
-            Count missing-token differences in distance calculations
-          </label>
-          <p class="tip compact-tip">
-            MST is the best first view. Matrix and heatmap are useful follow-up views when you need
-            a denser sample-by-sample comparison.
-          </p>
-        </section>
-
-        <section v-if="hasAnyResult" class="workflow-section">
-          <p class="section-title">3. Result overview</p>
-          <div class="metrics">
-            <div v-for="metric in overviewMetrics" :key="metric.label" class="metric">
-              <span>{{ metric.label }}</span><strong>{{ metric.value }}</strong>
-            </div>
-          </div>
-          <div class="summary-note">
-            <strong>Current view</strong>
-            <span>{{ viewSubtitle }}</span>
-          </div>
-          <p class="tip compact-tip">
-            View controls below affect only the rendered result, not the uploaded TSV itself.
-          </p>
-        </section>
-
-        <section v-if="lastData && analysisView !== 'compare'" class="workflow-section">
-          <p class="section-title">4. View controls</p>
-
-          <details class="foldout view-group" open>
-            <summary>Layout</summary>
-            <div class="foldout-body">
-              <template v-if="analysisView === 'graph'">
-                <label class="field-label" for="layout-mode">Layout mode</label>
-                <select id="layout-mode" v-model="layoutMode" @change="changeLayoutMode">
-                  <option value="grapetree">GrapeTree layout (default)</option>
-                  <option value="radial">Radial layout (planar rings)</option>
-                  <option value="tree">Tree layout (cladogram)</option>
-                </select>
-              </template>
-
-              <label class="field-label" for="cluster-filter">Cluster filter</label>
-              <select id="cluster-filter" v-model="clusterFilter" @change="redrawFromLastData">
-                <option value="">All clusters</option>
-                <option v-for="option in clusterOptions" :key="option.value" :value="option.value">
-                  {{ option.label }}
-                </option>
-              </select>
-
-              <template v-if="analysisView === 'graph'">
-                <div class="button-row action-row-tight">
-                  <button class="btn btn-secondary btn-chip" @click="fitView">Fit view</button>
-                  <button class="btn btn-secondary btn-chip" @click="clearManualRoot">Reset root</button>
-                  <button class="btn btn-secondary btn-chip" @click="clearDraggedLayout">
-                    Reset drag layout
-                  </button>
-                </div>
-              </template>
-            </div>
-          </details>
-
-          <details class="foldout view-group" open>
-            <summary>Node</summary>
-            <div class="foldout-body">
-              <label class="field-label" for="color-by">Color nodes by</label>
-              <select id="color-by" v-model="colorBy" @change="redrawFromLastData">
-                <option value="">None</option>
-                <option value="cluster_id">Cluster</option>
-                <option v-for="field in metadataFields" :key="field" :value="field">
-                  {{ field }}
-                </option>
-              </select>
-
-              <label class="field-label" for="color-scheme">Color scheme</label>
-              <select id="color-scheme" v-model="colorScheme" @change="redrawFromLastData">
-                <option value="default">Default (60 colors)</option>
-                <option value="pastel">Pastel</option>
-                <option value="vivid">Vivid</option>
-                <option value="warm">Warm tones</option>
-                <option value="cool">Cool tones</option>
-              </select>
-
-              <div v-if="suggestedColorFields.length" class="preset-row">
-                <span class="field-label">Suggested coloring</span>
-                <div class="button-row">
-                  <button
-                    v-for="field in suggestedColorFields"
-                    :key="field"
-                    class="btn btn-secondary btn-chip"
-                    @click="applySuggestedColor(field)"
-                  >
-                    {{ field }}
-                  </button>
-                </div>
-              </div>
-
-              <label class="field-label" for="shape-by">Shape nodes by</label>
-              <select id="shape-by" v-model="shapeBy" @change="redrawFromLastData">
-                <option value="">Circle (default)</option>
-                <option v-for="field in shapeFieldOptions" :key="field" :value="field">
-                  {{ field }}
-                </option>
-              </select>
-
-              <template v-if="analysisView === 'graph'">
-                <label class="field-label" for="node-scale">
-                  Node size scale: {{ nodeScale.toFixed(1) }}×
-                </label>
-                <input
-                  id="node-scale"
-                  type="range"
-                  min="0.5"
-                  max="2"
-                  step="0.1"
-                  v-model.number="nodeScale"
-                  @input="debouncedRedraw"
-                />
-              </template>
-
-              <label class="field-label" for="label-by">Label nodes by</label>
-              <select id="label-by" v-model="nodeLabelField" @change="redrawFromLastData">
-                <option value="">Sample ID</option>
-                <option value="cluster_id">Cluster ID</option>
-                <option v-for="field in metadataFields" :key="'label-' + field" :value="field">
-                  {{ field }}
-                </option>
-              </select>
-              <template v-if="analysisView === 'graph'">
-                <label class="field-label" for="label-mode">Label density</label>
-                <select id="label-mode" v-model="labelMode" @change="setLabelMode(labelMode)">
-                  <option value="auto">Auto (de-cluttered)</option>
-                  <option value="all">Show all labels</option>
-                  <option value="off">Hidden</option>
-                </select>
-              </template>
-              <label class="switch">
-                <input
-                  type="checkbox"
-                  v-model="showNodeLabels"
-                  @change="onShowNodeLabelsToggle"
-                />
-                Show node labels
-              </label>
-              <label v-if="analysisView === 'graph'" class="switch">
-                <input type="checkbox" v-model="showNodeCounts" @change="redrawFromLastData" />
-                Show isolate counts inside hubs
-              </label>
-              <label class="switch">
-                <input type="checkbox" v-model="scaleNodeSize" @change="redrawFromLastData" />
-                Scale node size by member count
-              </label>
-
-              <template v-if="analysisView === 'graph'">
-                <label class="field-label" for="node-search">Search nodes</label>
-                <div class="search-row">
-                  <input
-                    id="node-search"
-                    type="text"
-                    v-model="nodeSearchQuery"
-                    placeholder="Sample ID..."
-                    aria-label="Search nodes by label"
-                    @input="onNodeSearch"
-                    @keydown.esc="clearNodeSearch"
-                  />
-                  <button
-                    v-if="nodeSearchQuery"
-                    class="btn btn-secondary btn-chip btn-search-clear"
-                    @click="clearNodeSearch"
-                    aria-label="Clear search"
-                  >
-                    ✕
-                  </button>
-                </div>
-                <div v-if="nodeSearchActive" class="search-info">
-                  {{ nodeSearchMatchCount }} of {{ nodeSearchTotal }} nodes
-                </div>
-
-                <label class="field-label">
-                  Collapse threshold
-                  <span v-if="collapseThreshold > 0" class="threshold-badge">{{ collapseThreshold }}</span>
-                  <span v-else class="threshold-badge threshold-none">Off</span>
-                </label>
-                <div class="threshold-slider-row">
-                  <span class="threshold-bound">Off</span>
-                  <input
-                    id="collapse-threshold"
-                    type="range"
-                    min="0"
-                    :max="edgeWeightMax || 1"
-                    step="1"
-                    aria-label="Collapse threshold"
-                    v-model.number="collapseThreshold"
-                    @input="debouncedRedraw"
-                  />
-                  <span class="threshold-bound">{{ edgeWeightMax || '-' }}</span>
-                </div>
-                <div class="button-row action-row-tight" style="margin-top: 6px;">
-                  <button class="btn btn-secondary btn-chip" @click="expandAllNodes">Expand all</button>
-                  <button class="btn btn-secondary btn-chip" @click="collapseAllLeaves">
-                    Collapse all leaves
-                  </button>
-                  <button
-                    v-if="Object.keys(hiddenNodeIds).length > 0"
-                    class="btn btn-secondary btn-chip"
-                    @click="showAllHiddenNodes"
-                  >
-                    Show {{ Object.keys(hiddenNodeIds).length }} hidden
-                  </button>
-                  <button
-                    v-if="Object.keys(customNodeColors).length > 0"
-                    class="btn btn-secondary btn-chip"
-                    @click="resetAllNodeColors"
-                  >
-                    Reset {{ Object.keys(customNodeColors).length }} colors
-                  </button>
-                </div>
-              </template>
-            </div>
-          </details>
-
-          <details class="foldout view-group" open>
-            <summary>Edge</summary>
-            <div class="foldout-body">
-              <label class="field-label" for="edge-length-mode">
-                Branch length mode{{ edgeLengthModeAuto ? " (auto)" : "" }}
-              </label>
-              <select
-                id="edge-length-mode"
-                v-model="edgeLengthMode"
-                @change="onEdgeLengthModeChange"
-              >
-                <option value="linear">Linear (MLST)</option>
-                <option value="log">Logarithmic (cgMLST)</option>
-                <option value="sqrt">Square root (cgMLST)</option>
-              </select>
-
-              <p
-                v-if="edgeLengthModeAuto && edgeLengthMode === 'log'"
-                class="tip compact-tip"
-              >
-                Auto: logarithmic branch scaling keeps cgMLST distances
-                readable. Equal allele differences always get the same
-                branch length.
-              </p>
-
-              <template v-if="analysisView === 'graph'">
-                <label class="field-label" for="edge-length-scale">
-                  Branch length scale: {{ edgeLengthScale }}
-                </label>
-                <input
-                  id="edge-length-scale"
-                  type="range"
-                  min="10"
-                  max="100"
-                  step="5"
-                  v-model.number="edgeLengthScale"
-                  @input="debouncedRedraw"
-                />
-
-                <label class="field-label" for="long-branch-mode">Long branches</label>
-                <select id="long-branch-mode" v-model="longBranchMode" @change="onLongBranchModeChange">
-                  <option value="normal">Show all</option>
-                  <option value="shorten">Shorten + dash</option>
-                  <option value="hide">Hide</option>
-                </select>
-                <div v-if="longBranchMode !== 'normal'" class="threshold-slider-row">
-                  <span class="threshold-bound">Min</span>
-                  <input
-                    id="long-branch-threshold"
-                    type="range"
-                    min="1"
-                    :max="edgeWeightMax || 1"
-                    step="1"
-                    aria-label="Long-branch threshold"
-                    v-model.number="longBranchThreshold"
-                    @input="debouncedRedraw"
-                  />
-                  <span class="threshold-bound">{{ edgeWeightMax || '-' }}</span>
-                </div>
-
-                <label class="field-label">
-                  Edge weight threshold
-                  <span v-if="edgeWeightThreshold > 0" class="threshold-badge">{{ edgeWeightThreshold }}</span>
-                  <span v-else class="threshold-badge threshold-none">No limit</span>
-                </label>
-                <div class="threshold-slider-row">
-                  <span class="threshold-bound">{{ minEdgeWeightLabel }}</span>
-                  <input
-                    id="edge-weight-threshold"
-                    type="range"
-                    :min="0"
-                    :max="edgeWeightMax"
-                    step="1"
-                    aria-label="Edge weight threshold"
-                    v-model.number="edgeWeightThreshold"
-                    @input="onThresholdChange"
-                  />
-                  <span class="threshold-bound">{{ edgeWeightMax }}</span>
-                </div>
-                <div v-if="totalEdgeCount" class="threshold-histogram" aria-hidden="true">
-                  <span
-                    v-for="bar in thresholdHistogramBars"
-                    :key="bar.key"
-                    class="threshold-histogram-bar"
-                    :class="{ active: bar.active }"
-                    :style="{ height: bar.height }"
-                  ></span>
-                </div>
-                <div v-if="edgeWeightThreshold > 0 && currentRenderedGraph" class="threshold-stats">
-                  {{ filteredEdgeCount }} of {{ totalEdgeCount }} edges visible
-                </div>
-
-                <label class="field-label" for="view-filter-mode">Focus view on</label>
-                <select id="view-filter-mode" v-model="viewFilterMode" @change="redrawFromLastData">
-                  <option value="all">All visible nodes</option>
-                  <option value="component">Current inspected component</option>
-                  <option value="path">Current inspected root path</option>
-                </select>
-
-                <label class="switch">
-                  <input type="checkbox" v-model="showEdgeLabels" @change="toggleEdgeLabels" />
-                  Show edge weights
-                </label>
-                <label v-if="isDirectedMethod" class="switch">
-                  <input type="checkbox" v-model="showDirectedArrows" @change="redrawFromLastData" />
-                  Show directed parent→child arrows
-                </label>
-              </template>
-
-              <p v-if="hiddenNonTreeEdges" class="tip compact-tip">
-                {{ hiddenNonTreeEdges }} non-tree edge(s) hidden in tree view
-                (shortcut chords would cross branches; use the radial layout to
-                see them).
-              </p>
-            </div>
-          </details>
-
-          <details class="foldout view-group">
-            <summary>Display</summary>
-            <div class="foldout-body">
-              <template v-if="analysisView === 'graph'">
-                <label v-if="layoutMode === 'radial'" class="switch">
-                  <input type="checkbox" v-model="overlapRelief" @change="redrawFromLastData" />
-                  Nudge overlapping nodes apart (force tweak; may cross edges)
-                </label>
-                <label class="switch">
-                  <input
-                    type="checkbox"
-                    v-model="correctnessOverlay"
-                    @change="redrawFromLastData"
-                  />
-                  Highlight root path and component context
-                </label>
-                <label class="switch">
-                  <input
-                    type="checkbox"
-                    v-model="aggregateNodes"
-                    @change="nodePositionOverrides = {}; redrawFromLastData()"
-                  />
-                  Collapse identical profiles after rendering
-                </label>
-              </template>
-            </div>
-          </details>
-        </section>
-
-        <details v-if="multiSelectedNodeIds.length >= 2" v-show="analysisView === 'graph'" class="foldout" open>
-          <summary>Compare selected ({{ multiSelectedNodeIds.length }})</summary>
-          <div class="foldout-body compare-panel">
-            <div class="compare-node-list">
-              <span v-for="n in comparedSelectedNodes" :key="n.id" class="compare-chip">
-                {{ n.label }}
-              </span>
-            </div>
-            <table v-if="comparedPairDistances.length" class="compare-table">
-              <thead>
-                <tr>
-                  <th>Sample A</th>
-                  <th>Sample B</th>
-                  <th>Dist</th>
-                  <th>Mismatch loci</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(pair, i) in comparedPairDistances" :key="i">
-                  <td>{{ pair.a }}</td>
-                  <td>{{ pair.b }}</td>
-                  <td class="compare-dist">{{ pair.weight }}</td>
-                  <td class="compare-loci">{{ pair.loci || '—' }}</td>
-                </tr>
-              </tbody>
-            </table>
-            <p v-else class="tip compact-tip">
-              Selected samples are not directly connected in the MST.
-              Compare their distance via the distance matrix view.
-            </p>
-            <button class="btn btn-secondary btn-full" @click="clearMultiSelect">
-              Clear selection
-            </button>
-          </div>
-        </details>
-
-        <details v-if="lastData" v-show="analysisView === 'graph'" class="foldout">
-          <summary>Inspection details</summary>
-          <div class="foldout-body">
-            <div v-if="inspectedItem" class="inspect-panel">
-              <div class="inspect-title">{{ inspectedItem.title }}</div>
-              <div class="inspect-kind">{{ inspectedItem.kind }}</div>
-              <div v-for="line in inspectedItem.lines" :key="line" class="inspect-line">
-                {{ line }}
-              </div>
+            <div class="studio-head-actions">
               <button
-                v-if="inspectedItem.kind === 'node'"
-                class="btn btn-secondary btn-chip inspect-root-btn"
-                @click="setManualRoot(inspectedItem.nodeId)"
+                class="studio-ghost-pill"
+                type="button"
+                :disabled="isBuilding"
+                :title="t('studio.demoTitle')"
+                @click="loadDemoDataset"
               >
-                Set as tree root
+                {{ t("studio.demoBtn") }}
               </button>
-            </div>
-            <p v-else class="tip compact-tip">
-              Hover a node or edge in the graph to inspect metadata, distance, and mismatch details.
-            </p>
-          </div>
-        </details>
-
-        <details v-if="clusterSummary.length" v-show="analysisView !== 'compare'" class="foldout">
-          <summary>Cluster summary</summary>
-          <div class="foldout-body cluster-panel">
-            <div
-              v-for="cluster in clusterSummary"
-              :key="cluster.cluster_id"
-              class="cluster-card"
-              :class="{ selected: String(cluster.cluster_id) === String(clusterFilter) }"
-              tabindex="0"
-              role="button"
-              :aria-pressed="String(String(cluster.cluster_id) === String(clusterFilter))"
-              :aria-label="'Cluster ' + cluster.cluster_id + ', ' + cluster.sample_count + ' samples'"
-              @click="selectClusterFilter(cluster.cluster_id)"
-              @keydown.enter="selectClusterFilter(cluster.cluster_id)"
-              @keydown.space.prevent="selectClusterFilter(cluster.cluster_id)"
-            >
-              <div class="cluster-title">Cluster {{ cluster.cluster_id }}</div>
-              <div class="cluster-line">Nodes: {{ cluster.node_count }}</div>
-              <div class="cluster-line">Samples: {{ cluster.sample_count }}</div>
-              <div class="cluster-line">Members: {{ cluster.members.join(', ') }}</div>
-            </div>
-          </div>
-        </details>
-
-        <details v-if="tableRows.length" v-show="analysisView !== 'compare'" class="foldout">
-          <summary>Sample comparison</summary>
-          <div class="foldout-body">
-            <label class="field-label" for="compare-left">Left sample</label>
-            <select id="compare-left" v-model="compareLeftLabel">
-              <option value="">Select sample</option>
-              <option v-for="row in tableRows" :key="`left-${row.id}`" :value="row.sample_id">
-                {{ row.sample_id }}
-              </option>
-            </select>
-            <label class="field-label" for="compare-right">Right sample</label>
-            <select id="compare-right" v-model="compareRightLabel">
-              <option value="">Select sample</option>
-              <option v-for="row in tableRows" :key="`right-${row.id}`" :value="row.sample_id">
-                {{ row.sample_id }}
-              </option>
-            </select>
-            <div class="button-row">
-              <button class="btn btn-secondary btn-chip" @click="compareLoci">Compare loci</button>
-              <button class="btn btn-secondary btn-chip" @click="exportCompareJson">
-                Export compare JSON
-              </button>
-            </div>
-            <div v-if="locusDiff" class="inspect-panel">
-              <div class="inspect-title">{{ locusDiff.left_label }} ↔ {{ locusDiff.right_label }}</div>
-              <div class="inspect-line">Distance: {{ locusDiff.distance }}</div>
-              <div v-if="locusDiff.differences.length === 0" class="inspect-line">
-                No differing loci.
-              </div>
-              <div
-                v-for="diff in locusDiff.differences"
-                :key="`${diff.locus}-${diff.left}-${diff.right}`"
-                class="inspect-line"
+              <button
+                v-if="hasProfileInput || hasAnyResult"
+                class="studio-icon-btn"
+                type="button"
+                :title="t('studio.resetTitle')"
+                :aria-label="t('studio.resetAria')"
+                @click="resetSession"
               >
-                {{ diff.locus }}: {{ diff.left }} → {{ diff.right }} ({{ diff.type }})
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <details v-if="tableRows.length" v-show="analysisView !== 'compare'" class="foldout">
-          <summary>Sample table</summary>
-          <div ref="tablePanel" class="table-panel">
-            <div v-if="tableTruncated" class="status-message warn">
-              Showing first {{ tableRenderLimit }} of
-              {{ filteredTableRows.length }} rows. Search/filter to narrow,
-              or export for the full table.
-            </div>
-            <div class="table-toolbar">
-              <input
-                v-model="tableQuery"
-                class="table-search"
-                type="text"
-                placeholder="Search sample, ST, metadata"
-              />
-              <label class="switch compact-switch">
-                <input type="checkbox" v-model="tableSelectionOnly" />
-                Selected only
-              </label>
-              <button class="btn btn-secondary btn-chip" @click="exportTableTsv">
-                Export TSV
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="14" height="14">
+                  <path d="M4 10a6 6 0 1 0 1.8-4.3L4 7.5" />
+                  <path d="M4 3.5v4h4" />
+                </svg>
               </button>
             </div>
-            <table class="isolate-table">
-              <thead>
-                <tr>
-                  <th
-                    v-for="column in tableColumns"
-                    :key="column.key"
-                    class="sortable"
-                    :class="{ sorted: tableSortKey === column.key }"
+          </div>
+
+          <div v-if="hasAnyResult" class="studio-telemetry-bar">
+            <div v-for="metric in overviewMetrics" :key="metric.label" class="telemetry-cell">
+              <span class="telemetry-label">{{ metric.label }}</span>
+              <strong class="telemetry-val">{{ metric.value }}</strong>
+            </div>
+          </div>
+
+          <div class="studio-drawer-body">
+            <!-- ═══ PANE 1: DATA & BUILD ═══ -->
+            <div v-show="sidebarTab === 'data'" class="studio-pane">
+              <div class="studio-card">
+                <div class="studio-card-head">
+                  <span class="studio-card-title">{{ t("studio.inputCardTitle") }}</span>
+                  <span v-if="profilePreview" class="studio-status-chip ok">{{ t("studio.loadedBadge") }}</span>
+                </div>
+
+                <div class="studio-seg" role="tablist" :aria-label="t('studio.inputSourceAria')">
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    :class="{ active: dataSubTab === 'profile' }"
+                    @click="dataSubTab = 'profile'"
+                  >
+                    {{ t("studio.tabProfile") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    :class="{ active: dataSubTab === 'meta' }"
+                    :title="t('studio.tabMetaTitle')"
+                    @click="dataSubTab = 'meta'"
+                  >
+                    {{ t("studio.tabMeta") }}
+                    <span v-if="metadataText || alleleFastaText" class="seg-dot"></span>
+                  </button>
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    :class="{ active: dataSubTab === 'compare' }"
+                    @click="dataSubTab = 'compare'"
+                  >
+                    {{ t("studio.tabCompare") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    :class="{ active: dataSubTab === 'session' }"
+                    @click="dataSubTab = 'session'"
+                  >
+                    {{ t("studio.tabSession") }}
+                  </button>
+                </div>
+
+                <div v-show="dataSubTab === 'profile'" class="studio-stack">
+                  <label
+                    for="file-input"
+                    class="studio-dropzone"
+                    :class="{ 'is-loaded': hasProfileInput }"
+                  >
+                    <input id="file-input" type="file" class="sr-only-file" @change="onFileChange" />
+                    <span class="dropzone-icon" aria-hidden="true">
+                      <svg v-if="hasProfileInput" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+                        <path d="M4.5 10.5l3.5 3.5 7.5-8" />
+                      </svg>
+                      <svg v-else viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+                        <path d="M10 13V4.5M6.5 8L10 4.5 13.5 8" />
+                        <path d="M4 14v1.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V14" />
+                      </svg>
+                    </span>
+                    <span class="dropzone-copy">
+                      <strong>{{ tsvFileName || (hasProfileInput ? t('studio.profileLoadedFallback') : t('studio.profileUploadTitle')) }}</strong>
+                      <span>{{ profilePreview || t('studio.profileUploadSub') }}</span>
+                    </span>
+                  </label>
+
+                  <label class="field-label" for="tsv-input">{{ t("studio.pasteTsvLabel") }}</label>
+                  <textarea
+                    id="tsv-input"
+                    :value="tsvInputValue"
+                    :placeholder="tsvPlaceholder"
+                    :aria-label="t('studio.pasteTsvAria')"
+                    @input="onTsvInput"
+                  ></textarea>
+                </div>
+
+                <div v-show="dataSubTab === 'meta'" class="studio-stack">
+                  <label
+                    for="metadata-file-input"
+                    class="studio-dropzone compact"
+                    :class="{ 'is-loaded': Boolean(metadataText) }"
+                  >
+                    <input id="metadata-file-input" type="file" class="sr-only-file" @change="onMetadataFileChange" />
+                    <span class="dropzone-copy">
+                      <strong>{{ metadataFileName || (metadataText ? t('studio.metaLoadedFallback') : t('studio.metaUploadTitle')) }}</strong>
+                      <span>{{ t("studio.metaUploadSub") }}</span>
+                    </span>
+                  </label>
+                  <textarea
+                    id="metadata-input"
+                    :value="metadataInputValue"
+                    :placeholder="metadataPlaceholder"
+                    :aria-label="t('studio.metaAria')"
+                    @input="onMetadataInput"
+                  ></textarea>
+
+                  <label
+                    for="allele-fasta-file-input"
+                    class="studio-dropzone compact"
+                    :class="{ 'is-loaded': Boolean(alleleFastaText) }"
+                  >
+                    <input
+                      id="allele-fasta-file-input"
+                      type="file"
+                      class="sr-only-file"
+                      accept=".fa,.fasta,.tfa,.fna,.txt"
+                      @change="onAlleleFastaFileChange"
+                    />
+                    <span class="dropzone-copy">
+                      <strong>{{ alleleFastaFileName || t('studio.fastaUploadTitle') }}</strong>
+                      <span>{{ t("studio.fastaUploadSub") }}</span>
+                    </span>
+                  </label>
+                </div>
+
+                <div v-show="dataSubTab === 'compare'" class="studio-stack">
+                  <label class="field-label" for="compare-left-tsv">{{ t("studio.compareLeftLabel") }}</label>
+                  <textarea
+                    id="compare-left-tsv"
+                    v-model="compareLeftTsv"
+                    :placeholder="t('studio.compareLeftPlaceholder')"
+                  ></textarea>
+                  <label class="field-label" for="compare-right-tsv">{{ t("studio.compareRightLabel") }}</label>
+                  <textarea
+                    id="compare-right-tsv"
+                    v-model="compareRightTsv"
+                    :placeholder="t('studio.compareRightPlaceholder')"
+                  ></textarea>
+                  <button class="btn btn-primary btn-full" :disabled="isBuilding" @click="compareResults">
+                    {{ t("studio.compareRunBtn") }}
+                  </button>
+                </div>
+
+                <div v-show="dataSubTab === 'session'" class="studio-stack">
+                  <label for="session-file-input" class="studio-dropzone">
+                    <input id="session-file-input" type="file" class="sr-only-file" @change="onSessionFileChange" />
+                    <span class="dropzone-icon" aria-hidden="true">
+                      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+                        <path d="M4 7.5h12v8a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 15.5v-8z" />
+                        <path d="M4 7.5V5a1.5 1.5 0 0 1 1.5-1.5h3l1.5 2h4.5A1.5 1.5 0 0 1 16 7v.5" />
+                      </svg>
+                    </span>
+                    <span class="dropzone-copy">
+                      <strong>{{ t("studio.sessionTitle") }}</strong>
+                      <span>{{ t("studio.sessionSub") }}</span>
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="studio-card">
+                <div class="studio-card-head">
+                  <span class="studio-card-title">{{ t("studio.buildCardTitle") }}</span>
+                </div>
+                <div class="build-params-grid">
+                  <div>
+                    <label class="field-label" for="mst-method">{{ t("studio.mstMethodLabel") }}</label>
+                    <select id="mst-method" v-model="mstMethod">
+                      <option value="grapetree_classic">{{ t("studio.methodClassic") }}</option>
+                      <option value="grapetree_v2">{{ t("studio.methodV2") }}</option>
+                      <option value="edmonds">{{ t("studio.methodEdmonds") }}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="cluster-threshold">{{ t("studio.clusterThresholdLabel") }}</label>
+                    <input
+                      id="cluster-threshold"
+                      type="number"
+                      min="0"
+                      step="1"
+                      v-model.number="clusterThreshold"
+                    />
+                  </div>
+                </div>
+
+                <div class="studio-switch-list">
+                  <label class="studio-switch">
+                    <input type="checkbox" v-model="aggregateProfiles" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span class="switch-copy">{{ t("studio.aggregateProfiles") }}</span>
+                  </label>
+                  <label class="studio-switch">
+                    <input type="checkbox" v-model="includeMissing" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span class="switch-copy">{{ t("studio.includeMissing") }}</span>
+                  </label>
+                </div>
+
+                <div class="studio-build-actions">
+                  <button
+                    class="btn btn-primary btn-full studio-hero-cta"
+                    :disabled="isBuilding || !hasProfileInput"
+                    :title="hasProfileInput ? t('studio.buildMstTitle') : t('studio.buildMstNeedInput')"
+                    @click="buildMst"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" width="15" height="15" aria-hidden="true">
+                      <path d="M4 4.5 8 8l4-4M8 8 4 11.5" />
+                      <circle cx="4" cy="4.5" r="1.4" />
+                      <circle cx="8" cy="8" r="1.4" />
+                      <circle cx="12" cy="4" r="1.4" />
+                      <circle cx="4" cy="11.5" r="1.4" />
+                    </svg>
+                    <span>{{ isBuilding ? t('studio.buildingBtn') : t('studio.buildMstBtn') }}</span>
+                  </button>
+                  <div class="studio-build-grid">
+                    <button
+                      class="studio-action-tile"
+                      :class="{ built: hasMatrixData }"
+                      :disabled="isBuilding || !hasProfileInput"
+                      :title="t('studio.tileMatrixAria')"
+                      @click="buildDistanceMatrix"
+                    >
+                      <span class="tile-title">{{ t("studio.tileMatrixTitle") }}</span>
+                      <span class="tile-sub">{{ t("studio.tileMatrixSub") }}</span>
+                    </button>
+                    <button
+                      class="studio-action-tile"
+                      :class="{ built: hasHeatmapData }"
+                      :disabled="isBuilding || !hasProfileInput"
+                      :title="t('studio.tileHeatmapAria')"
+                      @click="buildAlleleHeatmap"
+                    >
+                      <span class="tile-title">{{ t("studio.tileHeatmapTitle") }}</span>
+                      <span class="tile-sub">{{ t("studio.tileHeatmapSub") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- ═══ PANE 2: APPEARANCE & NODES ═══ -->
+            <div v-show="sidebarTab === 'style'" class="studio-pane">
+              <div v-if="!lastData" class="studio-empty-card">
+                <p>{{ t("studio.styleEmptyHint") }}</p>
+                <button type="button" class="btn btn-primary btn-chip" @click="sidebarTab = 'data'">
+                  {{ t("studio.goLoadData") }}
+                </button>
+              </div>
+              <template v-else>
+                <div class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.colorCardTitle") }}</span>
+                  </div>
+                  <label class="field-label" for="color-by">{{ t("studio.colorByLabel") }}</label>
+                  <select id="color-by" v-model="colorBy" @change="redrawFromLastData">
+                    <option value="">{{ t("studio.colorNone") }}</option>
+                    <option value="cluster_id">{{ t("studio.colorCluster") }}</option>
+                    <option v-for="field in metadataFields" :key="field" :value="field">
+                      {{ field }}
+                    </option>
+                  </select>
+
+                  <div v-if="suggestedColorFields.length" class="studio-chip-row">
+                    <button
+                      v-for="field in suggestedColorFields"
+                      :key="field"
+                      type="button"
+                      class="studio-field-chip"
+                      :class="{ active: colorBy === field }"
+                      @click="applySuggestedColor(field)"
+                    >
+                      {{ field }}
+                    </button>
+                  </div>
+
+                  <div class="studio-two-col">
+                    <div>
+                      <label class="field-label" for="color-scheme">{{ t("studio.paletteLabel") }}</label>
+                      <select id="color-scheme" v-model="colorScheme" @change="redrawFromLastData">
+                        <option value="default">{{ t("studio.paletteDefault") }}</option>
+                        <option value="pastel">{{ t("studio.palettePastel") }}</option>
+                        <option value="vivid">{{ t("studio.paletteVivid") }}</option>
+                        <option value="warm">{{ t("studio.paletteWarm") }}</option>
+                        <option value="cool">{{ t("studio.paletteCool") }}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-label" for="cluster-filter">{{ t("studio.clusterFilterLabel") }}</label>
+                      <select id="cluster-filter" v-model="clusterFilter" @change="redrawFromLastData">
+                        <option value="">{{ t("studio.allClusters") }}</option>
+                        <option v-for="option in clusterOptions" :key="option.value" :value="option.value">
+                          {{ clusterOptionLabel(option) }}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.geomCardTitle") }}</span>
+                  </div>
+                  <div class="studio-two-col">
+                    <div>
+                      <label class="field-label" for="shape-by">{{ t("studio.shapeByLabel") }}</label>
+                      <select id="shape-by" v-model="shapeBy" @change="redrawFromLastData">
+                        <option value="">{{ t("studio.shapeCircle") }}</option>
+                        <option v-for="field in shapeFieldOptions" :key="field" :value="field">
+                          {{ field }}
+                        </option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-label" for="label-by">{{ t("studio.labelFieldLabel") }}</label>
+                      <select id="label-by" v-model="nodeLabelField" @change="redrawFromLastData">
+                        <option value="">{{ t("studio.labelSampleId") }}</option>
+                        <option value="cluster_id">{{ t("studio.labelClusterId") }}</option>
+                        <option v-for="field in metadataFields" :key="'label-' + field" :value="field">
+                          {{ field }}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <template v-if="analysisView === 'graph'">
+                    <label class="field-label">{{ t("studio.labelDensityLabel") }}</label>
+                    <div class="studio-seg">
+                      <button
+                        type="button"
+                        class="studio-seg-btn"
+                        :class="{ active: labelMode === 'auto' }"
+                        @click="setLabelMode('auto')"
+                      >
+                        {{ t("studio.labelAuto") }}
+                      </button>
+                      <button
+                        type="button"
+                        class="studio-seg-btn"
+                        :class="{ active: labelMode === 'all' }"
+                        @click="setLabelMode('all')"
+                      >
+                        {{ t("studio.labelAll") }}
+                      </button>
+                      <button
+                        type="button"
+                        class="studio-seg-btn"
+                        :class="{ active: labelMode === 'off' }"
+                        @click="setLabelMode('off')"
+                      >
+                        {{ t("studio.labelOff") }}
+                      </button>
+                    </div>
+
+                    <div class="studio-slider-group">
+                      <div class="studio-slider-head">
+                        <label class="field-label" for="node-scale">{{ t("studio.nodeScaleLabel") }}</label>
+                        <span class="studio-mono-pill">{{ nodeScale.toFixed(1) }}×</span>
+                      </div>
+                      <input
+                        id="node-scale"
+                        type="range"
+                        min="0.5"
+                        max="2"
+                        step="0.1"
+                        v-model.number="nodeScale"
+                        @input="debouncedRedraw"
+                      />
+                    </div>
+                  </template>
+
+                  <div class="studio-switch-list">
+                    <label class="studio-switch">
+                      <input type="checkbox" v-model="showNodeLabels" @change="onShowNodeLabelsToggle" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleShowLabels") }}</span>
+                    </label>
+                    <label v-if="analysisView === 'graph'" class="studio-switch">
+                      <input type="checkbox" v-model="showNodeCounts" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleShowCounts") }}</span>
+                    </label>
+                    <label class="studio-switch">
+                      <input type="checkbox" v-model="scaleNodeSize" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleScaleNodeSize") }}</span>
+                    </label>
+                    <label v-if="analysisView === 'graph'" class="studio-switch">
+                      <input
+                        type="checkbox"
+                        v-model="aggregateNodes"
+                        @change="nodePositionOverrides = {}; redrawFromLastData()"
+                      />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleAggregateNodes") }}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div v-show="analysisView === 'graph'" class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.searchCardTitle") }}</span>
+                    <span v-if="nodeSearchActive" class="studio-mono-pill">
+                      {{ nodeSearchMatchCount }} / {{ nodeSearchTotal }}
+                    </span>
+                  </div>
+                  <div class="search-row">
+                    <input
+                      id="node-search"
+                      type="text"
+                      v-model="nodeSearchQuery"
+                      :placeholder="t('studio.searchPlaceholder')"
+                      :aria-label="t('studio.searchAria')"
+                      @input="onNodeSearch"
+                      @keydown.esc="clearNodeSearch"
+                    />
+                    <button
+                      v-if="nodeSearchQuery"
+                      type="button"
+                      class="studio-icon-btn"
+                      :aria-label="t('studio.clearSearchAria')"
+                      @click="clearNodeSearch"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <div class="studio-slider-group">
+                    <div class="studio-slider-head">
+                      <label class="field-label" for="collapse-threshold">{{ t("studio.autoCollapseLabel") }}</label>
+                      <span class="studio-mono-pill">{{ collapseThreshold > 0 ? `≤ ${collapseThreshold}` : t('studio.collapseOff') }}</span>
+                    </div>
+                    <div class="threshold-slider-row">
+                      <span class="threshold-bound">{{ t("studio.collapseOff") }}</span>
+                      <input
+                        id="collapse-threshold"
+                        type="range"
+                        min="0"
+                        :max="edgeWeightMax || 1"
+                        step="1"
+                        :aria-label="t('studio.collapseAria')"
+                        v-model.number="collapseThreshold"
+                        @input="debouncedRedraw"
+                      />
+                      <span class="threshold-bound">{{ edgeWeightMax || '-' }}</span>
+                    </div>
+                  </div>
+
+                  <div class="studio-chip-row">
+                    <button type="button" class="studio-field-chip" @click="expandAllNodes">{{ t("studio.expandAll") }}</button>
+                    <button type="button" class="studio-field-chip" @click="collapseAllLeaves">{{ t("studio.collapseLeaves") }}</button>
+                    <button
+                      v-if="Object.keys(hiddenNodeIds).length > 0"
+                      type="button"
+                      class="studio-field-chip accent"
+                      @click="showAllHiddenNodes"
+                    >
+                      {{ t("studio.restoreHidden", { count: Object.keys(hiddenNodeIds).length }) }}
+                    </button>
+                    <button
+                      v-if="Object.keys(customNodeColors).length > 0"
+                      type="button"
+                      class="studio-field-chip accent"
+                      @click="resetAllNodeColors"
+                    >
+                      {{ t("studio.resetColors", { count: Object.keys(customNodeColors).length }) }}
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ═══ PANE 3: TOPOLOGY & BRANCHES ═══ -->
+            <div v-show="sidebarTab === 'topology'" class="studio-pane">
+              <div v-if="!hasGraphData" class="studio-empty-card">
+                <p>{{ t("studio.topoEmptyHint") }}</p>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-chip"
+                  :disabled="!hasProfileInput || isBuilding"
+                  @click="buildMst('graph')"
+                >
+                  {{ t("studio.buildMstNow") }}
+                </button>
+              </div>
+              <template v-else>
+                <div class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.layoutCardTitle") }}</span>
+                  </div>
+                  <div class="topo-mode-grid" role="group" :aria-label="t('studio.layoutAria')">
+                    <button
+                      type="button"
+                      class="topo-mode-card"
+                      :class="{ active: layoutMode === 'grapetree' }"
+                      @click="setLayoutMode('grapetree')"
+                    >
+                      <svg viewBox="0 0 36 28" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                        <circle cx="18" cy="14" r="3" fill="currentColor" />
+                        <path d="M18 14L8 7M18 14L28 7M18 14L29 20M18 14L9 22M8 7L4 12" />
+                        <circle cx="8" cy="7" r="2" />
+                        <circle cx="28" cy="7" r="2" />
+                        <circle cx="29" cy="20" r="2" />
+                        <circle cx="9" cy="22" r="2" />
+                      </svg>
+                      <span>{{ t("studio.layoutGrapetree") }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="topo-mode-card"
+                      :class="{ active: layoutMode === 'radial' }"
+                      @click="setLayoutMode('radial')"
+                    >
+                      <svg viewBox="0 0 36 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                        <circle cx="18" cy="14" r="9.5" stroke-dasharray="2 2" opacity="0.5" />
+                        <circle cx="18" cy="14" r="2.4" fill="currentColor" />
+                        <path d="M18 14V4.5M18 14l8 5M18 14l-8 5M18 14l7-6" />
+                        <circle cx="18" cy="4.5" r="1.7" />
+                        <circle cx="26" cy="19" r="1.7" />
+                        <circle cx="10" cy="19" r="1.7" />
+                      </svg>
+                      <span>{{ t("studio.layoutRadial") }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="topo-mode-card"
+                      :class="{ active: layoutMode === 'tree' }"
+                      @click="setLayoutMode('tree')"
+                    >
+                      <svg viewBox="0 0 36 28" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                        <path d="M5 14h8V7h14M13 14v7h14M20 7v4h7" />
+                        <circle cx="5" cy="14" r="2" fill="currentColor" />
+                        <circle cx="27" cy="7" r="1.7" />
+                        <circle cx="27" cy="11" r="1.7" />
+                        <circle cx="27" cy="21" r="1.7" />
+                      </svg>
+                      <span>{{ t("studio.layoutTree") }}</span>
+                    </button>
+                  </div>
+                  <div class="studio-chip-row">
+                    <button type="button" class="studio-field-chip" @click="fitView">{{ t("studio.fitView") }}</button>
+                    <button type="button" class="studio-field-chip" @click="clearManualRoot">{{ t("studio.resetRoot") }}</button>
+                    <button type="button" class="studio-field-chip" @click="clearDraggedLayout">{{ t("studio.resetDrag") }}</button>
+                  </div>
+                </div>
+
+                <div class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.branchCardTitle") }}</span>
+                    <span v-if="edgeLengthModeAuto" class="studio-mono-pill">{{ t("studio.autoBadge") }}</span>
+                  </div>
+                  <div class="studio-seg">
+                    <button
+                      type="button"
+                      class="studio-seg-btn"
+                      :class="{ active: edgeLengthMode === 'linear' }"
+                      @click="setEdgeLengthMode('linear')"
+                    >
+                      {{ t("studio.scaleLinear") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="studio-seg-btn"
+                      :class="{ active: edgeLengthMode === 'log' }"
+                      @click="setEdgeLengthMode('log')"
+                    >
+                      {{ t("studio.scaleLog") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="studio-seg-btn"
+                      :class="{ active: edgeLengthMode === 'sqrt' }"
+                      @click="setEdgeLengthMode('sqrt')"
+                    >
+                      {{ t("studio.scaleSqrt") }}
+                    </button>
+                  </div>
+
+                  <div class="studio-slider-group">
+                    <div class="studio-slider-head">
+                      <label class="field-label" for="edge-length-scale">{{ t("studio.branchScaleLabel") }}</label>
+                      <span class="studio-mono-pill">{{ edgeLengthScale }}</span>
+                    </div>
+                    <input
+                      id="edge-length-scale"
+                      type="range"
+                      min="10"
+                      max="100"
+                      step="5"
+                      v-model.number="edgeLengthScale"
+                      @input="debouncedRedraw"
+                    />
+                  </div>
+
+                  <label class="field-label" for="long-branch-mode">{{ t("studio.longBranchLabel") }}</label>
+                  <select id="long-branch-mode" v-model="longBranchMode" @change="onLongBranchModeChange">
+                    <option value="normal">{{ t("studio.longBranchNormal") }}</option>
+                    <option value="shorten">{{ t("studio.longBranchShorten") }}</option>
+                    <option value="hide">{{ t("studio.longBranchHide") }}</option>
+                  </select>
+                  <div v-if="longBranchMode !== 'normal'" class="threshold-slider-row">
+                    <span class="threshold-bound">1</span>
+                    <input
+                      id="long-branch-threshold"
+                      type="range"
+                      min="1"
+                      :max="edgeWeightMax || 1"
+                      step="1"
+                      :aria-label="t('studio.longBranchThresholdAria')"
+                      v-model.number="longBranchThreshold"
+                      @input="debouncedRedraw"
+                    />
+                    <span class="threshold-bound">{{ longBranchThreshold }}</span>
+                  </div>
+                </div>
+
+                <div class="studio-card">
+                  <div class="studio-card-head">
+                    <span class="studio-card-title">{{ t("studio.edgeFilterCardTitle") }}</span>
+                    <span class="studio-mono-pill">
+                      {{ edgeWeightThreshold > 0 ? `≤ ${edgeWeightThreshold}` : t('studio.allBadge') }}
+                    </span>
+                  </div>
+                  <div class="threshold-slider-row">
+                    <span class="threshold-bound">{{ minEdgeWeightLabel }}</span>
+                    <input
+                      id="edge-weight-threshold"
+                      type="range"
+                      :min="0"
+                      :max="edgeWeightMax"
+                      step="1"
+                      :aria-label="t('studio.edgeWeightThresholdAria')"
+                      v-model.number="edgeWeightThreshold"
+                      @input="onThresholdChange"
+                    />
+                    <span class="threshold-bound">{{ edgeWeightMax }}</span>
+                  </div>
+                  <div v-if="totalEdgeCount" class="threshold-histogram" aria-hidden="true">
+                    <span
+                      v-for="bar in thresholdHistogramBars"
+                      :key="bar.key"
+                      class="threshold-histogram-bar"
+                      :class="{ active: bar.active }"
+                      :style="{ height: bar.height }"
+                    ></span>
+                  </div>
+                  <div v-if="edgeWeightThreshold > 0 && currentRenderedGraph" class="threshold-stats">
+                    {{ t("studio.visibleEdges", { visible: filteredEdgeCount, total: totalEdgeCount }) }}
+                  </div>
+
+                  <label class="field-label" for="view-filter-mode">{{ t("studio.focusScopeLabel") }}</label>
+                  <select id="view-filter-mode" v-model="viewFilterMode" @change="redrawFromLastData">
+                    <option value="all">{{ t("studio.focusAll") }}</option>
+                    <option value="component">{{ t("studio.focusComponent") }}</option>
+                    <option value="path">{{ t("studio.focusPath") }}</option>
+                  </select>
+
+                  <div class="studio-switch-list">
+                    <label class="studio-switch">
+                      <input type="checkbox" v-model="showEdgeLabels" @change="toggleEdgeLabels" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleEdgeLabels") }}</span>
+                    </label>
+                    <label class="studio-switch">
+                      <input type="checkbox" v-model="correctnessOverlay" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleCorrectnessOverlay") }}</span>
+                    </label>
+                    <label v-if="isDirectedMethod" class="studio-switch">
+                      <input type="checkbox" v-model="showDirectedArrows" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleDirectedArrows") }}</span>
+                    </label>
+                    <label v-if="layoutMode === 'radial'" class="studio-switch">
+                      <input type="checkbox" v-model="overlapRelief" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleOverlapRelief") }}</span>
+                    </label>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ═══ PANE 4: SAMPLES, CLUSTERS & INSPECT ═══ -->
+            <div v-show="sidebarTab === 'samples'" class="studio-pane">
+              <div v-if="!tableRows.length" class="studio-empty-card">
+                <p>{{ t("studio.samplesEmptyHint") }}</p>
+                <button type="button" class="btn btn-primary btn-chip" @click="sidebarTab = 'data'">
+                  {{ t("studio.goLoadData") }}
+                </button>
+              </div>
+              <template v-else>
+                <div class="studio-seg">
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    data-samples-tab="table"
+                    :class="{ active: samplesSubTab === 'table' }"
+                    @click="samplesSubTab = 'table'"
+                  >
+                    {{ t("studio.subTabTable", { count: tableRows.length }) }}
+                  </button>
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    data-samples-tab="clusters"
+                    :class="{ active: samplesSubTab === 'clusters' }"
+                    @click="samplesSubTab = 'clusters'"
+                  >
+                    {{ t("studio.subTabClusters", { count: clusterSummary.length }) }}
+                  </button>
+                  <button
+                    type="button"
+                    class="studio-seg-btn"
+                    data-samples-tab="inspect"
+                    :class="{ active: samplesSubTab === 'inspect' }"
+                    @click="samplesSubTab = 'inspect'"
+                  >
+                    {{ t("studio.subTabInspect") }}
+                  </button>
+                </div>
+
+                <div v-show="samplesSubTab === 'table'" class="studio-card studio-table-card">
+                  <div v-if="tableTruncated" class="status-message warn">
+                    {{ t("studio.tableTruncated", { limit: tableRenderLimit, total: filteredTableRows.length }) }}
+                  </div>
+                  <div class="studio-table-tools">
+                    <input
+                      v-model="tableQuery"
+                      class="table-search"
+                      type="text"
+                      :placeholder="t('studio.tableSearchPlaceholder')"
+                    />
+                    <div class="studio-table-actions">
+                      <label class="studio-switch compact">
+                        <input type="checkbox" v-model="tableSelectionOnly" />
+                        <span class="switch-track" aria-hidden="true"></span>
+                        <span class="switch-copy">{{ t("studio.selectedOnly") }}</span>
+                      </label>
+                      <button type="button" class="studio-field-chip" @click="exportTableTsv">
+                        {{ t("studio.exportTsv") }}
+                      </button>
+                    </div>
+                  </div>
+                  <div ref="tablePanel" class="table-panel studio-table-scroll">
+                    <table class="isolate-table">
+                      <thead>
+                        <tr>
+                          <th
+                            v-for="column in tableColumns"
+                            :key="column.key"
+                            class="sortable"
+                            :class="{ sorted: tableSortKey === column.key }"
+                            tabindex="0"
+                            role="button"
+                            :aria-sort="
+                              tableSortKey === column.key
+                                ? (tableSortDirection === 'asc' ? 'ascending' : 'descending')
+                                : 'none'
+                            "
+                            @click="toggleTableSort(column.key)"
+                            @keydown.enter="toggleTableSort(column.key)"
+                            @keydown.space.prevent="toggleTableSort(column.key)"
+                          >
+                            {{ tableColumnLabel(column) }}
+                            <span
+                              v-if="tableSortKey === column.key"
+                              class="sort-arrow"
+                              aria-hidden="true"
+                            >{{ tableSortDirection === 'asc' ? '▲' : '▼' }}</span>
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr
+                          v-for="row in visibleTableRows"
+                          :key="row.id"
+                          :class="{ selected: selectedTableNodeId === row.id }"
+                          @click="selectTableRow(row)"
+                        >
+                          <td v-for="column in tableColumns" :key="column.key">
+                            {{ tableCellValue(row, column.key) }}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div v-show="samplesSubTab === 'clusters'" class="studio-cluster-list">
+                  <div
+                    v-for="cluster in clusterSummary"
+                    :key="cluster.cluster_id"
+                    class="studio-cluster-card"
+                    :class="{ selected: String(cluster.cluster_id) === String(clusterFilter) }"
                     tabindex="0"
                     role="button"
-                    :aria-sort="
-                      tableSortKey === column.key
-                        ? (tableSortDirection === 'asc' ? 'ascending' : 'descending')
-                        : 'none'
-                    "
-                    @click="toggleTableSort(column.key)"
-                    @keydown.enter="toggleTableSort(column.key)"
-                    @keydown.space.prevent="toggleTableSort(column.key)"
+                    :aria-pressed="String(String(cluster.cluster_id) === String(clusterFilter))"
+                    :aria-label="t('studio.clusterAria', { id: cluster.cluster_id, samples: cluster.sample_count })"
+                    @click="selectClusterFilter(cluster.cluster_id)"
+                    @keydown.enter="selectClusterFilter(cluster.cluster_id)"
+                    @keydown.space.prevent="selectClusterFilter(cluster.cluster_id)"
                   >
-                    {{ column.label }}
-                    <span
-                      v-if="tableSortKey === column.key"
-                      class="sort-arrow"
-                      aria-hidden="true"
-                    >{{ tableSortDirection === 'asc' ? '▲' : '▼' }}</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in visibleTableRows"
-                  :key="row.id"
-                  :class="{ selected: selectedTableNodeId === row.id }"
-                  @click="selectTableRow(row)"
-                >
-                  <td v-for="column in tableColumns" :key="column.key">
-                    {{ tableCellValue(row, column.key) }}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </details>
+                    <div class="cluster-card-top">
+                      <span class="cluster-title">{{ t("studio.clusterTitle", { id: cluster.cluster_id }) }}</span>
+                      <span class="studio-mono-pill">{{ t("studio.clusterStats", { samples: cluster.sample_count, nodes: cluster.node_count }) }}</span>
+                    </div>
+                    <div class="cluster-bar-track" aria-hidden="true">
+                      <span
+                        class="cluster-bar-fill"
+                        :style="{ width: `${Math.max(8, Math.round((cluster.sample_count / maxClusterSamples) * 100))}%` }"
+                      ></span>
+                    </div>
+                    <div class="cluster-members-preview">{{ cluster.members.join(', ') }}</div>
+                  </div>
+                  <button
+                    v-if="clusterFilter"
+                    type="button"
+                    class="btn btn-secondary btn-full"
+                    @click="clusterFilter = ''; redrawFromLastData()"
+                  >
+                    {{ t("studio.clearClusterFilter") }}
+                  </button>
+                </div>
 
-        <details v-if="lastData" class="foldout">
-          <summary>Export and save</summary>
-          <div class="foldout-body button-stack">
-            <button v-show="analysisView === 'graph'" class="btn btn-secondary btn-full" @click="exportSvg">
-              Export SVG
-            </button>
-            <button v-show="analysisView === 'graph'" class="btn btn-secondary btn-full" @click="exportPng()">
-              Export PNG
-            </button>
-            <button v-show="analysisView === 'graph'" class="btn btn-secondary btn-full" @click="exportNewick">
-              Export Newick
-            </button>
-            <button v-show="analysisView !== 'compare'" class="btn btn-secondary btn-full" @click="exportGraphJson">
-              Export graph JSON
-            </button>
-            <button class="btn btn-secondary btn-full" @click="exportSessionJson">
-              Export session JSON
-            </button>
+                <div v-show="samplesSubTab === 'inspect'" class="studio-stack">
+                  <div v-if="multiSelectedNodeIds.length >= 2" class="studio-card">
+                    <div class="studio-card-head">
+                      <span class="studio-card-title">{{ t("studio.multiCompareTitle", { count: multiSelectedNodeIds.length }) }}</span>
+                      <button type="button" class="studio-field-chip" @click="clearMultiSelect">{{ t("studio.clearBtn") }}</button>
+                    </div>
+                    <div class="compare-node-list">
+                      <span v-for="n in comparedSelectedNodes" :key="n.id" class="compare-chip">
+                        {{ n.label }}
+                      </span>
+                    </div>
+                    <table v-if="comparedPairDistances.length" class="compare-table">
+                      <thead>
+                        <tr>
+                          <th>{{ t("studio.sampleA") }}</th>
+                          <th>{{ t("studio.sampleB") }}</th>
+                          <th>{{ t("studio.distCol") }}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="(pair, i) in comparedPairDistances" :key="i">
+                          <td>{{ pair.a }}</td>
+                          <td>{{ pair.b }}</td>
+                          <td class="compare-dist">{{ pair.weight }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <p v-else class="studio-hint">
+                      {{ t("studio.multiCompareHint") }}
+                    </p>
+                  </div>
+
+                  <div class="studio-card">
+                    <div class="studio-card-head">
+                      <span class="studio-card-title">{{ t("studio.currentInspectTitle") }}</span>
+                    </div>
+                    <div v-if="inspectedItem" class="inspect-panel">
+                      <div class="inspect-title">{{ inspectedItem.title }}</div>
+                      <div class="inspect-kind">{{ inspectKindLabel(inspectedItem.kind) }}</div>
+                      <div v-for="line in inspectedItem.lines" :key="line" class="inspect-line">
+                        {{ formatInspectLine(line) }}
+                      </div>
+                      <button
+                        v-if="inspectedItem.kind === 'node'"
+                        class="studio-field-chip accent"
+                        type="button"
+                        @click="setManualRoot(inspectedItem.nodeId)"
+                      >
+                        {{ t("studio.setAsRoot") }}
+                      </button>
+                    </div>
+                    <p v-else class="studio-hint">
+                      {{ t("studio.inspectEmptyHint") }}
+                    </p>
+                  </div>
+
+                  <div class="studio-card">
+                    <div class="studio-card-head">
+                      <span class="studio-card-title">{{ t("studio.quickDiffTitle") }}</span>
+                    </div>
+                    <div class="studio-two-col">
+                      <div>
+                        <label class="field-label" for="compare-left">{{ t("studio.sampleA") }}</label>
+                        <select id="compare-left" v-model="compareLeftLabel">
+                          <option value="">{{ t("studio.selectSample") }}</option>
+                          <option v-for="row in tableRows" :key="`left-${row.id}`" :value="row.sample_id">
+                            {{ row.sample_id }}
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label class="field-label" for="compare-right">{{ t("studio.sampleB") }}</label>
+                        <select id="compare-right" v-model="compareRightLabel">
+                          <option value="">{{ t("studio.selectSample") }}</option>
+                          <option v-for="row in tableRows" :key="`right-${row.id}`" :value="row.sample_id">
+                            {{ row.sample_id }}
+                          </option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="studio-chip-row">
+                      <button type="button" class="btn btn-primary btn-chip" @click="compareLoci">
+                        {{ t("studio.compareLociBtn") }}
+                      </button>
+                      <button type="button" class="studio-field-chip" @click="exportCompareJson">
+                        {{ t("studio.exportJson") }}
+                      </button>
+                    </div>
+                    <div v-if="locusDiff" class="inspect-panel">
+                      <div class="inspect-title">{{ locusDiff.left_label }} ↔ {{ locusDiff.right_label }}</div>
+                      <div class="inspect-line">{{ t("studio.diffAllelesCount") }}<strong>{{ locusDiff.distance }}</strong></div>
+                      <div v-if="locusDiff.differences.length === 0" class="inspect-line">
+                        {{ t("studio.diffIdentical") }}
+                      </div>
+                      <div
+                        v-for="diff in locusDiff.differences"
+                        :key="`${diff.locus}-${diff.left}-${diff.right}`"
+                        class="inspect-line mono-cell"
+                      >
+                        {{ diff.locus }}: {{ diff.left }} → {{ diff.right }} ({{ formatDiffType(diff.type) }})
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- ═══ PANE 5: EXPORT & SESSION ═══ -->
+            <div v-show="sidebarTab === 'export'" class="studio-pane">
+              <div v-if="!lastData" class="studio-empty-card">
+                <p>{{ t("studio.exportEmptyHint") }}</p>
+                <button type="button" class="btn btn-primary btn-chip" @click="sidebarTab = 'data'">
+                  {{ t("studio.goLoadData") }}
+                </button>
+              </div>
+              <div v-else class="export-card-list">
+                <button
+                  v-show="analysisView === 'graph'"
+                  type="button"
+                  class="export-action-card"
+                  @click="exportSvg"
+                >
+                  <span class="export-fmt fmt-svg">SVG</span>
+                  <span class="export-copy">
+                    <strong>{{ t("studio.exportSvgTitle") }}</strong>
+                    <span>{{ t("studio.exportSvgDesc") }}</span>
+                  </span>
+                </button>
+                <button
+                  v-show="analysisView === 'graph'"
+                  type="button"
+                  class="export-action-card"
+                  @click="exportPng()"
+                >
+                  <span class="export-fmt fmt-png">PNG</span>
+                  <span class="export-copy">
+                    <strong>{{ t("studio.exportPngTitle") }}</strong>
+                    <span>{{ t("studio.exportPngDesc") }}</span>
+                  </span>
+                </button>
+                <button
+                  v-show="analysisView === 'graph'"
+                  type="button"
+                  class="export-action-card"
+                  @click="exportNewick"
+                >
+                  <span class="export-fmt fmt-nwk">NWK</span>
+                  <span class="export-copy">
+                    <strong>{{ t("studio.exportNewickTitle") }}</strong>
+                    <span>{{ t("studio.exportNewickDesc") }}</span>
+                  </span>
+                </button>
+                <button
+                  v-show="analysisView !== 'compare'"
+                  type="button"
+                  class="export-action-card"
+                  @click="exportGraphJson"
+                >
+                  <span class="export-fmt fmt-json">JSON</span>
+                  <span class="export-copy">
+                    <strong>{{ t("studio.exportGraphJsonTitle") }}</strong>
+                    <span>{{ t("studio.exportGraphJsonDesc") }}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="export-action-card"
+                  @click="exportSessionJson"
+                >
+                  <span class="export-fmt fmt-save">SAVE</span>
+                  <span class="export-copy">
+                    <strong>{{ t("studio.exportSessionJsonTitle") }}</strong>
+                    <span>{{ t("studio.exportSessionJsonDesc") }}</span>
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
-        </details>
         </div>
       </aside>
 
@@ -5784,6 +6635,7 @@ export default {
             :color-by="colorBy"
             :hidden-values="hiddenLegendValues"
             :hovered-value="hoveredLegendValue"
+            :locale="locale"
             @toggle="toggleLegendValue"
             @show-all="showAllLegendValues"
             @select-by-value="selectNodesByLegendValue"
@@ -5791,16 +6643,15 @@ export default {
           />
         </div>
         <div v-if="buildError" class="viz-alert" role="alert">
-          <strong>Build failed</strong>
+          <strong>{{ t("hud.buildFailed") }}</strong>
           <span class="viz-alert-message">{{ buildError }}</span>
           <button class="btn btn-secondary btn-chip" @click="dismissBuildError">
-            Dismiss
+            {{ t("hud.dismiss") }}
           </button>
         </div>
-        </div>
         <div v-if="analysisView === 'graph' && timelineField" class="timeline-bar">
-          <span class="timeline-label">Timeline · {{ timelineField }}</span>
-          <button class="timeline-btn" type="button" @click="toggleTimelinePlay" :aria-label="timelinePlaying ? 'Pause' : 'Play'">
+          <span class="timeline-label">{{ t("hud.timelineLabel", { field: timelineField }) }}</span>
+          <button class="timeline-btn" type="button" @click="toggleTimelinePlay" :aria-label="timelinePlaying ? t('hud.timelinePause') : t('hud.timelinePlay')">
             {{ timelinePlaying ? '⏸' : '▶' }}
           </button>
           <input
@@ -5810,62 +6661,70 @@ export default {
             :max="timelineMax"
             v-model.number="timelineValue"
             @input="redrawFromLastData()"
-            :aria-label="`Timeline: ${timelineField}`"
+            :aria-label="t('hud.timelineLabel', { field: timelineField })"
           />
-          <span class="timeline-value">{{ timelineValue || 'All' }}</span>
-          <button class="timeline-btn" type="button" @click="resetTimeline" aria-label="Reset timeline" title="Show all years">↺</button>
-          <button class="timeline-btn" type="button" @click="timelineField = ''" aria-label="Close timeline" title="Close timeline">✕</button>
+          <span class="timeline-value">{{ timelineValue || t('hud.timelineAll') }}</span>
+          <button class="timeline-btn" type="button" @click="resetTimeline" :aria-label="t('hud.timelineResetAria')" :title="t('hud.timelineResetTitle')">↺</button>
+          <button class="timeline-btn" type="button" @click="timelineField = ''" :aria-label="t('hud.timelineCloseAria')" :title="t('hud.timelineCloseTitle')">✕</button>
         </div>
-        <div v-if="analysisView === 'graph'" ref="canvas" class="canvas" role="region" aria-label="Graph viewport — drag to pan, scroll to zoom, click to inspect, shift-click to recolor, right-click to hide">
+        </div>
+        <div
+          v-if="analysisView === 'graph'"
+          ref="canvas"
+          class="canvas"
+          :class="{ 'is-empty': !hasGraphData }"
+          role="region"
+          :aria-label="t('hud.canvasAria')"
+        >
           <div v-if="isBuilding" class="loading-overlay">
             <div class="loading-spinner"></div>
-            <span class="loading-text">Processing...</span>
+            <span class="loading-text">{{ t("hud.processing") }}</span>
           </div>
           <template v-if="hasGraphData">
-            <svg ref="svg" id="graph" viewBox="0 0 1400 900" role="img" aria-label="Minimum spanning tree graph"></svg>
+            <svg ref="svg" id="graph" viewBox="0 0 1400 900" role="img" :aria-label="t('hud.graphSvgAria')"></svg>
 
             <!-- Floating Top-Left MST Canvas Controls -->
             <div class="canvas-hud-top" @mousedown.stop @wheel.stop>
-              <div class="hud-segmented" role="group" aria-label="Layout mode">
+              <div class="hud-segmented" role="group" :aria-label="t('hud.layoutAria')">
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: layoutMode === 'grapetree' }"
                   @click="setLayoutMode('grapetree')"
-                >GrapeTree</button>
+                >{{ t("studio.layoutGrapetree") }}</button>
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: layoutMode === 'radial' }"
                   @click="setLayoutMode('radial')"
-                >Radial</button>
+                >{{ t("studio.layoutRadial") }}</button>
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: layoutMode === 'tree' }"
                   @click="setLayoutMode('tree')"
-                >Tree</button>
+                >{{ t("studio.layoutTree") }}</button>
               </div>
 
-              <div class="hud-segmented" role="group" aria-label="Branch length scale">
+              <div class="hud-segmented" role="group" :aria-label="t('hud.branchScaleAria')">
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: edgeLengthMode === 'linear' }"
                   @click="setEdgeLengthMode('linear')"
-                >Linear</button>
+                >{{ t("studio.scaleLinear") }}</button>
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: edgeLengthMode === 'log' }"
                   @click="setEdgeLengthMode('log')"
-                >Log</button>
+                >{{ t("studio.scaleLog") }}</button>
                 <button
                   type="button"
                   class="hud-seg-btn"
                   :class="{ active: edgeLengthMode === 'sqrt' }"
                   @click="setEdgeLengthMode('sqrt')"
-                >Sqrt</button>
+                >{{ t("studio.scaleSqrt") }}</button>
               </div>
 
               <div class="hud-pills">
@@ -5873,10 +6732,10 @@ export default {
                   type="button"
                   class="hud-pill"
                   :class="{ active: showNodeLabels && labelMode !== 'off' }"
-                  :title="`Node labels: ${labelMode} (click to cycle Auto / All / Off)`"
+                  :title="t('hud.labelsBtnTitle', { mode: labelModeText })"
                   @click="setLabelMode(labelMode === 'auto' ? 'all' : labelMode === 'all' ? 'off' : 'auto')"
                 >
-                  Labels: {{ labelMode === 'auto' ? 'Auto' : labelMode === 'all' ? 'All' : 'Off' }}
+                  {{ t("hud.labelsBtn", { mode: labelModeText }) }}
                 </button>
                 <button
                   type="button"
@@ -5884,35 +6743,35 @@ export default {
                   :class="{ active: showEdgeLabels }"
                   @click="showEdgeLabels = !showEdgeLabels; toggleEdgeLabels()"
                 >
-                  Weights
+                  {{ t("hud.weightsBtn") }}
                 </button>
                 <button
                   type="button"
                   class="hud-pill"
                   :class="{ active: showNodeCounts }"
-                  title="Show isolate counts inside aggregated nodes"
+                  :title="t('hud.countsTitle')"
                   @click="toggleShowNodeCounts"
                 >
-                  Counts
+                  {{ t("hud.countsBtn") }}
                 </button>
                 <button
                   v-if="isDirectedMethod"
                   type="button"
                   class="hud-pill"
                   :class="{ active: showDirectedArrows }"
-                  title="Show directed MST arrows"
+                  :title="t('hud.arrowsTitle')"
                   @click="toggleDirectedArrows"
                 >
-                  Arrows
+                  {{ t("hud.arrowsBtn") }}
                 </button>
                 <select
                   v-if="timelineFields.length && !timelineField"
                   v-model="timelineField"
                   class="hud-select"
-                  aria-label="Timeline field"
-                  title="Animate by temporal metadata field"
+                  :aria-label="t('hud.timelineAria')"
+                  :title="t('hud.timelineTitle')"
                 >
-                  <option value="">Timeline…</option>
+                  <option value="">{{ t("hud.timelinePlaceholder") }}</option>
                   <option v-for="f in timelineFields" :key="f" :value="f">{{ f }}</option>
                 </select>
               </div>
@@ -5935,7 +6794,7 @@ export default {
             <aside
               v-if="pinnedNode"
               class="canvas-inspector"
-              aria-label="Selected node details"
+              :aria-label="t('inspector.aria')"
               @mousedown.stop
               @wheel.stop
             >
@@ -5945,22 +6804,26 @@ export default {
                   <div>
                     <div class="inspector-title">{{ pinnedNode.label }}</div>
                     <div class="inspector-badges">
-                      <span class="inspector-badge">{{ pinnedNode.member_count || 1 }} isolate{{ (pinnedNode.member_count || 1) > 1 ? 's' : '' }}</span>
-                      <span v-if="pinnedNode.cluster_id !== undefined && pinnedNode.cluster_id !== -1" class="inspector-badge">Cluster {{ pinnedNode.cluster_id }}</span>
-                      <span v-if="pinnedNode.isRoot" class="inspector-badge inspector-badge-root">Root</span>
+                      <span class="inspector-badge">
+                        {{ (pinnedNode.member_count || 1) === 1 ? t("inspector.oneIsolate") : t("inspector.isolates", { count: pinnedNode.member_count || 1 }) }}
+                      </span>
+                      <span v-if="pinnedNode.cluster_id !== undefined && pinnedNode.cluster_id !== -1" class="inspector-badge">
+                        {{ t("inspector.cluster", { id: pinnedNode.cluster_id }) }}
+                      </span>
+                      <span v-if="pinnedNode.isRoot" class="inspector-badge inspector-badge-root">{{ t("inspector.root") }}</span>
                     </div>
                   </div>
                 </div>
                 <button
                   type="button"
                   class="inspector-close"
-                  aria-label="Close inspector"
+                  :aria-label="t('inspector.closeAria')"
                   @click="closeInspector"
                 >✕</button>
               </div>
 
               <div v-if="pinnedNodeBreakdown.length > 1" class="inspector-breakdown">
-                <div class="inspector-sublabel">{{ colorBy }} composition</div>
+                <div class="inspector-sublabel">{{ t("inspector.composition", { field: colorBy }) }}</div>
                 <div class="inspector-bar">
                   <span
                     v-for="seg in pinnedNodeBreakdown"
@@ -5986,29 +6849,29 @@ export default {
               </div>
 
               <div class="inspector-actions">
-                <button type="button" class="hud-pill" @click="setManualRoot(pinnedNode.id)">Set root</button>
+                <button type="button" class="hud-pill" @click="setManualRoot(pinnedNode.id)">{{ t("inspector.setRoot") }}</button>
                 <button type="button" class="hud-pill" @click="toggleNodeCollapse(pinnedNode.id)">
-                  {{ collapsedNodes[String(pinnedNode.id)] ? 'Expand' : 'Collapse' }}
+                  {{ collapsedNodes[String(pinnedNode.id)] ? t('inspector.expand') : t('inspector.collapse') }}
                 </button>
                 <button type="button" class="hud-pill" @click="focusInspectedComponent">
-                  {{ viewFilterMode === 'component' ? 'Show all' : 'Focus clade' }}
+                  {{ viewFilterMode === 'component' ? t('inspector.showAll') : t('inspector.focusClade') }}
                 </button>
-                <button type="button" class="hud-pill" @click="openNodeColorPicker(pinnedNode.id, pinnedNode.color)">Recolor</button>
-                <button type="button" class="hud-pill" @click="hideNode(pinnedNode.id); closeInspector()">Hide</button>
+                <button type="button" class="hud-pill" @click="openNodeColorPicker(pinnedNode.id, pinnedNode.color)">{{ t("inspector.recolor") }}</button>
+                <button type="button" class="hud-pill" @click="hideNode(pinnedNode.id); closeInspector()">{{ t("inspector.hide") }}</button>
               </div>
             </aside>
 
             <!-- Floating Bottom-Right Camera & Quick Export Controls -->
             <div class="canvas-hud-bottom" @mousedown.stop @wheel.stop>
-              <div class="hud-segmented" role="group" aria-label="Zoom controls">
-                <button type="button" class="hud-seg-btn hud-icon-btn" aria-label="Zoom out" title="Zoom out (-)" @click="zoomOut">−</button>
-                <button ref="zoomReadout" type="button" class="hud-seg-btn hud-zoom-readout" title="Fit graph to view (F)" @click="fitView">{{ zoomPercent }}%</button>
-                <button type="button" class="hud-seg-btn hud-icon-btn" aria-label="Zoom in" title="Zoom in (+)" @click="zoomIn">+</button>
-                <button type="button" class="hud-seg-btn" title="Fit to screen (F)" @click="fitView">Fit</button>
+              <div class="hud-segmented" role="group" :aria-label="t('hud.zoomControlsAria')">
+                <button type="button" class="hud-seg-btn hud-icon-btn" :aria-label="t('hud.zoomOutAria')" :title="t('hud.zoomOutTitle')" @click="zoomOut">−</button>
+                <button ref="zoomReadout" type="button" class="hud-seg-btn hud-zoom-readout" :title="t('hud.zoomFitTitle')" @click="fitView">{{ zoomPercent }}%</button>
+                <button type="button" class="hud-seg-btn hud-icon-btn" :aria-label="t('hud.zoomInAria')" :title="t('hud.zoomInTitle')" @click="zoomIn">+</button>
+                <button type="button" class="hud-seg-btn" :title="t('hud.fitBtnTitle')" @click="fitView">{{ t("hud.fitBtn") }}</button>
               </div>
-              <div class="hud-segmented" role="group" aria-label="Quick export">
-                <button type="button" class="hud-seg-btn" title="Export SVG" @click="exportSvg">SVG</button>
-                <button type="button" class="hud-seg-btn" title="Export high-DPI PNG" @click="exportPng()">PNG</button>
+              <div class="hud-segmented" role="group" :aria-label="t('hud.quickExportAria')">
+                <button type="button" class="hud-seg-btn" :title="t('hud.exportSvgTitle')" @click="exportSvg">SVG</button>
+                <button type="button" class="hud-seg-btn" :title="t('hud.exportPngTitle')" @click="exportPng()">PNG</button>
               </div>
             </div>
 
@@ -6018,12 +6881,13 @@ export default {
               :style="tooltipStyle"
             >
               <div class="head">{{ tooltip.title }}</div>
-              <div v-for="line in tooltip.lines" :key="line" class="line">{{ line }}</div>
+              <div v-for="line in tooltip.lines" :key="line" class="line">{{ formatInspectLine(line) }}</div>
             </div>
           </template>
           <EmptyState
             v-else
             :has-profile-input="hasProfileInput"
+            :locale="locale"
             @build-mst="buildMst"
             @build-distance-matrix="buildDistanceMatrix"
             @build-allele-heatmap="buildAlleleHeatmap"
@@ -6034,65 +6898,121 @@ export default {
         <template v-else-if="analysisView === 'matrix'">
           <BuildPrompt
             v-if="!hasMatrixData"
-            title="Build the distance matrix"
-            description="A pairwise sample-by-sample distance table will appear here. It uses the same profile TSV you loaded for the MST."
-            action-label="Build distance matrix"
+            :title="t('prompt.matrixTitle')"
+            :description="t('prompt.matrixDesc')"
+            :action-label="t('prompt.matrixAction')"
             :has-input="hasProfileInput"
-            input-hint="Load or paste a profile TSV in the sidebar first."
+            :input-hint="t('prompt.needProfileHint')"
+            :locale="locale"
             @action="buildDistanceMatrix"
           />
           <DistanceMatrix
             v-else
-            :labels="filteredDistanceMatrixView.labels"
-            :matrix="filteredDistanceMatrixView.matrix"
-            :max-value="matrixMaxValue"
-            :truncated="matrixTruncated"
+            :labels="filteredDistanceMatrixBaseView.labels"
+            :matrix="filteredDistanceMatrixBaseView.matrix"
+            :table-rows="matrixTableRowsEffective"
+            :color-by="colorBy"
+            :color-scheme="colorScheme"
+            :is-dark="isDarkTheme"
             :render-limit="matrixRenderLimit"
-            :truncated-count="matrixTruncatedCount"
-            @compare-pair="triggerCompareFromPair"
+            :pair-detail="pairDetail"
+            :pair-detail-loading="pairDetailLoading"
+            :pair-detail-error="pairDetailError"
+            :pair-detail-open="pairDetailOpen"
+            :selected-left-label="compareLeftLabel"
+            :selected-right-label="compareRightLabel"
+            :available-schemes="availableSchemes"
+            :selected-sequence-scheme="selectedSequenceScheme"
+            :has-custom-fasta="Boolean(alleleFastaText)"
+            :is-demo-fasta="isDemoAlleleFasta"
+            :locale="locale"
+            @select-pair="(l, r) => inspectPairDetail(l, r)"
+            @open-pair-detail="pairDetailOpen = true"
+            @close-pair-detail="pairDetailOpen = false"
+            @update:selected-sequence-scheme="onPairSelectScheme"
+            @upload-fasta="onPairUploadFasta"
+            @clear-fasta="onPairClearFasta"
+            @focus-locus="onPairFocusLocus"
           />
         </template>
         <template v-else-if="analysisView === 'heatmap'">
           <BuildPrompt
             v-if="!hasHeatmapData"
-            title="Build the allele heatmap"
-            description="A sample × locus grid will appear here, one cell per called allele, so you can scan locus-level variation across samples."
-            action-label="Build allele heatmap"
+            :title="t('prompt.heatmapTitle')"
+            :description="t('prompt.heatmapDesc')"
+            :action-label="t('prompt.heatmapAction')"
             :has-input="hasProfileInput"
-            input-hint="Load or paste a profile TSV in the sidebar first."
+            :input-hint="t('prompt.needProfileHint')"
+            :locale="locale"
             @action="buildAlleleHeatmap"
           />
           <AlleleHeatmap
             v-else
             :locus-query="heatmapLocusQuery"
-            :loci="filteredHeatmapLociView.loci"
-            :cells="filteredHeatmapLociView.cells"
-            :labels="filteredHeatmapView.labels"
-            :annotation-rows="heatmapAnnotationRows"
+            :loci="filteredHeatmapBaseView.loci"
+            :cells="filteredHeatmapBaseView.cells"
+            :labels="filteredHeatmapBaseView.labels"
+            :table-rows="heatmapTableRowsEffective"
             :color-by="colorBy"
-            :truncated="heatmapTruncated"
-            :render-limit="matrixRenderLimit"
-            :truncated-count="matrixTruncatedCount"
-            :loci-truncated="heatmapLociTruncated"
-            :loci-render-limit="lociRenderLimit"
-            :loci-truncated-count="heatmapLociTruncatedCount"
+            :color-scheme="colorScheme"
+            :is-dark="isDarkTheme"
+            :pair-detail="pairDetail"
+            :pair-detail-loading="pairDetailLoading"
+            :pair-detail-error="pairDetailError"
+            :pair-detail-open="pairDetailOpen"
+            :selected-left-label="compareLeftLabel"
+            :selected-right-label="compareRightLabel"
+            :available-schemes="availableSchemes"
+            :selected-sequence-scheme="selectedSequenceScheme"
+            :has-custom-fasta="Boolean(alleleFastaText)"
+            :is-demo-fasta="isDemoAlleleFasta"
+            :locale="locale"
             @update:locus-query="heatmapLocusQuery = $event"
             @export-tsv="exportHeatmapTsv"
             @export-json="exportHeatmapJson"
-            @fill-compare="selectSampleForCompare($event)"
-            @trigger-compare="triggerCompareFromSample($event)"
+            @select-pair="(l, r) => inspectPairDetail(l, r)"
+            @close-pair-detail="pairDetailOpen = false"
+            @update:selected-sequence-scheme="onPairSelectScheme"
+            @upload-fasta="onPairUploadFasta"
+            @clear-fasta="onPairClearFasta"
+            @focus-locus="onPairFocusLocus"
           />
         </template>
-        <SummaryView v-else-if="analysisView === 'summary'" :summary="summaryData" />
-        <StatsView v-else-if="analysisView === 'stats'" :stats="statsData" />
+        <template v-else-if="analysisView === 'summary'">
+          <BuildPrompt
+            v-if="!hasGraphData"
+            :title="t('prompt.summaryTitle')"
+            :description="t('prompt.summaryDesc')"
+            :action-label="t('prompt.summaryAction')"
+            :has-input="hasProfileInput"
+            :input-hint="t('prompt.needProfileDemoHint')"
+            :locale="locale"
+            @action="buildMst('summary')"
+          />
+          <SummaryView v-else :summary="summaryData" :locale="locale" />
+        </template>
+        <template v-else-if="analysisView === 'stats'">
+          <BuildPrompt
+            v-if="!hasGraphData"
+            :title="t('prompt.statsTitle')"
+            :description="t('prompt.statsDesc')"
+            :action-label="t('prompt.statsAction')"
+            :has-input="hasProfileInput"
+            :input-hint="t('prompt.needProfileDemoHint')"
+            :locale="locale"
+            @action="buildMst('stats')"
+          />
+          <StatsView v-else :stats="statsData" :locale="locale" />
+        </template>
         <template v-else>
           <BuildPrompt
             v-if="!hasCompareData"
-            title="Compare two result sets"
-            description="Side-by-side sample matching with ST and locus differences. Open “Alternate workflow: compare two result TSV files” in the sidebar, paste both result tables, then run the comparison."
-            action-label="Compare result sets"
+            :title="t('prompt.compareTitle')"
+            :description="t('prompt.compareDesc')"
+            :action-label="t('prompt.compareAction')"
             :has-input="canCompare"
-            input-hint="Paste both the left and right result TSVs in the sidebar first."
+            :input-hint="t('prompt.needCompareHint')"
+            :locale="locale"
             @action="compareResults"
           />
           <CompareTable
@@ -6101,17 +7021,18 @@ export default {
             :rows="filteredCompareRows"
             :status-options="compareStatusOptions"
             :status-filter="compareStatusFilter"
+            :locale="locale"
             @update:status-filter="compareStatusFilter = $event"
           />
         </template>
       </section>
     </main>
-            </div>
-            <input
-              ref="nodeColorPicker"
-              type="color"
-              class="hidden-color-picker"
-              :value="nodeColorPickerValue"
-              @input="applyCustomNodeColor($event.target.value)"
-            />
-          </template>
+    <input
+      ref="nodeColorPicker"
+      type="color"
+      class="hidden-color-picker"
+      :value="nodeColorPickerValue"
+      @input="applyCustomNodeColor($event.target.value)"
+    />
+  </div>
+</template>

@@ -88,12 +88,93 @@ function buildDemoDataset() {
   addSample("OUT", out2, "Import", "Wildlife", 2022, "Outgroup");
 
   return {
+    loci,
     profileTsv: tsvLines.join("\n"),
     metadataTsv: metaLines.join("\n"),
   };
+}
+
+const SENSE_CODONS = [
+  "GCT", "GCC", "GCA", "GCG", "CGT", "CGC", "AAT", "AAC",
+  "GAT", "GAC", "TGT", "TGC", "CAA", "CAG", "GAA", "GAG",
+  "GGT", "GGC", "CAT", "CAC", "ATT", "ATC", "CTG", "CTC",
+  "TTA", "TTG", "AAA", "AAG", "TTT", "TTC", "CCG", "CCA",
+  "TCT", "TCC", "AGC", "ACT", "ACC", "ACG", "TGG", "TAT",
+  "TAC", "GTT", "GTC", "GTG",
+];
+
+function seededNext(state) {
+  return (Math.imul(state, 1664525) + 1013904223) >>> 0;
+}
+
+function mutateCodonAt(seq, codonIndex, variantSeed, synonymousPreferred) {
+  const start = codonIndex * 3;
+  const orig = seq.slice(start, start + 3);
+  const altBases = { A: ["G", "C", "T"], G: ["A", "T", "C"], C: ["T", "A", "G"], T: ["C", "G", "A"] };
+  const posInCodon = synonymousPreferred ? 2 : (variantSeed % 2);
+  const base = orig[posInCodon];
+  const candidates = altBases[base] || ["A", "C", "G"];
+  for (const nextBase of candidates) {
+    const mutated = orig.slice(0, posInCodon) + nextBase + orig.slice(posInCodon + 1);
+    if (mutated !== "TAA" && mutated !== "TAG" && mutated !== "TGA") {
+      return seq.slice(0, start) + mutated + seq.slice(start + 3);
+    }
+  }
+  return seq;
+}
+
+function buildDemoAlleleFasta(profileTsv, loci) {
+  const allelesByLocus = loci.map(() => new Set());
+  const rows = profileTsv.split("\n").slice(1);
+  for (const row of rows) {
+    if (!row.trim()) continue;
+    const cols = row.split("\t");
+    for (let i = 0; i < loci.length; i += 1) {
+      const val = (cols[i + 1] || "").trim();
+      if (val && val !== "-") allelesByLocus[i].add(val);
+    }
+  }
+
+  const lines = [];
+  for (let i = 0; i < loci.length; i += 1) {
+    const locus = loci[i];
+    let rng = (i + 1) * 2654435761;
+    const codons = ["ATG"];
+    for (let c = 1; c < 59; c += 1) {
+      rng = seededNext(rng);
+      codons.push(SENSE_CODONS[rng % SENSE_CODONS.length]);
+    }
+    codons.push("TAA");
+    const baseSeq = codons.join("");
+
+    const sortedAlleles = [...allelesByLocus[i]].sort((a, b) => Number(a) - Number(b));
+    for (const alleleId of sortedAlleles) {
+      let seq = baseSeq;
+      const num = Number(alleleId);
+      if (alleleId !== "1") {
+        const snpCount = num >= 80 ? 4 : num >= 40 ? 2 : num === 9 ? 3 : (num % 2) + 1;
+        let vRng = seededNext(((i + 7) * 9973) ^ (num * 7919));
+        const usedCodons = new Set();
+        for (let s = 0; s < snpCount; s += 1) {
+          vRng = seededNext(vRng);
+          let cIdx = 4 + (vRng % 50);
+          while (usedCodons.has(cIdx)) cIdx = 4 + ((cIdx + 3) % 50);
+          usedCodons.add(cIdx);
+          seq = mutateCodonAt(seq, cIdx, vRng, s % 2 === 0);
+        }
+        // Introduce an in-frame 3-bp deletion on CLC clade alleles 60..62 for indel inspection.
+        if (num >= 60 && num <= 62) {
+          seq = seq.slice(0, 84) + seq.slice(87);
+        }
+      }
+      lines.push(`>${locus}_${alleleId}`, seq);
+    }
+  }
+  return lines.join("\n");
 }
 
 const _demo = buildDemoDataset();
 
 export const DEMO_PROFILE_TSV = _demo.profileTsv;
 export const DEMO_METADATA_TSV = _demo.metadataTsv;
+export const DEMO_ALLELE_FASTA = buildDemoAlleleFasta(_demo.profileTsv, _demo.loci);

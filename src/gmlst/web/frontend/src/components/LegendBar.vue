@@ -1,5 +1,6 @@
 <script>
 import { legendItemStyle } from "../visualLayout.js";
+import { translate } from "../i18n.js";
 
 export default {
   name: "LegendBar",
@@ -9,6 +10,7 @@ export default {
     hiddenValues: { type: Object, default: () => ({}) },
     hoveredValue: { type: String, default: null },
     maxItems: { type: Number, default: 24 },
+    locale: { type: String, default: "en" },
   },
   emits: ["toggle", "show-all", "select-by-value", "update:hoveredValue"],
   computed: {
@@ -20,6 +22,9 @@ export default {
     },
   },
   methods: {
+    t(key, params) {
+      return translate(this.locale, key, params);
+    },
     itemStyle(item) {
       return legendItemStyle(item, this.hiddenValues);
     },
@@ -28,15 +33,15 @@ export default {
 </script>
 <template>
   <div class="legend">
-    <div v-if="items.length === 0" class="legend-title">Legend: fixed node color</div>
+    <div v-if="items.length === 0" class="legend-title">{{ t("legend.fixedColor") }}</div>
     <template v-else>
       <div class="legend-header">
-        <span class="legend-title">Legend · {{ colorBy }}</span>
+        <span class="legend-title">{{ t("legend.titlePrefix", { field: colorBy }) }}</span>
         <button
           v-if="Object.keys(hiddenValues).length > 0"
           class="legend-reset"
           @click="$emit('show-all')"
-        >Show all</button>
+        >{{ t("legend.showAll") }}</button>
       </div>
       <span
         v-for="item in visibleItems"
@@ -62,9 +67,9 @@ export default {
       <span
         v-if="overflowCount"
         class="legend-more"
-        :title="`${overflowCount} more values — narrow the field with Color nodes by or inspect the sample table`"
+        :title="t('legend.moreTitle', { count: overflowCount })"
       >
-        +{{ overflowCount }} more
+        {{ t("legend.more", { count: overflowCount }) }}
       </span>
     </template>
   </div>

@@ -7,6 +7,8 @@ import {
   fetchAlleleHeatmap,
   fetchCompareResults,
   fetchCompareLoci,
+  fetchAvailableSchemes,
+  fetchPairDetail,
 } from "./mstApi.js";
 
 function mockFetch(responseData, ok = true) {
@@ -85,4 +87,31 @@ test("fetchCompareLoci sends labels", async () => {
   const body = JSON.parse(calls[0].options.body);
   assert.equal(body.left_label, "s1");
   assert.equal(body.right_label, "s2");
+});
+
+test("fetchAvailableSchemes requests GET /api/schemes", async () => {
+  const calls = mockFetch({ schemes: [] });
+  const res = await fetchAvailableSchemes();
+  assert.equal(calls[0].endpoint, "/api/schemes");
+  assert.equal(calls[0].options.method, "GET");
+  assert.deepEqual(res.schemes, []);
+});
+
+test("fetchPairDetail posts to /api/pair-detail with optional sequence fields", async () => {
+  const calls = mockFetch({ summary: { distance: 2 }, differences: [] });
+  await fetchPairDetail({
+    tsv: "d",
+    leftLabel: "s1",
+    rightLabel: "s2",
+    scheme: "pubmlst/saureus",
+    alleleFasta: ">L1_1\nATG",
+    focusLocus: "L1",
+  });
+  assert.equal(calls[0].endpoint, "/api/pair-detail");
+  const body = JSON.parse(calls[0].options.body);
+  assert.equal(body.left_label, "s1");
+  assert.equal(body.right_label, "s2");
+  assert.equal(body.scheme, "pubmlst/saureus");
+  assert.equal(body.allele_fasta, ">L1_1\nATG");
+  assert.equal(body.focus_locus, "L1");
 });
