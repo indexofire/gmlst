@@ -307,10 +307,9 @@
       "type": "cgmlst",
       "order": [
         "lmonocytogenes_13",
-        "lmonocytogenes_2",
         "lmonocytogenes_15"
       ],
-      "note": "cgMLST1748_v2 first"
+      "note": "Pasteur cgMLST1748_v2 first; deprecated cgMLST1748 (lmonocytogenes_2) filtered"
     },
     {
       "organism": "Listeria monocytogenes",

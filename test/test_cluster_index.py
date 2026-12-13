@@ -1,0 +1,529 @@
+"""Tests for persistent NumPy clustered indexing and two-stage lossless typing."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+import random
+import shutil
+from pathlib import Path
+
+import pytest
+
+import gmlst.core as core
+from gmlst.core.cluster_index import (
+    _CLUSTER_INDEX_MEMO,
+    extract_allele_id,
+    load_or_build_cluster_index_impl,
+    scheme_exceeds_allele_threshold,
+)
+from gmlst.core.exact_hash import allele_files_fingerprint_impl
+from gmlst.database.cache import DatabaseCache
+from gmlst.scheme_load_cache import clear_scheme_load_memos
+
+_COMP = str.maketrans("ACGT", "TGCA")
+_SWAP = {"A": "C", "C": "G", "G": "T", "T": "A"}
+
+
+def _seq(seed: int, length: int) -> str:
+    rng = random.Random(seed)
+    return "".join(rng.choice("ACGT") for _ in range(length))
+
+
+def _mutate(sequence: str, positions: list[int]) -> str:
+    bases = list(sequence)
+    for pos in positions:
+        bases[pos] = _SWAP[bases[pos]]
+    return "".join(bases)
+
+
+def _revcomp(sequence: str) -> str:
+    return sequence.translate(_COMP)[::-1]
+
+
+def _write_cached_scheme(
+    cache_root: Path,
+    scheme_name: str,
+    loci_alleles: dict[str, list[tuple[str, str]]],
+    profiles: list[tuple[str, dict[str, str]]],
+    *,
+    scheme_type: str = "mlst",
+) -> Path:
+    cache = DatabaseCache(cache_root)
+    scheme_dir = cache.scheme_dir(scheme_name, provider="pubmlst")
+    scheme_dir.mkdir(parents=True, exist_ok=True)
+    loci = list(loci_alleles)
+
+    for locus, records in loci_alleles.items():
+        (scheme_dir / f"{locus}.tfa").write_text(
+            "".join(f">{locus}_{aid}\n{seq}\n" for aid, seq in records),
+            encoding="utf-8",
+        )
+
+    header = "\t".join(["ST", *loci])
+    rows = [header]
+    for st_id, alleles in profiles:
+        rows.append("\t".join([st_id, *(alleles[loc] for loc in loci)]))
+    (scheme_dir / f"{scheme_name}.txt").write_text(
+        "\n".join(rows) + "\n",
+        encoding="utf-8",
+    )
+    (scheme_dir / ".meta.json").write_text(
+        json.dumps(
+            {
+                "name": scheme_name,
+                "provider": "pubmlst",
+                "scheme_type": scheme_type,
+                "loci": loci,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return scheme_dir
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: cluster_index.py
+# ---------------------------------------------------------------------------
+
+
+def test_extract_allele_id_variants() -> None:
+    assert extract_allele_id("arcC_1", "arcC") == "1"
+    assert extract_allele_id("arcC-42", "arcC") == "42"
+    assert extract_allele_id("lmo0001_v2_99", "lmo0001_v2") == "99"
+    assert extract_allele_id("lmo0001_v2-7 extra comment", "lmo0001_v2") == "7"
+    assert extract_allele_id("42", "arcC") == "42"
+    assert extract_allele_id("arcC", "arcC") == "1"
+
+
+def test_scheme_exceeds_allele_threshold_short_circuits(tmp_path: Path) -> None:
+    f1 = tmp_path / "a.tfa"
+    f1.write_text(">a_1\nACGT\n>a_2\nTGCA\n", encoding="utf-8")
+    f2 = tmp_path / "b.tfa.gz"
+    with gzip.open(f2, "wt", encoding="utf-8") as fh:
+        fh.write(">b_1\nAAAA\n>b_2\nCCCC\n>b_3\nGGGG\n")
+
+    files = {"a": f1, "b": f2}
+    assert scheme_exceeds_allele_threshold({}, 1) is False
+    assert scheme_exceeds_allele_threshold(files, 0) is True
+    assert scheme_exceeds_allele_threshold(files, 2) is True
+    assert scheme_exceeds_allele_threshold(files, 5) is True
+    assert scheme_exceeds_allele_threshold(files, 6) is False
+
+
+def test_numpy_clustering_compresses_within_95_percent_and_preserves_lengths(
+    tmp_path: Path,
+) -> None:
+    clear_scheme_load_memos()
+    base_400 = _seq(10, 400)
+    divergent_400 = _mutate(base_400, list(range(0, 400, 7)))  # ~14% diverged
+    short_315 = _seq(11, 315)
+
+    records: list[tuple[str, str]] = [("1", base_400)]
+    for i in range(2, 21):
+        # 4–12 SNPs (1%–3% divergence, well within 5% threshold -> cluster 1)
+        records.append((str(i), _mutate(base_400, [i * 3, i * 7 % 400, i * 11 % 400])))
+    for j in range(21, 26):
+        records.append((str(j), _mutate(divergent_400, [(j - 20) * 5])))
+    for k in range(26, 29):
+        records.append((str(k), _mutate(short_315, [(k - 25) * 4])))
+    # Exact duplicate sequence under two allele IDs
+    dup_seq = _mutate(base_400, [5, 10])
+    records.append(("99", dup_seq))
+    records.append(("100", dup_seq))
+
+    tfa = tmp_path / "arcC.tfa"
+    tfa.write_text(
+        "".join(f">arcC_{aid}\n{seq}\n" for aid, seq in records),
+        encoding="utf-8",
+    )
+    idx_dir = tmp_path / "clustered"
+    built = load_or_build_cluster_index_impl(
+        allele_files={"arcC": tfa},
+        index_dir=idx_dir,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=logging.getLogger(__name__),
+    )
+
+    assert built.total_alleles == 30
+    assert built.representative_alleles == 3
+    assert built.locus_lengths["arcC"] == (400, 315)
+    dup_matches = [ids for ids in built.locus_hashes["arcC"].values() if len(ids) > 1]
+    assert dup_matches == [("99", "100")]
+
+
+def test_cluster_index_binary_roundtrip_staleness_corrupt_rebuild_and_memo(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clear_scheme_load_memos()
+    tfa = tmp_path / "abc.tfa"
+    s1 = _seq(21, 300)
+    s2 = _mutate(s1, [10, 20, 30])
+    tfa.write_text(f">abc_1\n{s1}\n>abc_2\n{s2}\n", encoding="utf-8")
+    idx_dir = tmp_path / "clustered"
+    log = logging.getLogger(__name__)
+
+    built = load_or_build_cluster_index_impl(
+        allele_files={"abc": tfa},
+        index_dir=idx_dir,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+    assert (idx_dir / "alleles.fasta").is_file()
+    assert (idx_dir / "exact_hashes.bin").is_file()
+    assert (idx_dir / "cluster_meta.json").is_file()
+
+    # Memo hit returns identical instance
+    cached = load_or_build_cluster_index_impl(
+        allele_files={"abc": tfa},
+        index_dir=idx_dir,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+    assert cached is built
+
+    # Clear memo -> loads cleanly from binary file on disk
+    clear_scheme_load_memos()
+    assert not _CLUSTER_INDEX_MEMO
+    reloaded = load_or_build_cluster_index_impl(
+        allele_files={"abc": tfa},
+        index_dir=idx_dir,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+    assert reloaded == built
+
+    # Corrupt binary triggers warning and rebuild
+    clear_scheme_load_memos()
+    (idx_dir / "exact_hashes.bin").write_bytes(b"CORRUPT")
+    with caplog.at_level(logging.WARNING):
+        rebuilt = load_or_build_cluster_index_impl(
+            allele_files={"abc": tfa},
+            index_dir=idx_dir,
+            force_reindex=False,
+            allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+            logger=log,
+        )
+    assert rebuilt == built
+    assert "rebuilding" in caplog.text.lower()
+
+    # Modifying source .tfa invalidates fingerprint and rebuilds
+    s3 = _mutate(s1, [50, 100, 150, 200])
+    tfa.write_text(f">abc_1\n{s1}\n>abc_2\n{s2}\n>abc_3\n{s3}\n", encoding="utf-8")
+    updated = load_or_build_cluster_index_impl(
+        allele_files={"abc": tfa},
+        index_dir=idx_dir,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+    assert updated.total_alleles == 3
+
+
+# ---------------------------------------------------------------------------
+# End-to-end real-tool parity tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("backend", "engine"),
+    [
+        ("minimap2", "legacy"),
+        ("minimap2", "gseek"),
+        ("minimap2", "shadow"),
+        ("blastn", "legacy"),
+        ("blastn", "gseek"),
+        ("blastn", "shadow"),
+    ],
+)
+def test_clustered_typing_exact_parity_all_call_types(
+    backend: str,
+    engine: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    required = ("minimap2",) if backend == "minimap2" else ("blastn", "makeblastdb")
+    if not all(shutil.which(tool) for tool in required):
+        pytest.skip(f"{backend} tool chain not on PATH")
+
+    clear_scheme_load_memos()
+    monkeypatch.setenv("GMLST_ENGINE", engine)
+    monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
+
+    # locA: + strand exact match to allele 2, which collapses under rep 1
+    #       and has terminal SNPs at 0, 1, 398, 399 (forces clipping projection)
+    loc_a_1 = _seq(101, 400)
+    loc_a_2 = _mutate(loc_a_1, [0, 1, 50, 120, 240, 398, 399])  # 7/400 = 1.75% SNPs
+
+    # locB: - strand exact match to allele 2, also with terminal SNPs
+    loc_b_1 = _seq(102, 420)
+    loc_b_2 = _mutate(loc_b_1, [0, 2, 80, 190, 310, 417, 419])
+
+    # locC: non-modal shorter length variant (315 bp vs 400 bp modal alleles)
+    loc_c_1 = _seq(103, 400)
+    loc_c_2 = _mutate(loc_c_1, [40, 90])
+    loc_c_3 = _seq(104, 315)
+    loc_c_4 = _mutate(loc_c_3, [10, 150, 300])
+
+    # locD: novel/closest allele (~1) — 4 SNPs from allele 1, absent from DB
+    loc_d_1 = _seq(105, 400)
+    loc_d_novel = _mutate(loc_d_1, [40, 120, 220, 340])
+
+    # locE: truncated partial allele (1?) at contig end (280/400 bp = 70%)
+    loc_e_1 = _seq(106, 400)
+
+    # locF: missing locus (-)
+    loc_f_1 = _seq(107, 400)
+
+    loci_alleles = {
+        "locA": [("1", loc_a_1), ("2", loc_a_2)],
+        "locB": [("1", loc_b_1), ("2", loc_b_2)],
+        "locC": [("1", loc_c_1), ("2", loc_c_2), ("3", loc_c_3), ("4", loc_c_4)],
+        "locD": [("1", loc_d_1)],
+        "locE": [("1", loc_e_1)],
+        "locF": [("1", loc_f_1)],
+    }
+    loci = list(loci_alleles)
+    flank = _seq(200, 1200)
+    contig1 = (
+        f"{flank}{loc_a_2}{flank}{_revcomp(loc_b_2)}{flank}"
+        f"{loc_c_4}{flank}{loc_d_novel}{flank}"
+    )
+    contig2 = f"{flank}{loc_e_1[:280]}"
+    genome = tmp_path / "sample.fna"
+    genome.write_text(f">c1\n{contig1}\n>c2\n{contig2}\n", encoding="utf-8")
+
+    cache_off = tmp_path / "cache_off"
+    cache_on = tmp_path / "cache_on"
+    _write_cached_scheme(cache_off, "parity_mlst", loci_alleles, [])
+    _write_cached_scheme(cache_on, "parity_mlst", loci_alleles, [])
+
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "0")
+    res_off = core.run_typing(
+        [genome],
+        "parity_mlst",
+        backend,
+        provider="pubmlst",
+        scheme_type="mlst",
+        cache_root=cache_off,
+        threads=1,
+    )[0]
+
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "1")
+    with caplog.at_level(logging.WARNING):
+        res_on = core.run_typing(
+            [genome],
+            "parity_mlst",
+            backend,
+            provider="pubmlst",
+            scheme_type="mlst",
+            cache_root=cache_on,
+            threads=1,
+        )[0]
+
+    if engine == "shadow":
+        assert "results differ" not in caplog.text
+
+    assert res_on.format_tsv_row(loci, detail=True) == res_off.format_tsv_row(
+        loci, detail=True
+    )
+    assert res_on.locus_calls["locA"].allele_id == "2"
+    assert res_on.locus_calls["locA"].call_type == "exact"
+    assert res_on.locus_calls["locB"].allele_id == "2"
+    assert res_on.locus_calls["locB"].call_type == "exact"
+    assert res_on.locus_calls["locB"].best_match is not None
+    assert res_on.locus_calls["locB"].best_match.strand == "-"
+    assert res_on.locus_calls["locC"].allele_id == "4"
+    assert res_on.locus_calls["locC"].call_type == "exact"
+    assert res_on.locus_calls["locD"].call_type == "closest"
+    assert res_on.locus_calls["locE"].call_type == "partial"
+    assert res_on.locus_calls["locF"].call_type == "missing"
+
+
+@pytest.mark.parametrize("backend", ("minimap2", "blastn"))
+@pytest.mark.parametrize("count_same_copy", (False, True))
+def test_clustered_parity_multicopy_and_paralogs(
+    backend: str,
+    count_same_copy: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    required = ("minimap2",) if backend == "minimap2" else ("blastn", "makeblastdb")
+    if not all(shutil.which(tool) for tool in required):
+        pytest.skip(f"{backend} tool chain not on PATH")
+
+    clear_scheme_load_memos()
+    monkeypatch.setenv("GMLST_ENGINE", "gseek")
+    monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
+
+    # All 3 alleles in locPara collapse into ONE cluster rep (locPara_1)
+    p1 = _seq(301, 400)
+    p2 = _mutate(p1, [25, 110, 260])
+    p3 = _mutate(p1, [45, 180, 330])
+
+    # Both alleles in locDup collapse into ONE cluster rep (locDup_1)
+    d1 = _seq(302, 400)
+    d2 = _mutate(d1, [30, 210])
+
+    loci_alleles = {
+        "locPara": [("1", p1), ("2", p2), ("3", p3)],
+        "locDup": [("1", d1), ("2", d2)],
+    }
+    loci = list(loci_alleles)
+    flank = _seq(303, 1500)
+    # Two distinct paralogous alleles (p2 & p3) + two identical copies of d2
+    contig = f"{flank}{p2}{flank}{p3}{flank}{d2}{flank}{d2}{flank}"
+    genome = tmp_path / "multi.fna"
+    genome.write_text(f">c1\n{contig}\n", encoding="utf-8")
+
+    cache_off = tmp_path / "cache_off"
+    cache_on = tmp_path / "cache_on"
+    _write_cached_scheme(cache_off, "multi_mlst", loci_alleles, [])
+    _write_cached_scheme(cache_on, "multi_mlst", loci_alleles, [])
+
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "0")
+    res_off = core.run_typing(
+        [genome],
+        "multi_mlst",
+        backend,
+        provider="pubmlst",
+        scheme_type="mlst",
+        cache_root=cache_off,
+        count_same_copy=count_same_copy,
+    )[0]
+
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "1")
+    res_on = core.run_typing(
+        [genome],
+        "multi_mlst",
+        backend,
+        provider="pubmlst",
+        scheme_type="mlst",
+        cache_root=cache_on,
+        count_same_copy=count_same_copy,
+    )[0]
+
+    row_off = res_off.format_tsv_row(loci, count_same_copy=count_same_copy)
+    row_on = res_on.format_tsv_row(loci, count_same_copy=count_same_copy)
+    assert row_on == row_off
+    assert res_on.locus_calls["locPara"].multiple_hits is True
+    assert sorted(res_on.locus_calls["locPara"].allele_ids) == ["2", "3"]
+    if backend == "blastn" and count_same_copy:
+        assert res_on.locus_calls["locDup"].copy_count == 2
+
+
+def test_clustered_parity_cgmlst_mode_skips_prodigal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not shutil.which("minimap2"):
+        pytest.skip("minimap2 not on PATH")
+
+    clear_scheme_load_memos()
+    monkeypatch.setenv("GMLST_ENGINE", "gseek")
+    monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
+
+    loci_alleles: dict[str, list[tuple[str, str]]] = {}
+    planted: list[str] = []
+    flank = _seq(400, 1000)
+    for idx in range(1, 5):
+        locus = f"cg{idx:04d}"
+        a1 = _seq(400 + idx, 450)
+        a2 = _mutate(a1, [15, 180, 320])
+        loci_alleles[locus] = [("1", a1), ("2", a2)]
+        planted.append(a2 if idx % 2 == 0 else _revcomp(a2))
+
+    # Add one missing locus cg0005
+    loci_alleles["cg0005"] = [("1", _seq(499, 450))]
+
+    contig = flank + flank.join(planted) + flank
+    genome = tmp_path / "cg.fna"
+    genome.write_text(f">c1\n{contig}\n", encoding="utf-8")
+
+    cache_on = tmp_path / "cache_cg_on"
+    _write_cached_scheme(cache_on, "mini_cg", loci_alleles, [], scheme_type="cgmlst")
+
+    def _forbid_cds(*_args, **_kwargs):
+        raise AssertionError("Prodigal CDS prediction should not run in default mode")
+
+    monkeypatch.setattr(core, "_resolve_cgmlst_cds_training_file", _forbid_cds)
+    monkeypatch.setattr(core, "_resolve_exact_cds_matches", _forbid_cds)
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "1")
+
+    res = core.run_typing(
+        [genome],
+        "mini_cg",
+        "minimap2",
+        provider="pubmlst",
+        scheme_type="cgmlst",
+        cache_root=cache_on,
+    )[0]
+
+    for idx in range(1, 5):
+        call = res.locus_calls[f"cg{idx:04d}"]
+        assert call.call_type == "exact"
+        assert call.allele_id == "2"
+    assert res.locus_calls["cg0005"].call_type == "missing"
+
+
+@pytest.mark.parametrize("engine", ("legacy", "gseek", "shadow"))
+def test_clustered_short_201bp_paralog_rescued_by_min_dp_score(
+    engine: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Short 201bp loci with 1 SNP from their rep score <200 in asm5 (-s 40 rescues)."""
+    if not shutil.which("minimap2"):
+        pytest.skip("minimap2 not on PATH")
+
+    clear_scheme_load_memos()
+    monkeypatch.setenv("GMLST_ENGINE", engine)
+    monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
+    monkeypatch.setenv("GMLST_CLUSTER_INDEX", "1")
+
+    # rep 1 and allele 2 (201 bp, 1 SNP at pos 193 -> DP score 193 < 200 in asm5)
+    # plus divergent rep 3 (201 bp) + allele 4 (1 SNP at pos 193 from rep 3)
+    a1 = _seq(501, 201)
+    a2 = _mutate(a1, [193])
+    a3 = _seq(502, 201)
+    a4 = _mutate(a3, [193])
+
+    flank = _seq(503, 1500)
+    genome = tmp_path / "short201.fna"
+    genome.write_text(
+        f">c1\n{flank}{a1}{flank}\n>c2\n{flank}{_revcomp(a4)}{flank}\n",
+        encoding="utf-8",
+    )
+
+    cache_root = tmp_path / "cache_short"
+    _write_cached_scheme(
+        cache_root,
+        "short_cg",
+        {"shortLoc": [("1", a1), ("2", a2), ("3", a3), ("4", a4)]},
+        [],
+        scheme_type="cgmlst",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        res = core.run_typing(
+            [genome],
+            "short_cg",
+            "minimap2",
+            provider="pubmlst",
+            scheme_type="cgmlst",
+            cache_root=cache_root,
+        )[0]
+
+    if engine == "shadow":
+        assert "results differ" not in caplog.text
+    call = res.locus_calls["shortLoc"]
+    assert call.multiple_hits is True
+    assert sorted(call.allele_ids) == ["1", "4"]

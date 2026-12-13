@@ -4,7 +4,10 @@
     "salmonella_1",
     "senterica_5"
   ],
-  "pasteur": [],
+  "pasteur": [
+    "lmonocytogenes_2",
+    "https://bigsdb.pasteur.fr/api/db/pubmlst_listeria_seqdef/schemes/3"
+  ],
   "enterobase": [
     "clostridium.Griffiths_MLST"
   ],

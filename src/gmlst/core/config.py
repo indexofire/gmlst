@@ -22,6 +22,10 @@ from gmlst.core_config import (
 )
 from gmlst.core_config import cgmlst_prefilter_max_loci as _cgmlst_prefilter_max_loci
 from gmlst.core_config import (
+    cluster_index_min_alleles as _cluster_index_min_alleles,
+)
+from gmlst.core_config import cluster_index_mode as _cluster_index_mode
+from gmlst.core_config import (
     configured_cgmlst_cds_training_file as _configured_cgmlst_cds_training_file,
 )
 from gmlst.core_config import (
@@ -67,6 +71,8 @@ __all__ = [
     "_cgmlst_evidence_fallback_backend",
     "_cgmlst_evidence_fallback_max_loci",
     "_cgmlst_prefilter_max_loci",
+    "_cluster_index_min_alleles",
+    "_cluster_index_mode",
     "_configured_cgmlst_cds_training_file",
     "_exact_hash_prefilter_enabled",
     "_exact_hash_prefilter_flag",

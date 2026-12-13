@@ -135,6 +135,8 @@ def download_required_files(
     download_tool: DownloadTool = "auto",
     max_connections: int | None = None,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
+    batch_size: int | None = None,
 ) -> None:
     """Download all *(url, dest)* pairs in one batch, validating results.
 
@@ -154,6 +156,8 @@ def download_required_files(
         max_concurrent=max_connections or 4,
         tool=download_tool,
         headers=headers,
+        min_interval=min_interval,
+        batch_size=batch_size,
     )
 
     if fail > 0:

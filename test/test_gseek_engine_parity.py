@@ -8,6 +8,7 @@ suite stays hermetic.
 
 from __future__ import annotations
 
+import logging
 import random
 import shutil
 from dataclasses import dataclass
@@ -167,3 +168,26 @@ def test_best_call_is_the_designed_allele(
             assert best.coverage == pytest.approx(1.0), (engine, locus, best)
             assert best.strand == strand, (engine, locus)
             assert best.is_exact
+
+
+@pytest.mark.parametrize("backend", ("blastn", "minimap2", "kma"))
+def test_shadow_mode_reports_no_mismatch_warnings(
+    backend: str,
+    scheme: _Scheme,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Shadow mode compares legacy vs optimized gseek with zero mismatch warnings."""
+    if not all(shutil.which(tool) for tool in _REQUIRED_TOOLS[backend]):
+        pytest.skip(f"{backend} tool chain not on PATH")
+    monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek-cache"))
+    monkeypatch.setenv("GMLST_ENGINE", "shadow")
+    work = tmp_path / "shadow"
+    work.mkdir()
+    with caplog.at_level(logging.WARNING):
+        result = _run(backend, scheme, work)
+    assert result.matches
+    warnings = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "results differ" not in warnings
+    assert "gseek path failed" not in warnings

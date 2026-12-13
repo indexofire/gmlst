@@ -31,6 +31,10 @@ from gmlst.core.config import (
 )
 from gmlst.core.config import _cgmlst_prefilter_max_loci as _cgmlst_prefilter_max_loci
 from gmlst.core.config import (
+    _cluster_index_min_alleles as _cluster_index_min_alleles,
+)
+from gmlst.core.config import _cluster_index_mode as _cluster_index_mode
+from gmlst.core.config import (
     _configured_cgmlst_cds_training_file as _configured_cgmlst_cds_training_file,
 )
 from gmlst.core.config import (
@@ -98,6 +102,8 @@ from . import adapters_exact_hash as _adapters_exact_hash
 from . import adapters_index_prefilter as _adapters_index_prefilter
 from . import adapters_refinement as _adapters_refinement
 from . import cds as _cds
+from . import cluster_index as _cluster_index
+from . import cluster_typing as _cluster_typing
 from . import exact_hash as _exact_hash
 from . import indexing as _indexing
 from . import prefilter as _prefilter
@@ -179,6 +185,23 @@ _load_or_build_sample_cds_sequences = (
 )
 _load_or_build_sample_cds_data = _adapters_exact_hash.load_or_build_sample_cds_data_impl
 _hash_cds = _adapters_exact_hash.hash_cds_impl
+_scheme_exceeds_allele_threshold = _cluster_index.scheme_exceeds_allele_threshold
+_run_clustered_alignment_phase = _cluster_typing.run_clustered_alignment_phase_impl
+
+
+def _load_or_build_cluster_index(
+    *,
+    allele_files: dict[str, Path],
+    index_dir: Path,
+    force_reindex: bool,
+) -> _cluster_index.ClusteredSchemeIndex:
+    return _cluster_index.load_or_build_cluster_index_impl(
+        allele_files=allele_files,
+        index_dir=index_dir,
+        force_reindex=force_reindex,
+        allele_files_fingerprint_fn=_allele_files_fingerprint,
+        logger=logger,
+    )
 
 
 def run_typing(

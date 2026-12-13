@@ -106,27 +106,48 @@ def execute_typing_run(
                 "[yellow]Warning:[/yellow] --max-workers uses sample-level "
                 "parallelism; forcing per-sample backend threads to 1."
             )
-        if backend.lower() in {"kma", "minimap2"} or force_reindex:
-            _ = run_typing_fn(
-                sample_paths=[],
+        from gmlst.core import run_typing as _default_run_typing
+
+        work_items: list[Any]
+        if run_typing_fn is _default_run_typing:
+            from gmlst.core.pipeline import (
+                prepare_parallel_typing_context,
+                type_single_prepared_sample,
+            )
+
+            shared_ctx, prepared_inputs = prepare_parallel_typing_context(
+                sample_paths=prepared_samples,
                 **base_kwargs,
                 force_reindex=force_reindex,
                 threads=1,
-                on_result=None,
             )
+            work_items = list(prepared_inputs)
 
-        def _worker(sample_entry: Path | object) -> list:
-            return run_typing_fn(
-                sample_paths=[sample_entry],
-                **base_kwargs,
-                force_reindex=False,
-                threads=1,
-                on_result=None,
-            )
+            def _worker(sample_entry: Any) -> list:
+                return [type_single_prepared_sample(shared_ctx, sample_entry)]
+        else:
+            if backend.lower() in {"kma", "minimap2"} or force_reindex:
+                _ = run_typing_fn(
+                    sample_paths=[],
+                    **base_kwargs,
+                    force_reindex=force_reindex,
+                    threads=1,
+                    on_result=None,
+                )
+            work_items = list(prepared_samples)
+
+            def _worker(sample_entry: Any) -> list:
+                return run_typing_fn(
+                    sample_paths=[sample_entry],
+                    **base_kwargs,
+                    force_reindex=False,
+                    threads=1,
+                    on_result=None,
+                )
 
         pending_sentinel = object()
         futures: dict[Future[list], int] = {}
-        ordered_results: list[object] = [pending_sentinel for _ in prepared_samples]
+        ordered_results: list[object] = [pending_sentinel for _ in work_items]
         next_flush_idx = 0
         flush_lock = threading.Lock()
         completed_count = 0
@@ -152,7 +173,7 @@ def execute_typing_run(
                     f"Typing ({max_workers} workers)", total=total
                 )
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                for idx, sample_entry in enumerate(prepared_samples):
+                for idx, sample_entry in enumerate(work_items):
                     future = executor.submit(_worker, sample_entry)
                     futures[future] = idx
                 for future in as_completed(futures):

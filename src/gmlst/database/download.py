@@ -20,11 +20,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import json
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -32,6 +34,13 @@ from typing import Literal
 
 import requests
 
+from gmlst.database._rate_limit import (
+    _RateLimitDetectedError,
+    get_host_gate,
+    host_was_rate_limited,
+    is_rate_limit_exception,
+    parse_retry_after,
+)
 from gmlst.database.url_guard import (
     UrlGuardError,
     assert_public_url,
@@ -41,6 +50,45 @@ from gmlst.database.url_guard import (
 logger = logging.getLogger(__name__)
 
 DownloadTool = Literal["auto", "aria2c", "curl", "wget", "httpx", "requests"]
+
+
+class _NonRetryableDownloadError(RuntimeError):
+    """Deterministic HTTP 4xx (excluding 429) that must not be batch-retried."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        upstream_message: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.upstream_message = upstream_message
+
+
+def _extract_error_message(exc: BaseException) -> str:
+    """Extract a short upstream JSON ``message`` field from an HTTP error."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return ""
+    msg = ""
+    json_fn = getattr(response, "json", None)
+    if callable(json_fn):
+        with contextlib.suppress(Exception):
+            data = json_fn()
+            if isinstance(data, dict):
+                msg = str(data.get("message") or "").strip()
+    if not msg:
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.lstrip().startswith("{"):
+            with contextlib.suppress(Exception):
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    msg = str(data.get("message") or "").strip()
+    if not msg:
+        return ""
+    return " ".join(msg.split())[:240]
 
 
 def _cleanup_partial_download(dest: Path, *, backend: str) -> None:
@@ -68,6 +116,8 @@ _BATCH_SIZE = 500
 _DEFAULT_CHUNK_PAUSE = 20.0
 _DEFAULT_REQUEST_DELAY = 0.0
 _MAX_RETRY_BACKOFF = 120.0
+_RATE_LIMIT_BASE_DELAY = 15.0
+_DEFAULT_429_RETRIES = 5
 
 # Batch-level auto-retry. Transient network failures (TLS resets, connection
 # drops) on large scheme downloads used to abort the whole command and force
@@ -116,6 +166,22 @@ def _retry_pause_seconds() -> float:
     return _env_seconds("GMLST_DOWNLOAD_RETRY_PAUSE", _DEFAULT_RETRY_PAUSE)
 
 
+def _rate_limit_retries() -> int:
+    """Per-request retry budget on HTTP 429 (``GMLST_DOWNLOAD_429_RETRIES``)."""
+    raw = os.environ.get("GMLST_DOWNLOAD_429_RETRIES", "")
+    if not raw:
+        return _DEFAULT_429_RETRIES
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid GMLST_DOWNLOAD_429_RETRIES=%r; using %d",
+            raw,
+            _DEFAULT_429_RETRIES,
+        )
+        return _DEFAULT_429_RETRIES
+
+
 def _throttle_request() -> None:
     """Sleep ``GMLST_DOWNLOAD_DELAY`` seconds; no-op when unset or zero.
 
@@ -130,19 +196,25 @@ def _throttle_request() -> None:
 def _retry_wait_seconds(exc: BaseException, attempt: int, base_delay: float) -> float:
     """Exponential backoff for retry *attempt*, honoring ``Retry-After``.
 
-    Grows as ``base_delay * 2^(attempt-1)`` and is raised to the server's
-    ``Retry-After`` header (seconds) when present, capped at
-    ``_MAX_RETRY_BACKOFF``.
+    Grows as ``effective_base * 2^(attempt-1)`` and is raised to the server's
+    ``Retry-After`` header (seconds or RFC 7231 HTTP-date) when present,
+    capped at ``_MAX_RETRY_BACKOFF``. HTTP 429 responses use a higher minimum
+    base backoff so retries clear typical upstream rate-limit windows.
     """
-    delay = base_delay * (2 ** (attempt - 1))
+    effective_base = (
+        max(base_delay, _RATE_LIMIT_BASE_DELAY)
+        if base_delay > 0 and is_rate_limit_exception(exc)
+        else base_delay
+    )
+    delay = effective_base * (2 ** (attempt - 1))
     response = getattr(exc, "response", None)
     retry_after = None
     if response is not None:
         headers = getattr(response, "headers", None) or {}
         retry_after = headers.get("Retry-After")
-    if retry_after is not None:
-        with contextlib.suppress(ValueError, TypeError):
-            delay = max(delay, float(retry_after))
+    parsed_ra = parse_retry_after(str(retry_after) if retry_after is not None else None)
+    if parsed_ra is not None:
+        delay = max(delay, parsed_ra)
     return min(delay, _MAX_RETRY_BACKOFF)
 
 
@@ -208,12 +280,18 @@ def _try_curl(
     if headers:
         for key, value in headers.items():
             cmd.extend(["-H", f"{key}: {value}"])
+    if silent:
+        cmd.extend(["-w", "%{http_code}"])
     cmd.append(url)
     result = subprocess.run(
         cmd,
-        stdout=subprocess.DEVNULL if silent else None,
+        stdout=subprocess.PIPE if silent else None,
         stderr=subprocess.DEVNULL if silent else None,
     )
+    if silent and result.returncode != 0:
+        status_out = (result.stdout or b"").strip()
+        if status_out.endswith(b"429"):
+            raise _RateLimitDetectedError(30.0)
     return result.returncode == 0 and dest.exists()
 
 
@@ -281,6 +359,10 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
                     "Downloading", total=None, filename=dest.name
                 )
                 async with client.stream("GET", url) as resp:
+                    if resp.status_code == 429:
+                        ra = parse_retry_after(resp.headers.get("Retry-After"))
+                        dest.unlink(missing_ok=True)
+                        raise _RateLimitDetectedError(ra if ra is not None else 30.0)
                     resp.raise_for_status()
                     total = int(resp.headers.get("content-length", 0))
                     if total:
@@ -290,6 +372,9 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
                             f.write(chunk)
                             progress.update(task_id, advance=len(chunk))
         return dest.exists()
+    except _RateLimitDetectedError:
+        dest.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         logger.debug("httpx download failed: %s", exc)
         dest.unlink(missing_ok=True)
@@ -309,6 +394,7 @@ def download_file(
     tool: DownloadTool = "auto",
     max_connections: int | None = None,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
 ) -> None:
     """Download url to dest using the best available method.
 
@@ -325,11 +411,14 @@ def download_file(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     req_headers = headers or {}
+    host = _short_host(url)
 
     # Credential headers must not leak into the process argument list
     # (visible to other local users via ps on shared machines), so skip
     # the external-tool backends entirely when headers are present.
-    if req_headers and tool == "auto":
+    # Likewise, once a host has returned HTTP 429, go straight to requests so
+    # the shared cooldown gate and Retry-After handling govern all retries.
+    if tool == "auto" and (req_headers or host_was_rate_limited(host)):
         tool = "requests"
 
     backends: list[tuple[str, Callable[[], bool]]] = [
@@ -354,7 +443,13 @@ def download_file(
     ]
 
     if tool == "requests":
-        download_file_requests(url, dest, timeout=timeout, headers=req_headers or None)
+        download_file_requests(
+            url,
+            dest,
+            timeout=timeout,
+            headers=req_headers or None,
+            min_interval=min_interval,
+        )
         return
 
     if tool != "auto":
@@ -386,12 +481,32 @@ def download_file(
             if fn():
                 return
             logger.warning("%s failed, trying next ...", name)
+        except _RateLimitDetectedError as exc:
+            gate = get_host_gate(host)
+            wait, pace, should_log = gate.report_rate_limit(exc.wait_seconds)
+            if should_log:
+                logger.warning(
+                    "Rate-limited by %s (HTTP 429 via %s) — switching to "
+                    "requests with %.0fs cooldown (pace %.2fs/req)",
+                    host,
+                    name,
+                    wait,
+                    pace,
+                )
+            _cleanup_partial_download(dest, backend=name)
+            break
         except Exception as exc:
             logger.warning("%s error: %s, trying next ...", name, exc)
         _cleanup_partial_download(dest, backend=name)
 
     logger.info("Falling back to requests (with retry) ...")
-    download_file_requests(url, dest, timeout=timeout, headers=req_headers or None)
+    download_file_requests(
+        url,
+        dest,
+        timeout=timeout,
+        headers=req_headers or None,
+        min_interval=min_interval,
+    )
 
 
 class _RedirectValidatingSession(requests.Session):
@@ -425,6 +540,58 @@ def _public_session() -> requests.Session:
     return _RedirectValidatingSession()
 
 
+def _handle_retry_backoff(
+    exc: BaseException,
+    *,
+    host: str,
+    url: str,
+    attempt: int,
+    max_attempts: int,
+    retry_delay: float,
+    label: str | None = None,
+) -> None:
+    """Sleep before retrying a transient request failure, coordinating 429 cooldowns."""
+    gate = get_host_gate(host)
+    if is_rate_limit_exception(exc):
+        suggested = _retry_wait_seconds(exc, attempt, retry_delay)
+        min_cd = 30.0 if retry_delay > 0 else 0.0
+        wait, pace, should_log = gate.report_rate_limit(suggested, min_cooldown=min_cd)
+        target_until = time.monotonic() + wait
+        if should_log:
+            logger.warning(
+                "Rate-limited by %s (HTTP 429) — cooling down workers for %.0fs "
+                "(pace %.2fs/req)",
+                host,
+                wait,
+                pace,
+            )
+        time.sleep(wait)
+        gate.acknowledge_sleep(target_until)
+        return
+
+    wait = _retry_wait_seconds(exc, attempt, retry_delay)
+    if label is not None:
+        logger.warning(
+            "retry %d/%d [%s] %s — %s — waiting %.0fs",
+            attempt,
+            max_attempts,
+            _classify_network_error(exc),
+            host,
+            label,
+            wait,
+        )
+    else:
+        logger.warning(
+            "retry %d/%d [%s] %s — waiting %.0fs",
+            attempt,
+            max_attempts,
+            _classify_network_error(exc),
+            host,
+            wait,
+        )
+    time.sleep(wait)
+
+
 def download_file_requests(
     url: str,
     dest: Path,
@@ -434,6 +601,8 @@ def download_file_requests(
     retry_delay: float = _RETRY_DELAY,
     chunk_size: int = _CHUNK_SIZE,
     headers: dict[str, str] | None = None,
+    session: requests.Session | None = None,
+    min_interval: float = 0.0,
 ) -> None:
     """Download url to dest using requests with streaming and retry.
 
@@ -445,44 +614,80 @@ def download_file_requests(
     assert_public_url(url)
 
     req_headers = headers or {}
+    host = _short_host(url)
+    gate = get_host_gate(host)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     _throttle_request()
 
-    for attempt in range(1, retries + 1):
+    attempt = 0
+    max_attempts = retries
+    while attempt < max_attempts:
+        attempt += 1
+        gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
-            with _public_session() as session:
-                resp = session.get(
+            session_cm = (
+                contextlib.nullcontext(session)
+                if session is not None
+                else _public_session()
+            )
+            with session_cm as active_session:
+                resp = active_session.get(
                     url, timeout=timeout, stream=True, headers=req_headers
                 )
-                resp.raise_for_status()
-                with dest.open("wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=chunk_size):
-                        fh.write(chunk)
+                try:
+                    resp.raise_for_status()
+                    with dest.open("wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            fh.write(chunk)
+                except requests.HTTPError as http_exc:
+                    status = _non_retryable_status(http_exc)
+                    if status is not None:
+                        detail = _extract_error_message(http_exc)
+                        dest.unlink(missing_ok=True)
+                        msg = f"Download failed (HTTP {status}) for {url}"
+                        if detail:
+                            msg = f"{msg}: {detail}"
+                        raise _NonRetryableDownloadError(
+                            msg, status_code=status, upstream_message=detail
+                        ) from http_exc
+                    raise
+                finally:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            gate.report_success()
             return
+        except _NonRetryableDownloadError:
+            raise
         except requests.RequestException as exc:
             status = _non_retryable_status(exc)
             if status is not None:
+                detail = _extract_error_message(exc)
                 dest.unlink(missing_ok=True)
-                raise RuntimeError(
-                    f"Download failed (HTTP {status}) for {url}"
+                msg = f"Download failed (HTTP {status}) for {url}"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise _NonRetryableDownloadError(
+                    msg, status_code=status, upstream_message=detail
                 ) from exc
-            if attempt == retries:
+            if is_rate_limit_exception(exc) and retries == _MAX_RETRIES:
+                max_attempts = max(max_attempts, _rate_limit_retries())
+            if attempt >= max_attempts:
                 dest.unlink(missing_ok=True)
                 raise RuntimeError(
                     f"[network:{_classify_network_error(exc)}] "
-                    f"cannot reach {_short_host(url)} after {retries} attempts — {url}"
+                    f"cannot reach {host} after {max_attempts} attempts — {url}"
                 ) from exc
-            logger.warning(
-                "retry %d/%d [%s] %s — waiting %.0fs",
-                attempt,
-                retries,
-                _classify_network_error(exc),
-                _short_host(url),
-                _retry_wait_seconds(exc, attempt, retry_delay),
+            _handle_retry_backoff(
+                exc,
+                host=host,
+                url=url,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
             )
-            time.sleep(_retry_wait_seconds(exc, attempt, retry_delay))
 
 
 def _non_retryable_status(exc: BaseException) -> int | None:
@@ -532,6 +737,7 @@ def fetch_json(
     retries: int = _MAX_RETRIES,
     retry_delay: float = _RETRY_DELAY,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
 ) -> dict | list:
     """GET a JSON endpoint with retry. Returns parsed data.
 
@@ -542,37 +748,53 @@ def fetch_json(
     assert_public_url(url)
 
     req_headers = headers or {}
+    host = _short_host(url)
+    gate = get_host_gate(host)
 
     _throttle_request()
-    for attempt in range(1, retries + 1):
+    attempt = 0
+    max_attempts = retries
+    label = (
+        url.split("/loci/")[-1].split("/alleles")[0]
+        if "/loci/" in url
+        else url.rstrip("/").split("/")[-1]
+    )
+    while attempt < max_attempts:
+        attempt += 1
+        gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
             with _public_session() as session:
                 resp = session.get(url, timeout=timeout, headers=req_headers)
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            gate.report_success()
+            return data
         except (requests.RequestException, ValueError) as exc:
             status = _non_retryable_status(exc)
             if status is not None:
-                raise RuntimeError(
-                    f"JSON fetch failed (HTTP {status}) for {url}"
+                detail = _extract_error_message(exc)
+                msg = f"JSON fetch failed (HTTP {status}) for {url}"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise _NonRetryableDownloadError(
+                    msg, status_code=status, upstream_message=detail
                 ) from exc
-            if attempt == retries:
+            if is_rate_limit_exception(exc) and retries == _MAX_RETRIES:
+                max_attempts = max(max_attempts, _rate_limit_retries())
+            if attempt >= max_attempts:
                 raise RuntimeError(
                     f"[network:{_classify_network_error(exc)}] "
-                    f"cannot reach {_short_host(url)} after {retries} attempts — {url}"
+                    f"cannot reach {host} after {max_attempts} attempts — {url}"
                 ) from exc
-            logger.warning(
-                "retry %d/%d [%s] %s — %s — waiting %.0fs",
-                attempt,
-                retries,
-                _classify_network_error(exc),
-                _short_host(url),
-                url.split("/loci/")[-1].split("/alleles")[0]
-                if "/loci/" in url
-                else url.rstrip("/").split("/")[-1],
-                _retry_wait_seconds(exc, attempt, retry_delay),
+            _handle_retry_backoff(
+                exc,
+                host=host,
+                url=url,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                label=label,
             )
-            time.sleep(_retry_wait_seconds(exc, attempt, retry_delay))
     # unreachable, but satisfies type checkers
     raise RuntimeError(f"JSON fetch failed: {url}")
 
@@ -585,6 +807,7 @@ def fetch_with_retry(
     retries: int = _MAX_RETRIES,
     retry_delay: float = _RETRY_DELAY,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
 ) -> requests.Response:
     """Send one HTTP request with exponential-backoff retry.
 
@@ -598,36 +821,43 @@ def fetch_with_retry(
     assert_public_url(url)
 
     req_headers = headers or {}
+    host = _short_host(url)
+    gate = get_host_gate(host)
 
     _throttle_request()
 
-    for attempt in range(1, retries + 1):
+    attempt = 0
+    max_attempts = retries
+    while attempt < max_attempts:
+        attempt += 1
+        gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
             with _public_session() as session:
                 resp = session.request(
                     method, url, timeout=timeout, headers=req_headers
                 )
             resp.raise_for_status()
+            gate.report_success()
             return resp
         except requests.RequestException as exc:
             status = _non_retryable_status(exc)
             if status is not None:
                 raise RuntimeError(f"Request failed (HTTP {status}) for {url}") from exc
-            if attempt == retries:
+            if is_rate_limit_exception(exc) and retries == _MAX_RETRIES:
+                max_attempts = max(max_attempts, _rate_limit_retries())
+            if attempt >= max_attempts:
                 raise RuntimeError(
                     f"[network:{_classify_network_error(exc)}] "
-                    f"cannot reach {_short_host(url)} after {retries} attempts — {url}"
+                    f"cannot reach {host} after {max_attempts} attempts — {url}"
                 ) from exc
-            wait = _retry_wait_seconds(exc, attempt, retry_delay)
-            logger.warning(
-                "retry %d/%d [%s] %s — waiting %.0fs",
-                attempt,
-                retries,
-                _classify_network_error(exc),
-                _short_host(url),
-                wait,
+            _handle_retry_backoff(
+                exc,
+                host=host,
+                url=url,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
             )
-            time.sleep(wait)
     # unreachable, but satisfies type checkers
     raise RuntimeError(f"Request failed: {url}")
 
@@ -639,56 +869,92 @@ def _download_batch_threadpool(
     timeout: float,
     tool: DownloadTool,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
+    permanent_failures: set[str] | None = None,
 ) -> tuple[int, int]:
-    """Fallback parallel download using ThreadPoolExecutor.
+    """Parallel download using ThreadPoolExecutor with pooled Keep-Alive sessions.
 
-    Used when aria2c is not available. Downloads files concurrently using
-    ThreadPoolExecutor, with each file downloaded using the standard
-    download_file() function (which tries aria2c -> curl -> wget -> httpx).
-
-    Args:
-        pending: List of (url, dest) tuples to download
-        already_done: Number of files already downloaded (skipped)
-        max_concurrent: Maximum concurrent downloads
-        timeout: Timeout per file
-        headers: Optional HTTP headers passed through to each request
-
-    Returns:
-        Tuple of (success_count, fail_count)
+    When *tool* is ``"auto"`` or ``"requests"``, each worker thread reuses a
+    single ``requests.Session`` across files and respects the per-host
+    :class:`HostRateGate` (avoiding per-file subprocess spawns and preventing
+    multi-backend fallback storms when upstream servers return HTTP 429).
     """
+    use_pooled_requests = tool in ("auto", "requests")
     logger.info(
-        "Batch downloading %d files with ThreadPoolExecutor (concurrency: %d) ...",
+        "Batch downloading %d files with ThreadPoolExecutor "
+        "(concurrency: %d, backend: %s) ...",
         len(pending),
         max_concurrent,
+        "requests" if use_pooled_requests else tool,
     )
 
     success_count = already_done
     fail_count = 0
+    thread_local = threading.local()
+    sessions_lock = threading.Lock()
+    failures_lock = threading.Lock()
+    created_sessions: list[requests.Session] = []
+
+    def _thread_session() -> requests.Session:
+        sess: requests.Session | None = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = _public_session()
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
 
     def _download_one(pair: tuple[str, Path]) -> bool:
         url, dest = pair
         try:
-            _throttle_request()
-            download_file(
-                url,
-                dest,
-                timeout=timeout,
-                tool=tool,
-                max_connections=max_concurrent,
-                headers=headers,
-            )
+            if use_pooled_requests:
+                download_file_requests(
+                    url,
+                    dest,
+                    timeout=timeout,
+                    headers=headers,
+                    session=_thread_session(),
+                    min_interval=min_interval,
+                )
+            else:
+                _throttle_request()
+                get_host_gate(_short_host(url)).wait_turn(
+                    min_interval, sleep_fn=time.sleep
+                )
+                download_file(
+                    url,
+                    dest,
+                    timeout=timeout,
+                    tool=tool,
+                    max_connections=max_concurrent,
+                    headers=headers,
+                    min_interval=min_interval,
+                )
             return True
+        except _NonRetryableDownloadError as exc:
+            if permanent_failures is not None:
+                with failures_lock:
+                    permanent_failures.add(url)
+            logger.warning("Failed to download %s: %s", url, exc)
+            return False
         except Exception as exc:
             logger.warning("Failed to download %s: %s", url, exc)
             return False
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent) as executor:
-        futures = {executor.submit(_download_one, p): p for p in pending}
-        for future in concurrent.futures.as_completed(futures):
-            if future.result():
-                success_count += 1
-            else:
-                fail_count += 1
+    try:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_concurrent
+        ) as executor:
+            futures = {executor.submit(_download_one, p): p for p in pending}
+            for future in concurrent.futures.as_completed(futures):
+                if future.result():
+                    success_count += 1
+                else:
+                    fail_count += 1
+    finally:
+        for sess in created_sessions:
+            with contextlib.suppress(Exception):
+                sess.close()
 
     logger.info(
         "Batch download complete: %d success, %d failed",
@@ -704,18 +970,30 @@ def _download_with_chunks(
     timeout: float,
     tool: DownloadTool,
     headers: dict[str, str] | None,
+    min_interval: float = 0.0,
+    batch_size: int | None = None,
+    permanent_failures: set[str] | None = None,
 ) -> tuple[int, int]:
     """One full pass over *pending*, chunked for large batches.
 
-    For large batches (> _BATCH_SIZE files), download in chunks with a
+    For large batches (> *chunk_limit* files), download in chunks with a
     pause between them to avoid overwhelming upstream servers
     (HTTP 429 Too Many Requests / IP bans).
     """
-    if len(pending) <= _BATCH_SIZE:
-        return _download_single_batch(pending, max_concurrent, timeout, tool, headers)
+    chunk_limit = batch_size if batch_size and batch_size > 0 else _BATCH_SIZE
+    if len(pending) <= chunk_limit:
+        return _download_single_batch(
+            pending,
+            max_concurrent,
+            timeout,
+            tool,
+            headers,
+            min_interval=min_interval,
+            permanent_failures=permanent_failures,
+        )
 
     total_fail = 0
-    chunks = [pending[i : i + _BATCH_SIZE] for i in range(0, len(pending), _BATCH_SIZE)]
+    chunks = [pending[i : i + chunk_limit] for i in range(0, len(pending), chunk_limit)]
     for batch_num, chunk in enumerate(chunks, 1):
         logger.info(
             "Downloading batch %d/%d (%d files) ...",
@@ -729,8 +1007,27 @@ def _download_with_chunks(
             timeout,
             tool,
             headers,
+            min_interval=min_interval,
+            permanent_failures=permanent_failures,
         )
         total_fail += f
+        if (
+            permanent_failures is not None
+            and chunk
+            and all(u in permanent_failures for u, _ in chunk)
+        ):
+            logger.warning(
+                "Batch %d failed with %d non-retryable HTTP client errors; "
+                "aborting remaining batches",
+                batch_num,
+                len(chunk),
+            )
+            remaining_skipped = sum(len(c) for c in chunks[batch_num:])
+            for skipped_chunk in chunks[batch_num:]:
+                for skipped_url, _ in skipped_chunk:
+                    permanent_failures.add(skipped_url)
+            total_fail += remaining_skipped
+            break
         if f > 0:
             logger.warning(
                 "Batch %d had %d failures, continuing to next batch",
@@ -757,6 +1054,8 @@ def download_files_batch(
     timeout: float = _DEFAULT_TIMEOUT,
     tool: DownloadTool = "auto",
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
+    batch_size: int | None = None,
 ) -> tuple[int, int]:
     """Download multiple files in parallel, retrying transient failures.
 
@@ -764,17 +1063,19 @@ def download_files_batch(
         url_dest_pairs: List of (url, dest_path) tuples
         max_concurrent: Maximum concurrent downloads (default 16)
         timeout: Timeout per file
+        tool: Download backend selection
+        headers: Optional HTTP headers passed to each request
+        min_interval: Minimum spacing (seconds) between requests to the same host
+        batch_size: Optional chunk size override (defaults to ``_BATCH_SIZE``)
 
     Returns:
         Tuple of (success_count, fail_count)
 
-    Uses aria2c's -i option for efficient parallel downloads.
-    Falls back to ThreadPoolExecutor if aria2c not available. Transient
-    network failures (TLS resets, dropped connections) are retried inside
-    the same run: after each pass the still-missing files are re-listed
-    and re-downloaded after ``GMLST_DOWNLOAD_RETRY_PAUSE`` seconds, up to
-    ``GMLST_DOWNLOAD_RETRY_ROUNDS`` extra rounds. Files that succeeded
-    are never re-downloaded.
+    Uses aria2c's -i option for efficient parallel downloads when selected/auto
+    without auth headers, or pooled ThreadPoolExecutor requests when
+    ``tool="requests"`` or aria2c is unavailable. Transient network failures
+    (TLS resets, dropped connections, HTTP 429) are retried inside the same
+    run; files that succeeded are never re-downloaded.
     """
     if not url_dest_pairs:
         return (0, 0)
@@ -797,6 +1098,7 @@ def download_files_batch(
         return (already_done, 0)
 
     rounds = _retry_rounds()
+    permanent_failures: set[str] = set()
     for attempt in range(rounds + 1):
         if attempt > 0:
             pause = _retry_pause_seconds()
@@ -809,13 +1111,26 @@ def download_files_batch(
                 pause,
             )
             time.sleep(pause)
-        _download_with_chunks(pending, max_concurrent, timeout, tool, headers)
-        pending = [(url, dest) for url, dest in pending if not _is_complete(dest)]
+        _download_with_chunks(
+            pending,
+            max_concurrent,
+            timeout,
+            tool,
+            headers,
+            min_interval=min_interval,
+            batch_size=batch_size,
+            permanent_failures=permanent_failures,
+        )
+        pending = [
+            (url, dest)
+            for url, dest in pending
+            if not _is_complete(dest) and url not in permanent_failures
+        ]
         if not pending:
             break
 
-    total_success = already_done + (len(url_dest_pairs) - already_done - len(pending))
-    return (total_success, len(pending))
+    final_missing = sum(1 for _url, dest in url_dest_pairs if not _is_complete(dest))
+    return (len(url_dest_pairs) - final_missing, final_missing)
 
 
 def _assert_safe_batch_entry(url: str, dest: Path) -> None:
@@ -838,6 +1153,9 @@ def _download_single_batch(
     timeout: float,
     tool: DownloadTool,
     headers: dict[str, str] | None,
+    *,
+    min_interval: float = 0.0,
+    permanent_failures: set[str] | None = None,
 ) -> tuple[int, int]:
     if not pending:
         return (0, 0)
@@ -850,15 +1168,30 @@ def _download_single_batch(
     if len(pending) == 1:
         url, dest = pending[0]
         try:
-            download_file(
-                url,
-                dest,
-                timeout=timeout,
-                tool=tool,
-                max_connections=max_concurrent,
-                headers=headers,
-            )
+            if tool == "requests":
+                download_file_requests(
+                    url,
+                    dest,
+                    timeout=timeout,
+                    headers=headers,
+                    min_interval=min_interval,
+                )
+            else:
+                download_file(
+                    url,
+                    dest,
+                    timeout=timeout,
+                    tool=tool,
+                    max_connections=max_concurrent,
+                    headers=headers,
+                    min_interval=min_interval,
+                )
             return (1, 0)
+        except _NonRetryableDownloadError as exc:
+            if permanent_failures is not None:
+                permanent_failures.add(url)
+            logger.warning("Single-file download failed for %s: %s", url, exc)
+            return (0, 1)
         except Exception as exc:
             logger.warning("Single-file download failed for %s: %s", url, exc)
             return (0, 1)
@@ -873,6 +1206,8 @@ def _download_single_batch(
             timeout,
             "requests",
             headers=headers,
+            min_interval=min_interval,
+            permanent_failures=permanent_failures,
         )
 
     if tool != "auto" and tool != "aria2c":
@@ -884,6 +1219,8 @@ def _download_single_batch(
             timeout,
             tool,
             headers=headers,
+            min_interval=min_interval,
+            permanent_failures=permanent_failures,
         )
 
     # Check if aria2c is available
@@ -898,6 +1235,8 @@ def _download_single_batch(
             timeout,
             tool,
             headers=headers,
+            min_interval=min_interval,
+            permanent_failures=permanent_failures,
         )
 
     # Use aria2c batch download

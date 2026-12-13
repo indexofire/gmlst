@@ -140,7 +140,7 @@ def schemes_for_organism(
     """Return catalog rows whose organism matches *organism* exactly
     (case-insensitive) and whose type is in *scheme_types*, sorted by
     locus count then scheme name. Blocked schemes are excluded."""
-    from gmlst.database.cache import _load_blocked_schemes
+    from gmlst.database.cache import _load_blocked_schemes, is_scheme_blocked
     from gmlst.database.providers import AVAILABLE_PROVIDERS
 
     target = organism.strip().lower()
@@ -151,15 +151,17 @@ def schemes_for_organism(
         catalog = cache.load_catalog(provider)
         if not catalog:
             continue
-        provider_blocked = blocked.get(provider, set())
         for item in catalog:
             if str(item.get("organism", "")).strip().lower() != target:
                 continue
             if str(item.get("scheme_type", "")).lower() not in types:
                 continue
-            if item.get("scheme_name") in provider_blocked:
-                continue
-            if item.get("extra", {}).get("directory", "") in provider_blocked:
+            if is_scheme_blocked(
+                provider,
+                str(item.get("scheme_name") or ""),
+                item.get("extra"),
+                blocked,
+            ):
                 continue
             row = dict(item)
             row.setdefault("provider", provider)
@@ -322,7 +324,7 @@ def _catalog_schemes_by_organism(
     are excluded so fingerprint sources stay downloadable through the
     regular commands.
     """
-    from gmlst.database.cache import _load_blocked_schemes
+    from gmlst.database.cache import _load_blocked_schemes, is_scheme_blocked
     from gmlst.database.providers import AVAILABLE_PROVIDERS
     from gmlst.database.scheme_prefs import load_scheme_preferences
 
@@ -340,7 +342,6 @@ def _catalog_schemes_by_organism(
         catalog = cache.load_catalog(provider)
         if not catalog:
             continue
-        provider_blocked = blocked.get(provider, set())
         for item in catalog:
             organism = str(item.get("organism", "")).strip()
             if not organism:
@@ -352,9 +353,12 @@ def _catalog_schemes_by_organism(
                 continue
             row = dict(item)
             row.setdefault("provider", provider)
-            if row["scheme_name"] in provider_blocked:
-                continue
-            if row.get("extra", {}).get("directory", "") in provider_blocked:
+            if is_scheme_blocked(
+                provider,
+                str(row.get("scheme_name") or ""),
+                row.get("extra"),
+                blocked,
+            ):
                 continue
             groups.setdefault(canonical, []).append(row)
     return groups

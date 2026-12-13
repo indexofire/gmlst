@@ -82,3 +82,7 @@ def test_core_config_defaults_match_registry(monkeypatch) -> None:
         REGISTRY_BY_NAME["GMLST_CGMLST_MINIMAP2_ULTRA_SECOND_PASS_MAX_LOCI"].default
         == "adaptive"
     )
+    assert core_config.cluster_index_mode() == "auto"
+    assert core_config.cluster_index_min_alleles() == int(
+        REGISTRY_BY_NAME["GMLST_CLUSTER_INDEX_MIN_ALLELES"].default
+    )

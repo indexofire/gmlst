@@ -58,6 +58,18 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "Provider",
     ),
     ConfigEntry(
+        "GMLST_DOWNLOAD_429_RETRIES",
+        "Per-request retry attempts on HTTP 429 rate limits",
+        "5",
+        "Provider",
+    ),
+    ConfigEntry(
+        "GMLST_BIGSDB_MAX_CONNECTIONS",
+        "Max concurrent connections for BIGSdb scheme downloads (0 = auto)",
+        "0",
+        "Provider",
+    ),
+    ConfigEntry(
         "GMLST_PUBMLST_BASE_URL",
         "PubMLST REST API base URL",
         "https://rest.pubmlst.org/db",
@@ -101,6 +113,18 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "GMLST_ENGINE",
         "Alignment engine: gseek/legacy/shadow",
         "gseek",
+        "Alignment",
+    ),
+    ConfigEntry(
+        "GMLST_CLUSTER_INDEX",
+        "Clustered representative + exact-hash index mode (auto/1/0)",
+        "auto",
+        "Alignment",
+    ),
+    ConfigEntry(
+        "GMLST_CLUSTER_INDEX_MIN_ALLELES",
+        "Min scheme alleles to auto-enable clustered index",
+        "2000",
         "Alignment",
     ),
     ConfigEntry(

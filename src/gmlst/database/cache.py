@@ -63,6 +63,28 @@ def _load_blocked_schemes() -> dict[str, set[str]]:
     return {}
 
 
+def is_scheme_blocked(
+    provider: str,
+    scheme_name: str,
+    extra: dict[str, Any] | None = None,
+    blocked: dict[str, set[str]] | None = None,
+) -> bool:
+    """Return True when *scheme_name* or its upstream identity is blocked."""
+    provider_blocked = (
+        blocked if blocked is not None else _load_blocked_schemes()
+    ).get(provider, set())
+    if not provider_blocked:
+        return False
+    if scheme_name and scheme_name in provider_blocked:
+        return True
+    meta = extra or {}
+    directory = str(meta.get("directory") or "")
+    if directory and directory in provider_blocked:
+        return True
+    scheme_url = str(meta.get("scheme_url") or "")
+    return bool(scheme_url and scheme_url in provider_blocked)
+
+
 def _default_data_root() -> Path:
     """Return the shared XDG data root: ``$XDG_DATA_HOME/gmlst``.
 
@@ -401,6 +423,9 @@ class DatabaseCache:
         except (OSError, json.JSONDecodeError) as exc:
             logger.debug("Failed to load catalog for update: %s", exc)
 
+        if is_scheme_blocked(provider, name, extra):
+            raise ValueError(f"Scheme '{name}' is blocked for provider '{provider}'.")
+
         changed = False
         updater = getattr(p, "update_scheme", None)
         if callable(updater):
@@ -562,6 +587,9 @@ class DatabaseCache:
                         break
         except (OSError, json.JSONDecodeError) as exc:
             logger.debug("Failed to load catalog for download: %s", exc)
+
+        if is_scheme_blocked(provider, name, extra):
+            raise ValueError(f"Scheme '{name}' is blocked for provider '{provider}'.")
 
         dest = self.scheme_dir(name, provider)
         dl_kwargs: dict[str, Any] = {
@@ -954,22 +982,6 @@ class DatabaseCache:
         are filtered out before saving.
         """
 
-        blocked = _load_blocked_schemes().get(provider, set())
-        if blocked:
-            before = len(schemes)
-            schemes = [
-                s
-                for s in schemes
-                if s.get("scheme_name") not in blocked
-                and s.get("extra", {}).get("directory") not in blocked
-            ]
-            if before != len(schemes):
-                logger.info(
-                    "Filtered %d blocked scheme(s) for '%s'",
-                    before - len(schemes),
-                    provider,
-                )
-
         history = self._load_name_history(provider)
         owners = self._get_existing_scheme_owners(exclude_provider=provider)
         schemes = self._normalize_scheme_names(schemes, history, set(owners))
@@ -981,6 +993,8 @@ class DatabaseCache:
                 provider, schemes, owners, retired=set((history or {}).values())
             )
 
+        # Record upstream identity -> canonical name BEFORE filtering blocked
+        # schemes so retired numbers are never shifted onto sibling schemes.
         name_history = dict(history or {})
         name_history.update(
             zip(
@@ -989,6 +1003,26 @@ class DatabaseCache:
                 strict=True,
             )
         )
+
+        blocked_map = _load_blocked_schemes()
+        if blocked_map.get(provider):
+            before = len(schemes)
+            schemes = [
+                s
+                for s in schemes
+                if not is_scheme_blocked(
+                    provider,
+                    str(s.get("scheme_name") or ""),
+                    s.get("extra"),
+                    blocked_map,
+                )
+            ]
+            if before != len(schemes):
+                logger.info(
+                    "Filtered %d blocked scheme(s) for '%s'",
+                    before - len(schemes),
+                    provider,
+                )
 
         path = self._catalog_path(provider)
         # Determine scheme_type from schemes (use first one or 'mixed')

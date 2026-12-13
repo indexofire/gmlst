@@ -45,6 +45,12 @@ src/gmlst/web/frontend/.vite/
 
 # Benchmark and temp files
 benchmark_results/
+benchmarks/mlst_paper/datasets/*/*/*
+!benchmarks/mlst_paper/datasets/*/*/.gitkeep
+benchmarks/mlst_paper/schemes/
+benchmarks/mlst_paper/smoke_data/
+benchmarks/mlst_paper/work/
+benchmarks/mlst_paper/results/
 
 # Ruff cache
 .ruff_cache/

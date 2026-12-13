@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.database.atomic import atomic_write_text
-from gmlst.database.cache import _validate_scheme_identifier
+from gmlst.database.cache import _load_blocked_schemes, _validate_scheme_identifier
 from gmlst.database.download import (
     DownloadTool,
+    _NonRetryableDownloadError,
     download_file,
+    download_file_requests,
     fetch_json,
 )
 from gmlst.database.providers.base import (
@@ -97,12 +99,41 @@ class BigSdbProvider:
         self._base_url = base_url.rstrip("/")
         self._label = label
 
+    def _api_key_env_var(self) -> str:
+        return f"GMLST_{self._name.upper()}_API_KEY"
+
     def _auth_headers(self) -> dict[str, str]:
-        env_var = f"GMLST_{self._name.upper()}_API_KEY"
-        key = os.getenv(env_var, "")
+        key = os.getenv(self._api_key_env_var(), "")
         if key:
             return {"X-API-Key": key}
         return {}
+
+    def _api_key_setup_hint(self) -> str:
+        if self._name == "pasteur":
+            return (
+                "Request a Personal API Key at "
+                "https://bigsdb.pasteur.fr/requesting-api-key/ "
+                "(ensure your Pasteur account is registered to this seqdef database) "
+                "and set it via `gmlst config set GMLST_PASTEUR_API_KEY <key>`."
+            )
+        if self._name == "pubmlst":
+            return (
+                "Generate a Personal API Key from your PubMLST account profile "
+                "(https://pubmlst.org/) and set it via "
+                "`gmlst config set GMLST_PUBMLST_API_KEY <key>`."
+            )
+        return (
+            f"Configure an API key via "
+            f"`gmlst config set {self._api_key_env_var()} <key>`."
+        )
+
+    @staticmethod
+    def _extract_auth_restriction_message(payload: dict[str, Any]) -> str:
+        msg = " ".join(str(payload.get("message") or "").split())
+        lower = msg.lower()
+        if msg and ("authenticate" in lower or "restricted" in lower):
+            return msg
+        return ""
 
     # ------------------------------------------------------------------
     # Provider Protocol
@@ -118,8 +149,59 @@ class BigSdbProvider:
         """Human-readable provider name, e.g. ``"PubMLST"``."""
         return self._label
 
-    # PubMLST rate-limits bursts (~10 rapid connections); stay below that.
+    # PubMLST rate-limits bursts (~10 rapid connections); Pasteur's reverse
+    # proxy is stricter still, so large/Pasteur transfers are capped and paced.
     _LOCUS_COUNT_WORKERS = 4
+    _LARGE_SCHEME_LOCI_THRESHOLD = 25
+
+    def _batch_politeness(
+        self,
+        n_files: int,
+        download_tool: DownloadTool,
+        max_connections: int | None,
+    ) -> tuple[DownloadTool, int, float, int]:
+        """Compute polite ``(tool, max_connections, min_interval, batch_size)``.
+
+        BIGSdb REST endpoints enforce strict per-IP burst/rate limits (HTTP 429).
+        In ``auto`` mode, use pooled ``requests`` so Keep-Alive sockets,
+        per-host spacing, and shared 429 cooldowns govern every request rather
+        than firing unthrottled ``aria2c`` bursts. Explicit ``--download-tool``
+        choices are still honored.
+        """
+        effective_tool: DownloadTool = (
+            "requests" if download_tool == "auto" else download_tool
+        )
+        has_api_key = bool(self._auth_headers())
+        is_pasteur = self._name == "pasteur"
+        is_large = n_files > self._LARGE_SCHEME_LOCI_THRESHOLD
+
+        conn_cap: int | None = None
+        raw_cap = os.getenv("GMLST_BIGSDB_MAX_CONNECTIONS", "").strip()
+        if raw_cap:
+            with contextlib.suppress(ValueError):
+                parsed = int(raw_cap)
+                if parsed > 0:
+                    conn_cap = parsed
+        if conn_cap is None:
+            if has_api_key:
+                conn_cap = 4
+            elif is_pasteur or is_large:
+                conn_cap = 2
+            else:
+                conn_cap = 4
+
+        requested = max_connections if max_connections is not None else 4
+        effective_conn = max(1, min(requested, conn_cap))
+
+        if is_pasteur:
+            min_interval = 0.25 if is_large else 0.10
+        else:
+            min_interval = 0.15 if is_large else 0.0
+        if has_api_key:
+            min_interval *= 0.5
+
+        batch_size = (200 if is_pasteur else 250) if is_large else 500
+        return effective_tool, effective_conn, min_interval, batch_size
 
     def list_schemes(self, scheme_type: str = "mlst") -> list[SchemeInfo]:
         """Return all schemes of *scheme_type* available on this BIGSdb host."""
@@ -190,15 +272,14 @@ class BigSdbProvider:
         # keeps us under the server's burst rate limit).
         pending = [raw for raw in raw_schemes if not raw["n_loci"] and raw["s_url"]]
         if pending:
+            workers = 2 if self._name == "pasteur" else self._LOCUS_COUNT_WORKERS
             logger.info(
                 "[%s] Fetching locus counts for %d schemes (%d workers) …",
                 self._name,
                 len(pending),
-                self._LOCUS_COUNT_WORKERS,
+                workers,
             )
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=self._LOCUS_COUNT_WORKERS
-            ) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
                     executor.submit(self._fetch_locus_count, raw["s_url"]): raw
                     for raw in pending
@@ -285,9 +366,27 @@ class BigSdbProvider:
             scheme_url = _resolve_scheme_url(self, seqdef_url, scheme_name, scheme_type)
             logger.info("[%s] Using scheme: %s", self._name, scheme_url)
 
-        scheme_detail = _get_json(scheme_url, headers=self._auth_headers())
+        try:
+            scheme_detail = _get_json(scheme_url, headers=self._auth_headers())
+        except _NonRetryableDownloadError as exc:
+            if exc.status_code in (401, 403):
+                detail = f": {exc.upstream_message}" if exc.upstream_message else ""
+                raise RuntimeError(
+                    f"[{self._name}] Authentication failed (HTTP {exc.status_code}) "
+                    f"for '{scheme_name}'{detail}. "
+                    f"Check {self._api_key_env_var()}. {self._api_key_setup_hint()}"
+                ) from exc
+            raise
         if not isinstance(scheme_detail, dict):
             raise ValueError(f"Unexpected scheme response for '{scheme_name}'")
+        restriction_msg = self._extract_auth_restriction_message(scheme_detail)
+        if restriction_msg:
+            logger.warning(
+                "[%s] %s (set %s for full post-2024 dataset access)",
+                self._name,
+                restriction_msg,
+                self._api_key_env_var(),
+            )
         loci_urls: list[str] = scheme_detail.get("loci", [])
         if not loci_urls:
             raise ValueError(
@@ -320,21 +419,32 @@ class BigSdbProvider:
         )
         loci_urls: list[str] = scheme_detail.get("loci", [])
 
+        eff_tool, eff_conn, min_interval, batch_size = self._batch_politeness(
+            len(loci_urls), download_tool, max_connections
+        )
+        parallel_profile = (
+            self._name != "pasteur"
+            and len(loci_urls) <= self._LARGE_SCHEME_LOCI_THRESHOLD
+        )
+
         profiles_csv_url = scheme_detail.get("profiles_csv")
         profile_dest = dest_dir / f"{scheme_name}.txt"
         profile_tmp = dest_dir / f"{scheme_name}.txt.tmp"
         profile_future: concurrent.futures.Future[None] | None = None
         profile_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        if profiles_csv_url and not profile_dest.exists():
+        auth_headers = self._auth_headers()
+        profile_kwargs: dict[str, Any] = {
+            "tool": eff_tool,
+            "max_connections": eff_conn,
+        }
+        if min_interval > 0:
+            profile_kwargs["min_interval"] = min_interval
+        if auth_headers:
+            profile_kwargs["headers"] = auth_headers
+
+        if profiles_csv_url and not profile_dest.exists() and parallel_profile:
             logger.info("[%s] Downloading ST profile in parallel …", self._name)
             profile_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            profile_kwargs: dict[str, Any] = {
-                "tool": download_tool,
-                "max_connections": max_connections,
-            }
-            auth_headers = self._auth_headers()
-            if auth_headers:
-                profile_kwargs["headers"] = auth_headers
             profile_future = profile_executor.submit(
                 _download_file,
                 profiles_csv_url,
@@ -360,32 +470,83 @@ class BigSdbProvider:
                 continue
             url_dest_pairs.append((f"{locus_url}/alleles_fasta", dest_file))
 
+        restriction_msg = self._extract_auth_restriction_message(scheme_detail)
         profile_promoted = False
         try:
             if url_dest_pairs:
+                if restriction_msg:
+                    probe_url, probe_dest = url_dest_pairs[0]
+                    try:
+                        _probe_first_locus(
+                            probe_url,
+                            probe_dest,
+                            headers=auth_headers or None,
+                            min_interval=min_interval,
+                        )
+                    except _NonRetryableDownloadError as exc:
+                        if exc.status_code in (401, 403, 404):
+                            probe_dest.unlink(missing_ok=True)
+                            detail = (
+                                f": {exc.upstream_message}"
+                                if exc.upstream_message
+                                else ""
+                            )
+                            raise RuntimeError(
+                                f"[{self._name}] Scheme '{scheme_name}' requires "
+                                "BIGSdb authentication and cannot be downloaded "
+                                f"anonymously: {restriction_msg} "
+                                f"(locus probe returned HTTP {exc.status_code}"
+                                f"{detail}). {self._api_key_setup_hint()}"
+                            ) from exc
+                        raise
                 logger.info(
-                    "[%s] Downloading %d locus FASTA files ...",
+                    "[%s] Downloading %d locus FASTA files "
+                    "(tool=%s, connections=%d, interval=%.2fs) ...",
                     self._name,
                     len(url_dest_pairs),
+                    eff_tool,
+                    eff_conn,
+                    min_interval,
                 )
-                download_required_files(
-                    url_dest_pairs,
-                    provider_name=self._name,
-                    download_tool=download_tool,
-                    max_connections=max_connections or 4,
-                    headers=self._auth_headers(),
-                )
+                batch_kwargs: dict[str, Any] = {
+                    "provider_name": self._name,
+                    "download_tool": eff_tool,
+                    "max_connections": eff_conn,
+                    "headers": auth_headers,
+                }
+                if min_interval > 0:
+                    batch_kwargs["min_interval"] = min_interval
+                if batch_size != 500:
+                    batch_kwargs["batch_size"] = batch_size
+                download_required_files(url_dest_pairs, **batch_kwargs)
             if profile_future is not None:
                 profile_future.result()
                 profile_tmp.replace(profile_dest)
                 profile_promoted = True
+            elif profiles_csv_url and not profile_dest.exists():
+                logger.info("[%s] Downloading ST profile …", self._name)
+                _download_file(profiles_csv_url, profile_tmp, **profile_kwargs)
+                profile_tmp.replace(profile_dest)
+                profile_promoted = True
+            if (
+                restriction_msg
+                and profile_dest.exists()
+                and count_profile_rows(profile_dest) == 0
+            ):
+                logger.warning(
+                    "[%s] ST profile table for '%s' contains 0 rows under anonymous "
+                    "access; set %s to download post-2024 profiles.",
+                    self._name,
+                    scheme_name,
+                    self._api_key_env_var(),
+                )
         finally:
             if profile_executor is not None:
                 # Drain the profile thread before unlinking so the cleanup
                 # can never race with an in-flight write of the tmp file.
                 profile_executor.shutdown(wait=True)
-                if not profile_promoted:
-                    profile_tmp.unlink(missing_ok=True)
+            if not profile_promoted:
+                profile_tmp.unlink(missing_ok=True)
 
         # Write metadata
         meta = {
@@ -448,11 +609,41 @@ class BigSdbProvider:
         changed_loci: list[str] = []
         all_loci = [u.rstrip("/").split("/")[-1] for u in loci_urls]
 
+        eff_tool, eff_conn, min_interval, batch_size = self._batch_politeness(
+            len(loci_urls), download_tool, max_connections
+        )
+        auth_headers = self._auth_headers()
+        restriction_msg = self._extract_auth_restriction_message(scheme_detail)
+
         for locus_url in loci_urls:
             locus_name = locus_url.rstrip("/").split("/")[-1]
-            allele_info = _get_json(
-                f"{locus_url}/alleles", headers=self._auth_headers()
-            )
+            try:
+                allele_info = (
+                    _get_json(
+                        f"{locus_url}/alleles",
+                        headers=auth_headers,
+                        min_interval=min_interval,
+                    )
+                    if min_interval > 0
+                    else _get_json(f"{locus_url}/alleles", headers=auth_headers)
+                )
+            except _NonRetryableDownloadError as exc:
+                detail = f": {exc.upstream_message}" if exc.upstream_message else ""
+                if exc.status_code in (401, 403):
+                    raise RuntimeError(
+                        f"[{self._name}] Authentication failed "
+                        f"(HTTP {exc.status_code}) while updating "
+                        f"'{scheme_name}'{detail}. "
+                        f"Check {self._api_key_env_var()}. {self._api_key_setup_hint()}"
+                    ) from exc
+                if exc.status_code == 404 and restriction_msg:
+                    raise RuntimeError(
+                        f"[{self._name}] Scheme '{scheme_name}' requires BIGSdb "
+                        f"authentication and cannot be updated anonymously: "
+                        f"{restriction_msg} (HTTP 404{detail}). "
+                        f"{self._api_key_setup_hint()}"
+                    ) from exc
+                raise
             if not isinstance(allele_info, dict):
                 raise ValueError(f"Unexpected locus response for '{locus_name}'")
             records = int(allele_info.get("records", 0))
@@ -489,13 +680,17 @@ class BigSdbProvider:
                 len(all_loci),
             )
             try:
-                download_required_files(
-                    url_dest_pairs,
-                    provider_name=self._name,
-                    download_tool=download_tool,
-                    max_connections=max_connections or 4,
-                    headers=self._auth_headers(),
-                )
+                batch_kwargs: dict[str, Any] = {
+                    "provider_name": self._name,
+                    "download_tool": eff_tool,
+                    "max_connections": eff_conn,
+                    "headers": auth_headers,
+                }
+                if min_interval > 0:
+                    batch_kwargs["min_interval"] = min_interval
+                if batch_size != 500:
+                    batch_kwargs["batch_size"] = batch_size
+                download_required_files(url_dest_pairs, **batch_kwargs)
 
                 # Two-phase commit: verify every downloaded locus before
                 # replacing any live .tfa file so a single truncated locus
@@ -544,13 +739,14 @@ class BigSdbProvider:
         if profile_changed and profiles_csv_url:
             tmp_profile = dest_dir / f"{scheme_name}.txt.tmp"
             try:
-                _download_file(
-                    profiles_csv_url,
-                    tmp_profile,
-                    tool=download_tool,
-                    max_connections=max_connections,
-                    headers=self._auth_headers(),
-                )
+                upd_profile_kwargs: dict[str, Any] = {
+                    "tool": eff_tool,
+                    "max_connections": eff_conn,
+                    "headers": auth_headers,
+                }
+                if min_interval > 0:
+                    upd_profile_kwargs["min_interval"] = min_interval
+                _download_file(profiles_csv_url, tmp_profile, **upd_profile_kwargs)
                 tmp_profile.replace(profile_dest)
             except BaseException:
                 tmp_profile.unlink(missing_ok=True)
@@ -661,6 +857,11 @@ def _resolve_scheme_url(
         if auth_headers
         else _fetch_schemes(seqdef_url)
     )
+    blocked = _load_blocked_schemes().get(self._name, set())
+    if blocked and schemes:
+        schemes = [
+            entry for entry in schemes if str(entry.get("scheme", "")) not in blocked
+        ]
 
     target_index: int | None = None
     if "_" in scheme_name:
@@ -854,9 +1055,14 @@ def _compute_scheme_type(description: str) -> str:
     return ""
 
 
-def _get_json(url: str, headers: dict[str, str] | None = None) -> dict | list:
+def _get_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    min_interval: float = 0.0,
+) -> dict | list:
     """Fetch a JSON API endpoint with retry (delegates to download.fetch_json)."""
-    return fetch_json(url, headers=headers)
+    return fetch_json(url, headers=headers, min_interval=min_interval)
 
 
 def _download_file(
@@ -866,6 +1072,7 @@ def _download_file(
     tool: DownloadTool = "auto",
     max_connections: int | None = None,
     headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
 ) -> None:
     """Download a file with streaming and retry."""
     download_file(
@@ -874,4 +1081,21 @@ def _download_file(
         tool=tool,
         max_connections=max_connections,
         headers=headers,
+        min_interval=min_interval,
+    )
+
+
+def _probe_first_locus(
+    url: str,
+    dest: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    min_interval: float = 0.0,
+) -> None:
+    """Download the first pending locus to fail fast on post-2024 auth cutoffs."""
+    download_file_requests(
+        url,
+        dest,
+        headers=headers,
+        min_interval=min_interval,
     )

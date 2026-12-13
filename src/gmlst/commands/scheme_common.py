@@ -22,7 +22,7 @@ from gmlst.commands.common import (
     make_progress,
 )
 from gmlst.core.species_id import build_fingerprints
-from gmlst.database.cache import DatabaseCache
+from gmlst.database.cache import DatabaseCache, is_scheme_blocked
 from gmlst.database.download import DownloadTool
 from gmlst.database.providers import AVAILABLE_PROVIDERS
 from gmlst.database.providers.base import SchemeInfo
@@ -48,9 +48,7 @@ logger = logging.getLogger(__name__)
 def _reject_if_blocked(scheme: str, match_info: SchemeInfo, provider: str) -> None:
     """Exit with error if scheme is blocked."""
     blocked = _load_blocked_schemes()
-    provider_blocked = blocked.get(provider, set())
-    scheme_dir = str(match_info.extra.get("directory", ""))
-    if scheme in provider_blocked or scheme_dir in provider_blocked:
+    if is_scheme_blocked(provider, scheme, match_info.extra, blocked):
         err_console.print(
             f"[red]Error:[/red] Scheme '{scheme}' is blocked for provider '{provider}'."
         )
@@ -197,8 +195,9 @@ def _load_schemes(
         all_schemes = [
             s
             for s in all_schemes
-            if s.scheme_name not in blocked_schemes.get(s.provider, [])
-            and s.extra.get("directory", "") not in blocked_schemes.get(s.provider, [])
+            if not is_scheme_blocked(
+                s.provider, s.scheme_name, s.extra, blocked_schemes
+            )
         ]
 
     return all_schemes

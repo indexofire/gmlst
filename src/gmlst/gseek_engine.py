@@ -18,7 +18,7 @@ import importlib
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -35,6 +35,9 @@ from gmlst.fasta_io import iter_fasta_records
 
 logger = logging.getLogger(__name__)
 _ENGINE_ENV = "GMLST_ENGINE"
+_VALID_MODES = frozenset({"legacy", "gseek", "shadow"})
+_DEFAULT_MODE = "gseek"
+T = TypeVar("T")
 
 
 @functools.lru_cache(maxsize=1)
@@ -42,11 +45,6 @@ def _resolver() -> Any:
     """Cache tool probes for one gmlst process."""
     execution = importlib.import_module("gseek.execution")
     return execution.ToolResolver()
-
-
-_VALID_MODES = frozenset({"legacy", "gseek", "shadow"})
-_DEFAULT_MODE = "gseek"
-T = TypeVar("T")
 
 
 class _LegacyMode:
@@ -66,6 +64,16 @@ class _LegacyEngine:
         return legacy()
 
 
+_LEGACY_ENGINE = _LegacyEngine()
+
+
+@functools.lru_cache(maxsize=4)
+def _compat_engine(mode: str) -> Any:
+    """Cache ``gseek.compat.Engine`` per validated mode to avoid import locks."""
+    compat = importlib.import_module("gseek.compat")
+    return compat.Engine(mode, env_var=_ENGINE_ENV, logger=logger)
+
+
 def engine() -> Any:
     """Return the engine switch, importing gseek for gseek/shadow modes."""
     raw = os.environ.get(_ENGINE_ENV, "").strip().lower()
@@ -75,9 +83,9 @@ def engine() -> Any:
             f"unknown GMLST_ENGINE={mode!r}; expected one of {sorted(_VALID_MODES)}"
         )
     if mode == "legacy":
-        return _LegacyEngine()
+        return _LEGACY_ENGINE
     try:
-        compat = importlib.import_module("gseek.compat")
+        return _compat_engine(mode)
     except ImportError as exc:
         if raw:
             raise RuntimeError(
@@ -89,12 +97,19 @@ def engine() -> Any:
             "engine. Install it with `pip install gseek` to use the default "
             "gseek engine."
         )
-        return _LegacyEngine()
-    return compat.Engine.from_env(_ENGINE_ENV, default=_DEFAULT_MODE, logger=logger)
+        return _LEGACY_ENGINE
 
 
 def engine_mode() -> str:
     return engine().mode.value
+
+
+def _cached_split(cache: dict[str, tuple[str, str]], raw_id: str) -> tuple[str, str]:
+    pair = cache.get(raw_id)
+    if pair is None:
+        pair = split_allele_id(raw_id)
+        cache[raw_id] = pair
+    return pair
 
 
 class GseekAligner:
@@ -141,11 +156,7 @@ class GseekAligner:
                 threads=getattr(self._legacy, "threads", 1),
             )
 
-        return engine().run(
-            legacy,
-            gseek,
-            compare=_same_alignment,
-        )
+        return engine().run(legacy, gseek, compare=_same_alignment)
 
 
 def _same_alignment(left: AlignmentResult, right: AlignmentResult) -> bool:
@@ -210,42 +221,57 @@ def _gseek_blastn(
         raise ValueError("BlastnAligner does not support FASTQ input. Use kma backend.")
 
     gseek = importlib.import_module("gseek")
-
     sample_id = sample.stem.split(".")[0]
     alleles_fasta = index_path.parent / "alleles.fasta"
+    blast_params: dict[str, Any] = {
+        "task": "megablast",
+        "evalue": 10.0,
+        "dust": False,
+        "min_identity": 80.0,
+        "sseq": True,
+    }
+    count_same_copy = bool(getattr(legacy, "count_same_copy", False))
     started = time.perf_counter()
-    result = gseek.align(
+    iter_align = getattr(gseek, "iter_align", None)
+    if iter_align is not None:
+        from gseek.adapter import AlignRequest
+        from gseek.index import IndexPolicy
+
+        from gmlst._gseek_adapters import fast_blast_adapter, run_adapter_plan
+        from gmlst._gseek_parsers import parse_blast_tsv_fast
+
+        request = AlignRequest(
+            query=(alleles_fasta,),
+            target=(sample,),
+            params=blast_params,
+            threads=threads,
+            index_policy=IndexPolicy.NONE,
+        )
+        with run_adapter_plan(fast_blast_adapter(), request, _resolver()) as tsv_path:
+            best, capped = parse_blast_tsv_fast(
+                tsv_path, loci, count_same_copy=count_same_copy
+            )
+        return build_alignment_result(
+            sample_id=sample_id,
+            backend="blastn",
+            matches=best,
+            fragments=capped,
+            loci=loci,
+            runtime_seconds=time.perf_counter() - started,
+        )
+
+    records: Iterable[Any] = gseek.align(
         backend="blast",
         query=alleles_fasta,
         target=sample,
-        params={
-            "task": "megablast",
-            "evalue": 10.0,
-            "dust": False,
-            "min_identity": 80.0,
-            "sseq": True,
-        },
+        params=blast_params,
         index="none",
         resolver=_resolver(),
         record_manifest=False,
         threads=threads,
-    )
-    fragments = _blast_fragments(result.records, loci)
-    allele_order = {
-        header: index
-        for index, (header, _) in enumerate(iter_fasta_records(alleles_fasta))
-    }
-    contig_order = {
-        header: index for index, (header, _) in enumerate(iter_fasta_records(sample))
-    }
-    fragments.sort(
-        key=lambda frag: (
-            allele_order.get(f"{frag.locus}_{frag.allele_id}", 10**9),
-            contig_order.get(frag.query_contig or "", 10**9),
-            frag.query_start or 0,
-        )
-    )
-    count_same_copy = bool(getattr(legacy, "count_same_copy", False))
+    ).records
+
+    fragments = _blast_fragments(records, loci)
     copies: dict[tuple[str, str], set[tuple[str | None, int | None, int | None]]] = {}
     if count_same_copy:
         for frag in fragments:
@@ -283,17 +309,17 @@ def _gseek_blastn(
     )
 
 
-def _blast_fragments(records: tuple[Any, ...], loci: list[str]) -> list[AlleleMatch]:
+def _blast_fragments(records: Iterable[Any], loci: list[str]) -> list[AlleleMatch]:
     loci_set = set(loci)
+    allele_id_cache: dict[str, tuple[str, str]] = {}
     fragments: list[AlleleMatch] = []
     for record in records:
-        locus, allele_id = split_allele_id(record.query_id)
+        locus, allele_id = _cached_split(allele_id_cache, record.query_id)
         if locus not in loci_set:
             continue
         qlen = record.query_length or 0
         aln_len = record.aligned_length or 0
         coverage = aln_len / qlen if qlen else 0.0
-        reverse = record.is_reverse
         tstart = record.target_start or 0
         tend = record.target_end or 0
         fragments.append(
@@ -305,7 +331,7 @@ def _blast_fragments(records: tuple[Any, ...], loci: list[str]) -> list[AlleleMa
                 alignment_length=aln_len,
                 score=record.bit_score or 0.0,
                 sequence=getattr(record, "target_aligned", None),
-                strand="-" if reverse else "+",
+                strand="-" if record.is_reverse else "+",
                 query_contig=record.target_id,
                 query_start=tstart + 1,
                 query_end=tend,
@@ -315,9 +341,6 @@ def _blast_fragments(records: tuple[Any, ...], loci: list[str]) -> list[AlleleMa
             )
         )
     return fragments
-
-
-__all__ = ["GseekAligner", "engine", "engine_mode"]
 
 
 def _gseek_minimap2(
@@ -344,17 +367,53 @@ def _gseek_minimap2(
 
     gseek = importlib.import_module("gseek")
     alleles = index_path / "alleles.fasta"
-    params: dict[str, object] = {
+    secondary_enabled = bool(getattr(legacy, "secondary", False))
+    params: dict[str, Any] = {
         "preset": _FASTA_PRESET,
-        "secondary": "no",
+        "secondary": "all" if secondary_enabled else "no",
         "cigar": bool(getattr(legacy, "fasta_emit_cigar", False)),
     }
+    if secondary_enabled:
+        params["N"] = int(getattr(legacy, "max_secondary", 20))
+        params["p"] = float(getattr(legacy, "secondary_min_ratio", 0.8))
+    min_dp_score = getattr(legacy, "min_dp_score", None)
+    if min_dp_score is not None:
+        params["s"] = int(min_dp_score)
     profile = getattr(legacy, "fasta_speed_profile", "default")
     speed = _FASTA_SPEED_PROFILES.get(profile, [])
     for flag, value in zip(speed[::2], speed[1::2], strict=True):
         params[flag.lstrip("-")] = value
+
     started = time.perf_counter()
-    result = gseek.align(
+    iter_align = getattr(gseek, "iter_align", None)
+    if iter_align is not None:
+        from gseek.adapter import AlignRequest
+        from gseek.index import IndexPolicy
+
+        from gmlst._gseek_adapters import fast_minimap2_adapter, run_adapter_plan
+        from gmlst._gseek_parsers import parse_minimap2_paf_fast
+
+        request = AlignRequest(
+            query=(alleles,),
+            target=(sample,),
+            params=params,
+            threads=threads,
+            index_policy=IndexPolicy.NONE,
+        )
+        with run_adapter_plan(
+            fast_minimap2_adapter(), request, _resolver()
+        ) as paf_path:
+            best, capped = parse_minimap2_paf_fast(paf_path, loci, sample)
+        return build_alignment_result(
+            sample_id=SampleInput.from_path(sample).sample_id,
+            backend="minimap2",
+            matches=best,
+            fragments=capped,
+            loci=loci,
+            runtime_seconds=time.perf_counter() - started,
+        )
+
+    records: Iterable[Any] = gseek.align(
         backend="minimap2",
         query=alleles,
         target=sample,
@@ -363,23 +422,26 @@ def _gseek_minimap2(
         resolver=_resolver(),
         record_manifest=False,
         threads=threads,
-    )
+    ).records
+
+    loci_set = set(loci)
+    allele_id_cache: dict[str, tuple[str, str]] = {}
     fragments: list[AlleleMatch] = []
-    for record in result.records:
-        locus, allele_id = split_allele_id(record.query_id)
-        if locus not in set(loci):
+    for record in records:
+        locus, allele_id = _cached_split(allele_id_cache, record.query_id)
+        if locus not in loci_set:
             continue
         qlen = record.query_length or 0
         qstart = record.query_start or 0
         qend = record.query_end or 0
-        nm = 0
         raw_nm = record.tags.get("NM")
-        if raw_nm is not None:
-            nm = int(raw_nm)
+        nm = int(raw_nm) if raw_nm is not None else 0
         nmatch = record.matches or 0
         total = nmatch + nm
         identity = nmatch / total * 100.0 if total else 0.0
         coverage = (qend - qstart) / qlen if qlen else 0.0
+        tstart = record.target_start or 0
+        tend = record.target_end or 0
         fragments.append(
             AlleleMatch(
                 locus=locus,
@@ -391,45 +453,45 @@ def _gseek_minimap2(
                 score=identity * coverage,
                 query_contig=record.target_id,
                 query_contig_length=record.target_length,
-                query_start=min(record.target_start or 0, record.target_end or 0),
-                query_end=max(record.target_start or 0, record.target_end or 0),
+                query_start=min(tstart, tend),
+                query_end=max(tstart, tend),
                 allele_length=qlen,
                 allele_start=min(qstart, qend),
                 allele_end=max(qstart, qend),
             )
         )
-    best: list[AlleleMatch] = []
-    for frag in select_best_matches(fragments):
-        best.append(
-            AlleleMatch(
-                locus=frag.locus,
-                allele_id=frag.allele_id,
-                identity=frag.identity,
-                coverage=frag.coverage,
-                strand=frag.strand,
-                alignment_length=frag.alignment_length,
-                score=frag.score,
-                query_contig=frag.query_contig,
-                query_contig_length=frag.query_contig_length,
-                query_start=min(frag.query_start or 0, frag.query_end or 0),
-                query_end=max(frag.query_start or 0, frag.query_end or 0),
-                allele_length=frag.allele_length,
-                allele_start=min(frag.allele_start or 0, frag.allele_end or 0),
-                allele_end=max(frag.allele_start or 0, frag.allele_end or 0),
-            )
+    best = [
+        AlleleMatch(
+            locus=frag.locus,
+            allele_id=frag.allele_id,
+            identity=frag.identity,
+            coverage=frag.coverage,
+            strand=frag.strand,
+            alignment_length=frag.alignment_length,
+            score=frag.score,
+            query_contig=frag.query_contig,
+            query_contig_length=frag.query_contig_length,
+            query_start=min(frag.query_start or 0, frag.query_end or 0),
+            query_end=max(frag.query_start or 0, frag.query_end or 0),
+            allele_length=frag.allele_length,
+            allele_start=min(frag.allele_start or 0, frag.allele_end or 0),
+            allele_end=max(frag.allele_start or 0, frag.allele_end or 0),
         )
+        for frag in select_best_matches(fragments)
+    ]
     capped = cap_fragments(fragments)
-    contigs = dict(iter_fasta_records(sample))
-    for frag in capped:
-        block = contigs.get(frag.query_contig or "")
-        if (
-            block is not None
-            and frag.query_start is not None
-            and frag.query_end is not None
-        ):
-            frag.sequence = block[frag.query_start : frag.query_end]
-            if frag.strand == "-":
-                frag.sequence = _revcomp(frag.sequence)
+    if capped:
+        contigs = dict(iter_fasta_records(sample))
+        for frag in capped:
+            block = contigs.get(frag.query_contig or "")
+            if (
+                block is not None
+                and frag.query_start is not None
+                and frag.query_end is not None
+            ):
+                frag.sequence = block[frag.query_start : frag.query_end]
+                if frag.strand == "-":
+                    frag.sequence = _revcomp(frag.sequence)
     return build_alignment_result(
         sample_id=SampleInput.from_path(sample).sample_id,
         backend="minimap2",
@@ -453,21 +515,42 @@ def _gseek_nucmer(
     if input_type != "fasta":
         raise ValueError("NucmerAligner does not support FASTQ input. Use kma backend.")
     gseek = importlib.import_module("gseek")
+    nucmer_params = {"maxmatch": True, "min_cluster": 20, "min_match": 20}
     started = time.perf_counter()
-    result = gseek.align(
-        backend="mummer",
-        query=index_path,
-        target=sample,
-        params={"maxmatch": True, "min_cluster": 20, "min_match": 20},
-        index="none",
-        resolver=_resolver(),
-        record_manifest=False,
-        threads=threads,
-    )
+    iter_align = getattr(gseek, "iter_align", None)
+    if iter_align is not None:
+        from gmlst._gseek_adapters import disabled_index_store, shared_executor
+
+        records: Iterable[Any] = iter_align(
+            backend="mummer",
+            query=index_path,
+            target=sample,
+            params=nucmer_params,
+            index="none",
+            resolver=_resolver(),
+            executor=shared_executor(),
+            store=disabled_index_store(),
+            prepare_refs=False,
+            threads=threads,
+        )
+    else:
+        records = gseek.align(
+            backend="mummer",
+            query=index_path,
+            target=sample,
+            params=nucmer_params,
+            index="none",
+            resolver=_resolver(),
+            record_manifest=False,
+            threads=threads,
+        ).records
+
+    loci_set = set(loci)
+    allele_id_cache: dict[str, tuple[str, str]] = {}
     best: dict[tuple[str, str], AlleleMatch] = {}
-    for record in result.records:
-        locus, allele_id = split_allele_id(record.query_id)
-        if locus not in set(loci):
+    for record in records:
+        locus, allele_id = _cached_split(allele_id_cache, record.query_id)
+        if locus not in loci_set:
             continue
         coverage = record.query_coverage or 0.0
         identity = record.identity or 0.0
@@ -510,27 +593,80 @@ def _gseek_kma(
 
     gseek = importlib.import_module("gseek")
     sample_path = sample[0] if isinstance(sample, tuple) else sample
-    started = time.perf_counter()
-    result = gseek.align(
-        backend="kma",
-        query=sample,
-        target=index_path / "alleles.fasta",
-        query_kind=input_type,
-        paired=isinstance(sample, tuple),
-        params=(
-            {"mem_mode": True}
-            if input_type == "fastq" and getattr(legacy, "fastq_mem_mode", False)
-            else {}
-        ),
-        index="auto",
-        resolver=_resolver(),
-        record_manifest=False,
-        threads=threads,
+    base_params: dict[str, Any] = (
+        {"mem_mode": True}
+        if input_type == "fastq" and getattr(legacy, "fastq_mem_mode", False)
+        else {}
     )
+    has_prebuilt_db = (index_path / "kma_db.name").is_file()
+    started = time.perf_counter()
+    iter_align = getattr(gseek, "iter_align", None)
+    if iter_align is not None:
+        if has_prebuilt_db:
+            from gseek.adapter import AlignRequest
+            from gseek.index import IndexPolicy
+            from gseek.types import InputKind
+
+            from gmlst._gseek_adapters import fast_kma_adapter, run_adapter_plan
+            from gmlst._gseek_parsers import parse_kma_res_fast
+
+            query_paths = sample if isinstance(sample, tuple) else (sample,)
+            query_kind = InputKind.FASTA if input_type == "fasta" else InputKind.FASTQ
+            request = AlignRequest(
+                query=query_paths,
+                target=(index_path / "alleles.fasta",),
+                query_kind=query_kind,
+                paired=isinstance(sample, tuple),
+                params={**base_params, "external_db": str(index_path / "kma_db")},
+                threads=threads,
+                index_policy=IndexPolicy.NONE,
+            )
+            with run_adapter_plan(fast_kma_adapter(), request, _resolver()) as res_path:
+                matches = parse_kma_res_fast(res_path, loci, input_type)
+            called = {match.locus for match in matches}
+            return AlignmentResult(
+                sample_id=SampleInput.from_path(sample_path).sample_id,
+                matches=matches,
+                failed_loci=[locus for locus in loci if locus not in called],
+                backend="kma",
+                runtime_seconds=time.perf_counter() - started,
+            )
+
+        from gmlst._gseek_adapters import fast_kma_adapter, shared_executor
+
+        records: Iterable[Any] = iter_align(
+            adapter=fast_kma_adapter(),
+            query=sample,
+            target=index_path / "alleles.fasta",
+            query_kind=input_type,
+            paired=isinstance(sample, tuple),
+            params=base_params,
+            index="auto",
+            resolver=_resolver(),
+            executor=shared_executor(),
+            prepare_refs=False,
+            threads=threads,
+        )
+    else:
+        records = gseek.align(
+            backend="kma",
+            query=sample,
+            target=index_path / "alleles.fasta",
+            query_kind=input_type,
+            paired=isinstance(sample, tuple),
+            params=base_params,
+            index="auto",
+            resolver=_resolver(),
+            record_manifest=False,
+            threads=threads,
+        ).records
+
+    loci_set = set(loci)
+    allele_id_cache: dict[str, tuple[str, str]] = {}
     matches: list[AlleleMatch] = []
-    for record in result.records:
-        locus, allele_id = split_allele_id(record.target_id)
-        if locus not in set(loci):
+    for record in records:
+        locus, allele_id = _cached_split(allele_id_cache, record.target_id)
+        if locus not in loci_set:
             continue
         matches.append(
             AlleleMatch(
@@ -551,3 +687,6 @@ def _gseek_kma(
         backend="kma",
         runtime_seconds=time.perf_counter() - started,
     )
+
+
+__all__ = ["GseekAligner", "engine", "engine_mode"]

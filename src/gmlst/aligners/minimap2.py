@@ -111,6 +111,13 @@ class Minimap2Aligner:
             )
             requested_speed_profile = "default"
         self.fasta_speed_profile = requested_speed_profile
+        self.secondary = bool(kwargs.get("secondary", False))
+        self.max_secondary = int(kwargs.get("max_secondary", 20))
+        self.secondary_min_ratio = float(kwargs.get("secondary_min_ratio", 0.8))
+        raw_min_dp = kwargs.get("min_dp_score")
+        self.min_dp_score: int | None = (
+            int(raw_min_dp) if raw_min_dp is not None else None
+        )
 
     @property
     def name(self) -> str:
@@ -202,7 +209,21 @@ class Minimap2Aligner:
                     str(self.threads),
                     *_FASTA_SPEED_PROFILES[self.fasta_speed_profile],
                     *(["-c"] if self.fasta_emit_cigar else []),
-                    "--secondary=no",
+                    *(
+                        [
+                            "-N",
+                            str(self.max_secondary),
+                            "-p",
+                            str(self.secondary_min_ratio),
+                        ]
+                        if self.secondary
+                        else ["--secondary=no"]
+                    ),
+                    *(
+                        ["-s", str(self.min_dp_score)]
+                        if self.min_dp_score is not None
+                        else []
+                    ),
                     "-o",
                     str(paf),
                     str(genome),  # target (genome assembly)

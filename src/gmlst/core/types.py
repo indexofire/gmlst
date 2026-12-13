@@ -113,6 +113,9 @@ class TypingContext:
     cds_closed_ends: bool = False
     normalized_policy: str = "default"
     chew_cds_gate: bool = True
+    use_cluster_index: bool = False
+    cluster_index: object | None = None
+    cluster_stage1_aligner: object | None = None
 
     def evolve(self, **overrides) -> TypingContext:
         """Return a copy of this context with fields replaced by *overrides*."""

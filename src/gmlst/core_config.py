@@ -228,8 +228,31 @@ def cgmlst_cds_closed_ends() -> bool:
 
 
 def cgmlst_cds_coordinates_out() -> Path | None:
-    """Optional path to write predicted CDS coordinates TSV."""
+    """Optional path to write predicted CDS coordinates file."""
     raw = os.getenv("GMLST_CGMLST_CDS_COORDINATES_OUT", "").strip()
     if not raw:
         return None
     return Path(raw).expanduser()
+
+
+def cluster_index_mode() -> str:
+    """Clustered representative + exact-hash index mode: auto/on/off."""
+    default = registry_default("GMLST_CLUSTER_INDEX")
+    raw = os.getenv("GMLST_CLUSTER_INDEX", default).strip().lower()
+    if raw in {"", "auto"}:
+        return "auto"
+    if raw in _TRUTHY:
+        return "on"
+    if raw in _FALSY:
+        return "off"
+    logger.warning(
+        "Invalid GMLST_CLUSTER_INDEX=%r; using default %r",
+        raw,
+        default,
+    )
+    return "auto"
+
+
+def cluster_index_min_alleles() -> int:
+    """Minimum scheme alleles required to auto-enable clustered index."""
+    return _env_int("GMLST_CLUSTER_INDEX_MIN_ALLELES")

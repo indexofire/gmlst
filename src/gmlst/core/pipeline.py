@@ -468,31 +468,43 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
     core_mod.logger.info("Typing %s with %s …", sample.path.name, backend)
 
     sample_source = _resolve_sample_source(sample, aligner, backend)
-    exact_matches = _resolve_exact_matches(ctx, core_mod, sample)
-
-    if ctx.use_prefilter:
-        aln, index_path = _run_prefilter_phase(
-            ctx,
-            core_mod,
-            sample,
-            scheme,
-            aligner,
-            backend,
-            sample_source,
-            exact_matches,
-            index_path,
+    if ctx.use_cluster_index and ctx.cluster_index is not None:
+        exact_matches, aln = core_mod._run_clustered_alignment_phase(
+            ctx=ctx,
+            sample=sample,
+            scheme=scheme,
+            aligner=aligner,
+            backend=backend,
+            sample_source=sample_source,
+            write_merged_fasta_fn=core_mod._write_merged_fasta,
+            cgmlst_refine_missing_cap=core_mod._minimap2_hash_refine_max_loci(),
         )
     else:
-        aln = _run_direct_alignment_phase(
-            core_mod,
-            sample,
-            scheme,
-            aligner,
-            backend,
-            sample_source,
-            exact_matches,
-            index_path,
-        )
+        exact_matches = _resolve_exact_matches(ctx, core_mod, sample)
+
+        if ctx.use_prefilter:
+            aln, index_path = _run_prefilter_phase(
+                ctx,
+                core_mod,
+                sample,
+                scheme,
+                aligner,
+                backend,
+                sample_source,
+                exact_matches,
+                index_path,
+            )
+        else:
+            aln = _run_direct_alignment_phase(
+                core_mod,
+                sample,
+                scheme,
+                aligner,
+                backend,
+                sample_source,
+                exact_matches,
+                index_path,
+            )
 
     return _finalize_sample_result(
         ctx,
@@ -594,6 +606,9 @@ def _setup_typing_config(
 
     index_dir = cache.index_dir(scheme_name, backend, provider=provider)
     allele_fastas = list(scheme.allele_files.values())
+    all_single_fasta = bool(samples) and all(
+        sample.input_type == "fasta" and sample.mate_path is None for sample in samples
+    )
     # Explicitly set environment flags override the --cgmlst-mode preset so
     # users can force a faster (or stricter) prefilter combination than the
     # mode default; unset flags fall back to the mode preset.
@@ -605,50 +620,26 @@ def _setup_typing_config(
     exact_hash_prefilter_enabled = (
         eh_flag if eh_flag is not None else mode_overrides.exact_hash_prefilter
     )
-    use_prefilter = (
+    legacy_cgmlst_forced = scheme_type == "cgmlst" and (
+        mm2_flag is True or eh_flag is True
+    )
+    cluster_mode = core._cluster_index_mode()
+    cluster_min_alleles = core._cluster_index_min_alleles()
+    use_cluster_index = (
         prefilter_enabled
-        and scheme_type == "cgmlst"
+        and backend in {"minimap2", "blastn"}
+        and all_single_fasta
+        and cluster_mode != "off"
+        and not legacy_cgmlst_forced
+        and bool(scheme.allele_files)
         and (
-            backend in {"blastn", "nucmer"}
-            or (backend == "minimap2" and minimap2_hash_prefilter_enabled)
-        )
-        and all(
-            sample.input_type == "fasta" and sample.mate_path is None
-            for sample in samples
+            cluster_mode == "on"
+            or core._scheme_exceeds_allele_threshold(
+                scheme.allele_files,
+                cluster_min_alleles,
+            )
         )
     )
-    if (
-        prefilter_enabled
-        and scheme_type == "cgmlst"
-        and (
-            backend == "kma"
-            or (backend == "minimap2" and not minimap2_hash_prefilter_enabled)
-        )
-    ):
-        core.logger.info(
-            "Skipping cgMLST prefilter for backend '%s' and using "
-            "persistent full index",
-            backend,
-        )
-    prefilter_max_loci = core._cgmlst_prefilter_max_loci()
-    if (
-        use_prefilter
-        and prefilter_max_loci > 0
-        and len(scheme.loci) > prefilter_max_loci
-        # The cap bounds the k-mer prefilter (blastn/nucmer), which loads
-        # every allele sequence into memory. The minimap2 representative
-        # prefilter keeps only one representative per locus, so gating it
-        # here pushed the largest schemes — which need the prefilter most —
-        # onto the slow full-database scan path.
-        and backend != "minimap2"
-    ):
-        core.logger.info(
-            "Skipping cgMLST prefilter for scheme '%s': %d loci exceed limit %d",
-            scheme_name,
-            len(scheme.loci),
-            prefilter_max_loci,
-        )
-        use_prefilter = False
 
     effective_prefilter_top_n = (
         max(prefilter_top_n, 80) if backend == "minimap2" else prefilter_top_n
@@ -656,84 +647,173 @@ def _setup_typing_config(
     effective_prefilter_stride = 1
 
     index_path: Path | None = None
-    if not use_prefilter:
-        index_path = core._ensure_full_index(
-            aligner=aligner,
-            backend=backend,
-            scheme_name=scheme_name,
-            allele_fastas=allele_fastas,
-            index_dir=index_dir,
+    cluster_index: Any | None = None
+    cluster_stage1_aligner: Any | None = None
+    allele_sequence_cache: dict[str, dict[str, str]] | None = None
+    prefilter_alleles: dict[tuple[str, str], str] | None = None
+    minimap2_prefilter_representatives: dict[tuple[str, str], str] | None = None
+    exact_hash_index: dict[str, list[tuple[str, str]]] | None = None
+    minimap2_prefilter_index_path: Path | None = None
+
+    if use_cluster_index:
+        use_prefilter = False
+        use_minimap2_hash_prefilter = False
+        use_exact_hash_prefilter = False
+        minimap2_representative_main_alignment = False
+        cluster_index = core._load_or_build_cluster_index(
+            allele_files=scheme.allele_files,
+            index_dir=cache.index_dir(scheme_name, "clustered", provider=provider),
             force_reindex=force_reindex,
         )
-
-    use_minimap2_hash_prefilter = (
-        backend == "minimap2" and minimap2_hash_prefilter_enabled
-    )
-    use_exact_hash_prefilter = (
-        scheme_type == "cgmlst"
-        and exact_hash_prefilter_enabled
-        and all(
-            sample.input_type == "fasta" and sample.mate_path is None
-            for sample in samples
-        )
-    )
-    if use_prefilter and use_minimap2_hash_prefilter and not use_exact_hash_prefilter:
-        prefilter_alleles = core._load_representative_allele_sequences(
-            scheme.allele_files
-        )
-        allele_sequence_cache = None
-    else:
-        allele_sequence_cache = (
-            core._load_scheme_allele_sequences(
-                scheme.allele_files,
-                max_per_locus=core._candidate_max_alleles_per_locus(),
+        if backend == "minimap2":
+            cluster_stage1_aligner = core.get_aligner(
+                "minimap2",
+                threads=threads,
+                count_same_copy=count_same_copy,
+                fasta_emit_cigar=minimap2_fasta_emit_cigar,
+                fasta_speed_profile=minimap2_fasta_speed_profile,
+                secondary=True,
+                max_secondary=20,
+                secondary_min_ratio=0.8,
+                min_dp_score=40,
             )
-            if (use_prefilter or use_exact_hash_prefilter)
-            else None
+        else:
+            cluster_stage1_aligner = aligner
+    else:
+        use_prefilter = (
+            prefilter_enabled
+            and scheme_type == "cgmlst"
+            and (
+                backend in {"blastn", "nucmer"}
+                or (backend == "minimap2" and minimap2_hash_prefilter_enabled)
+            )
+            and all(
+                sample.input_type == "fasta" and sample.mate_path is None
+                for sample in samples
+            )
         )
-        prefilter_alleles = (
-            core._flatten_allele_sequences(allele_sequence_cache)
-            if allele_sequence_cache is not None
-            else None
-        )
-    minimap2_prefilter_representatives = (
-        core._representatives_from_nested_alleles(allele_sequence_cache)
-        if allele_sequence_cache is not None
-        else core._load_representative_allele_sequences(scheme.allele_files)
-    )
-    exact_hash_index: dict[str, list[tuple[str, str]]] | None = None
-    if use_exact_hash_prefilter and allele_sequence_cache is not None:
-        exact_hash_index = core._load_or_build_exact_hash_indexes(
-            allele_files=scheme.allele_files,
-            allele_sequences=allele_sequence_cache,
-        )
-    minimap2_prefilter_index_path: Path | None = None
-    if use_prefilter and use_minimap2_hash_prefilter:
-        minimap2_prefilter_index_path = (
-            core._load_or_build_minimap2_representative_index(
+        if (
+            prefilter_enabled
+            and scheme_type == "cgmlst"
+            and (
+                backend == "kma"
+                or (backend == "minimap2" and not minimap2_hash_prefilter_enabled)
+            )
+        ):
+            core.logger.info(
+                "Skipping cgMLST prefilter for backend '%s' and using "
+                "persistent full index",
+                backend,
+            )
+        prefilter_max_loci = core._cgmlst_prefilter_max_loci()
+        if (
+            use_prefilter
+            and prefilter_max_loci > 0
+            and len(scheme.loci) > prefilter_max_loci
+            # The cap bounds the k-mer prefilter (blastn/nucmer), which loads
+            # every allele sequence into memory. The minimap2 representative
+            # prefilter keeps only one representative per locus, so gating it
+            # here pushed the largest schemes — which need the prefilter most —
+            # onto the slow full-database scan path.
+            and backend != "minimap2"
+        ):
+            core.logger.info(
+                "Skipping cgMLST prefilter for scheme '%s': %d loci exceed limit %d",
+                scheme_name,
+                len(scheme.loci),
+                prefilter_max_loci,
+            )
+            use_prefilter = False
+
+        if not use_prefilter:
+            index_path = core._ensure_full_index(
                 aligner=aligner,
-                index_dir=cache.index_dir(
-                    scheme_name,
-                    "minimap2_representatives",
-                    provider=provider,
-                ),
-                representatives=minimap2_prefilter_representatives,
+                backend=backend,
+                scheme_name=scheme_name,
+                allele_fastas=allele_fastas,
+                index_dir=index_dir,
                 force_reindex=force_reindex,
             )
+
+        use_minimap2_hash_prefilter = (
+            backend == "minimap2" and minimap2_hash_prefilter_enabled
         )
+        use_exact_hash_prefilter = (
+            scheme_type == "cgmlst"
+            and exact_hash_prefilter_enabled
+            and all(
+                sample.input_type == "fasta" and sample.mate_path is None
+                for sample in samples
+            )
+        )
+        if (
+            use_prefilter
+            and use_minimap2_hash_prefilter
+            and not use_exact_hash_prefilter
+        ):
+            prefilter_alleles = core._load_representative_allele_sequences(
+                scheme.allele_files
+            )
+            allele_sequence_cache = None
+        else:
+            allele_sequence_cache = (
+                core._load_scheme_allele_sequences(
+                    scheme.allele_files,
+                    max_per_locus=core._candidate_max_alleles_per_locus(),
+                )
+                if (use_prefilter or use_exact_hash_prefilter)
+                else None
+            )
+            prefilter_alleles = (
+                core._flatten_allele_sequences(allele_sequence_cache)
+                if allele_sequence_cache is not None
+                else None
+            )
+        minimap2_prefilter_representatives = (
+            core._representatives_from_nested_alleles(allele_sequence_cache)
+            if allele_sequence_cache is not None
+            else core._load_representative_allele_sequences(scheme.allele_files)
+        )
+        if use_exact_hash_prefilter and allele_sequence_cache is not None:
+            exact_hash_index = core._load_or_build_exact_hash_indexes(
+                allele_files=scheme.allele_files,
+                allele_sequences=allele_sequence_cache,
+            )
+        if use_prefilter and use_minimap2_hash_prefilter:
+            minimap2_prefilter_index_path = (
+                core._load_or_build_minimap2_representative_index(
+                    aligner=aligner,
+                    index_dir=cache.index_dir(
+                        scheme_name,
+                        "minimap2_representatives",
+                        provider=provider,
+                    ),
+                    representatives=minimap2_prefilter_representatives,
+                    force_reindex=force_reindex,
+                )
+            )
 
     cds_prediction_mode = core._cgmlst_cds_prediction_mode()
     cds_closed_ends = core._cgmlst_cds_closed_ends()
     if chew_exact_mode:
         cds_prediction_mode = "single"
         logger.info("chew-exact policy: forcing CDS prediction to single mode")
-    cds_training_file = core._resolve_cgmlst_cds_training_file(
-        allele_files=scheme.allele_files,
-        sample_paths=[sample.path for sample in samples],
-        mode=cds_prediction_mode,
-    )
     effective_cds_coordinates_out = (
         cds_coordinates_out or core._cgmlst_cds_coordinates_out()
+    )
+    needs_cds = (
+        use_exact_hash_prefilter
+        or (normalized_policy == "chewbbaca" and chew_cds_gate and all_single_fasta)
+        or effective_cds_coordinates_out is not None
+    )
+    cds_training_file = (
+        core._resolve_cgmlst_cds_training_file(
+            allele_files=scheme.allele_files,
+            sample_paths=[sample.path for sample in samples],
+            mode=cds_prediction_mode,
+        )
+        if needs_cds
+        else None
     )
     if effective_cds_coordinates_out is not None:
         core._write_cds_coordinates(
@@ -786,6 +866,9 @@ def _setup_typing_config(
         cds_closed_ends=cds_closed_ends,
         normalized_policy=normalized_policy,
         chew_cds_gate=chew_cds_gate,
+        use_cluster_index=use_cluster_index,
+        cluster_index=cluster_index,
+        cluster_stage1_aligner=cluster_stage1_aligner,
     )
     return base_ctx, samples
 
@@ -865,3 +948,69 @@ def run_typing_impl(
         chew_cds_gate=chew_cds_gate,
     )
     return _type_all_samples(base_ctx, samples, on_result)
+
+
+def prepare_parallel_typing_context(
+    sample_paths: list[Path | SampleInput],
+    scheme_name: str,
+    backend: str,
+    *,
+    provider: str = "pubmlst",
+    scheme_type: str = "mlst",
+    cgmlst_mode: str = "fast",
+    cache_root: Path | None = None,
+    min_identity: float = 95.0,
+    min_coverage: float = 0.95,
+    min_depth: float = 10.0,
+    min_join_overlap: int = 10,
+    force_reindex: bool = False,
+    threads: int = 1,
+    count_same_copy: bool = False,
+    prefilter_enabled: bool = True,
+    prefilter_k: int = 31,
+    prefilter_top_n: int = 20,
+    prefilter_min_loci_fraction: float = 0.3,
+    cds_coordinates_out: Path | None = None,
+    call_policy: str = "default",
+    chew_cds_gate: bool = True,
+) -> tuple[TypingContext, list[SampleInput]]:
+    """Build and pre-warm a shared :class:`TypingContext` for parallel workers."""
+    import gmlst.core as core
+
+    base_ctx, samples = _setup_typing_config(
+        core,
+        sample_paths,
+        scheme_name,
+        backend,
+        provider=provider,
+        scheme_type=scheme_type,
+        cgmlst_mode=cgmlst_mode,
+        cache_root=cache_root,
+        min_identity=min_identity,
+        min_coverage=min_coverage,
+        min_depth=min_depth,
+        min_join_overlap=min_join_overlap,
+        force_reindex=force_reindex,
+        threads=threads,
+        count_same_copy=count_same_copy,
+        prefilter_enabled=prefilter_enabled,
+        prefilter_k=prefilter_k,
+        prefilter_top_n=prefilter_top_n,
+        prefilter_min_loci_fraction=prefilter_min_loci_fraction,
+        cds_coordinates_out=cds_coordinates_out,
+        call_policy=call_policy,
+        chew_cds_gate=chew_cds_gate,
+    )
+    load_profiles = getattr(base_ctx.scheme, "_load_profiles", None)
+    if callable(load_profiles):
+        load_profiles()
+    return base_ctx.evolve(force_reindex=False), samples
+
+
+def type_single_prepared_sample(
+    base_ctx: TypingContext,
+    sample: SampleInput,
+) -> STResult:
+    """Type one sample using a pre-warmed shared :class:`TypingContext`."""
+    st_result, _ = _type_single_sample(base_ctx.evolve(sample=sample))
+    return st_result
