@@ -1,465 +1,50 @@
-"""Two-stage clustered FASTA typing: representative mapping + xxh3_128 + fallback.
+"""Clustered FASTA typing orchestrator (Stage-0 CDS + Stage-1 reps + Stage-2 fallback).
 
-Stage 1 aligns clustered representative alleles against the sample assembly
-(with multi-hit secondary alignments enabled for minimap2 so paralogous copies
-are preserved), then projects each alignment onto exact genomic slice
-coordinates and verifies 100%-identical alleles via 128-bit ``xxh3_128``.
-
-Only loci with a single unambiguous exact genomic hit fast-path out of Stage 1;
-novel/closest, partial/split, missing (in MLST), and multi-copy loci fall back
-per-locus to Stage 2 alignment against their full ``<locus>.tfa`` files,
-guaranteeing lossless parity with full-database alignment.
+Coordinates:
+- Stage 0 (:mod:`gmlst.core.cluster_stage0`): Pyrodigal CDS ``xxh3_128`` fast path
+- Stage 1 (:mod:`gmlst.core.cluster_stage1`): byte-sliced representative alignment
+  and exact genomic-slice verification
+- Stage 2 (:mod:`gmlst.core.chunked_align`): byte-budgeted chunked full-``.tfa``
+  alignment for remaining novel/partial/multi-copy loci
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import tempfile
-import threading
-from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import xxhash
-
-from gmlst.aligners.base import AlignmentResult, AlleleMatch, split_allele_id
+from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.core.chunked_align import align_targeted_fastas_chunked
 from gmlst.core.cluster_index import ClusteredSchemeIndex
-from gmlst.fasta_io import iter_fasta_records
+from gmlst.core.cluster_stage0 import (
+    _CDS_PREFILTER_MIN_LOCI,
+)
+from gmlst.core.cluster_stage0 import (
+    length_to_loci as _length_to_loci,
+)
+from gmlst.core.cluster_stage0 import (
+    make_exact_match as _make_exact_match,
+)
+from gmlst.core.cluster_stage0 import (
+    resolve_cds_exact_matches as _resolve_cds_exact_matches,
+)
+from gmlst.core.cluster_stage0 import (
+    revcomp_iupac as _revcomp,
+)
+from gmlst.core.cluster_stage1 import (
+    load_or_build_rep_offsets as _load_or_build_rep_offsets,
+)
+from gmlst.core.cluster_stage1 import (
+    resolve_stage1_exact_matches,
+)
+from gmlst.core.cluster_stage1 import (
+    write_subset_representatives as _write_subset_representatives,
+)
 from gmlst.utils import temp_dir
 
 logger = logging.getLogger(__name__)
-
-_CDS_PREFILTER_MIN_LOCI = 50
-_OFFSET_LOCK = threading.Lock()
-_LENGTH_TO_LOCI_CACHE: dict[int, dict[int, tuple[str, ...]]] = {}
-_REP_OFFSETS_CACHE: dict[tuple[str, int, int], dict[str, tuple[int, int]]] = {}
-
-_COMPLEMENT = str.maketrans(
-    "ACGTRYKMSWBDHVNacgtrykmswbdhvn",
-    "TGCAYRMKSWVHDBNtgcayrmkswvhdbn",
-)
-
-
-def _revcomp(seq: str) -> str:
-    """Reverse-complement an IUPAC nucleotide string."""
-    return seq.translate(_COMPLEMENT)[::-1]
-
-
-def _make_exact_match(
-    *,
-    locus: str,
-    allele_id: str,
-    strand: str,
-    qlen: int,
-    backend: str,
-    seq_oriented: str,
-    contig: str,
-    contig_len: int | None,
-    slice_start: int,
-    slice_end: int,
-) -> AlleleMatch:
-    return AlleleMatch(
-        locus=locus,
-        allele_id=allele_id,
-        identity=100.0,
-        coverage=1.0,
-        strand=strand,
-        alignment_length=qlen,
-        score=100.0,
-        sequence=seq_oriented if backend == "blastn" else None,
-        copy_count=1,
-        query_contig=contig,
-        query_contig_length=contig_len,
-        query_start=(slice_start + 1) if backend == "blastn" else slice_start,
-        query_end=slice_end,
-        allele_length=qlen,
-        allele_start=0,
-        allele_end=qlen,
-    )
-
-
-def resolve_stage1_exact_matches(
-    *,
-    stage1_aln: AlignmentResult,
-    cluster_index: ClusteredSchemeIndex,
-    sample_path: Path,
-    loci: list[str],
-    backend: str,
-    scheme_type: str,
-    cgmlst_refine_missing_cap: int = 0,
-) -> tuple[dict[str, AlleleMatch], list[str]]:
-    """Resolve unambiguous exact allele matches from Stage 1 hits.
-
-    Returns ``(exact_matches, stage2_loci)`` where *exact_matches* maps each
-    cleanly resolved locus to its single exact :class:`AlleleMatch` and
-    *stage2_loci* lists the remaining loci requiring full ``<locus>.tfa``
-    alignment.
-    """
-    source_hits = stage1_aln.fragments if stage1_aln.fragments else stage1_aln.matches
-    by_locus: dict[str, list[AlleleMatch]] = defaultdict(list)
-    for frag in source_hits:
-        by_locus[frag.locus].append(frag)
-    hit_loci = set(by_locus)
-
-    contigs: dict[str, str] | None = None
-    exact_matches: dict[str, AlleleMatch] = {}
-    is_blastn = backend == "blastn"
-
-    for locus in loci:
-        locus_frags = by_locus.get(locus)
-        locus_table = cluster_index.locus_hashes.get(locus)
-        if not locus_frags or not locus_table:
-            continue
-
-        seen_slices: set[tuple[str, int, int, str]] = set()
-        matched_alleles: dict[str, AlleleMatch] = {}
-        matched_intervals: set[tuple[str, int, int]] = set()
-
-        def _record_hits(
-            hit_ids: tuple[str, ...],
-            contig: str,
-            contig_len: int | None,
-            s: int,
-            e: int,
-            strand: str,
-            qlen: int,
-            seq_oriented: str,
-            *,
-            _locus: str = locus,
-            _matched_alleles: dict[str, AlleleMatch] = matched_alleles,
-            _matched_intervals: set[tuple[str, int, int]] = matched_intervals,
-        ) -> None:
-            _matched_intervals.add((contig, s, e))
-            for aid in hit_ids:
-                if aid not in _matched_alleles:
-                    _matched_alleles[aid] = _make_exact_match(
-                        locus=_locus,
-                        allele_id=aid,
-                        strand=strand,
-                        qlen=qlen,
-                        backend=backend,
-                        seq_oriented=seq_oriented,
-                        contig=contig,
-                        contig_len=contig_len,
-                        slice_start=s,
-                        slice_end=e,
-                    )
-
-        for frag in locus_frags:
-            if (
-                frag.query_contig is None
-                or frag.query_start is None
-                or frag.query_end is None
-                or frag.allele_length is None
-                or frag.allele_start is None
-                or frag.allele_end is None
-                or frag.allele_length <= 0
-            ):
-                continue
-
-            contig = frag.query_contig
-            tstart = (frag.query_start - 1) if is_blastn else frag.query_start
-            tend = frag.query_end
-            qlen = frag.allele_length
-            qstart = frag.allele_start
-            qend = frag.allele_end
-            strand = frag.strand or "+"
-
-            if (
-                qstart == 0
-                and qend == qlen
-                and (tend - tstart) == qlen
-                and frag.sequence is not None
-                and len(frag.sequence) == qlen
-                and (not is_blastn or "-" not in frag.sequence)
-            ):
-                slice_key = (contig, tstart, tend, strand)
-                if slice_key not in seen_slices:
-                    seen_slices.add(slice_key)
-                    seq_oriented = frag.sequence.upper()
-                    hit_ids = locus_table.get(
-                        xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
-                    )
-                    if hit_ids is not None:
-                        _record_hits(
-                            hit_ids,
-                            contig,
-                            frag.query_contig_length,
-                            tstart,
-                            tend,
-                            strand,
-                            qlen,
-                            seq_oriented,
-                        )
-                continue
-
-            if contigs is None:
-                contigs = dict(iter_fasta_records(sample_path))
-            contig_seq = contigs.get(contig)
-            if contig_seq is None:
-                continue
-            contig_len = len(contig_seq)
-
-            if strand == "-":
-                e5 = tend + qstart
-                cand_5 = (e5 - qlen, e5)
-                s3 = tstart - (qlen - qend)
-                cand_3 = (s3, s3 + qlen)
-            else:
-                s5 = tstart - qstart
-                cand_5 = (s5, s5 + qlen)
-                e3 = tend + (qlen - qend)
-                cand_3 = (e3 - qlen, e3)
-
-            candidates = (cand_5,) if cand_3 == cand_5 else (cand_5, cand_3)
-            for s, e in candidates:
-                if s < 0 or e > contig_len:
-                    continue
-                slice_key = (contig, s, e, strand)
-                if slice_key in seen_slices:
-                    continue
-                seen_slices.add(slice_key)
-                raw = contig_seq[s:e]
-                seq_oriented = _revcomp(raw) if strand == "-" else raw
-                hit_ids = locus_table.get(
-                    xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
-                )
-                if hit_ids is not None:
-                    _record_hits(
-                        hit_ids,
-                        contig,
-                        contig_len,
-                        s,
-                        e,
-                        strand,
-                        qlen,
-                        seq_oriented,
-                    )
-
-        if len(matched_alleles) == 1 and len(matched_intervals) == 1:
-            exact_matches[locus] = next(iter(matched_alleles.values()))
-
-    if scheme_type != "cgmlst":
-        stage2_loci = [loc for loc in loci if loc not in exact_matches]
-    else:
-        hit_unresolved = [
-            loc for loc in loci if loc not in exact_matches and loc in hit_loci
-        ]
-        zero_hit = [
-            loc for loc in loci if loc not in exact_matches and loc not in hit_loci
-        ]
-        if cgmlst_refine_missing_cap > 0 and len(zero_hit) <= cgmlst_refine_missing_cap:
-            stage2_loci = [loc for loc in loci if loc not in exact_matches]
-        else:
-            stage2_loci = hit_unresolved
-
-    return exact_matches, stage2_loci
-
-
-def _length_to_loci(cluster_index: ClusteredSchemeIndex) -> dict[int, tuple[str, ...]]:
-    """Invert ``cluster_index.locus_lengths`` into ``length -> (locus, ...)``."""
-    key = id(cluster_index)
-    cached = _LENGTH_TO_LOCI_CACHE.get(key)
-    if cached is not None:
-        return cached
-    buckets: dict[int, list[str]] = defaultdict(list)
-    for locus, lengths in cluster_index.locus_lengths.items():
-        for length in lengths:
-            buckets[length].append(locus)
-    result = {length: tuple(loci_list) for length, loci_list in buckets.items()}
-    if len(_LENGTH_TO_LOCI_CACHE) >= 8:
-        _LENGTH_TO_LOCI_CACHE.clear()
-    _LENGTH_TO_LOCI_CACHE[key] = result
-    return result
-
-
-def _load_or_build_rep_offsets(reps_fasta: Path) -> dict[str, tuple[int, int]]:
-    """Return contiguous byte ``(start, end)`` spans per locus in *reps_fasta*."""
-    resolved = reps_fasta.resolve()
-    st = resolved.stat()
-    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
-    cached = _REP_OFFSETS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    offsets_file = resolved.parent / "reps_offsets.json"
-    with _OFFSET_LOCK:
-        cached = _REP_OFFSETS_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        if offsets_file.is_file():
-            try:
-                payload = json.loads(offsets_file.read_text(encoding="utf-8"))
-                if (
-                    payload.get("size") == st.st_size
-                    and payload.get("mtime_ns") == st.st_mtime_ns
-                ):
-                    loaded = {
-                        str(loc): (int(span[0]), int(span[1]))
-                        for loc, span in payload["offsets"].items()
-                    }
-                    _REP_OFFSETS_CACHE[cache_key] = loaded
-                    return loaded
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-
-        # Scan reps_fasta once (records are grouped contiguously per locus)
-        offsets: dict[str, tuple[int, int]] = {}
-        cur_locus: str | None = None
-        cur_start = 0
-        pos = 0
-        with resolved.open("rb") as fh:
-            for raw_line in fh:
-                line_len = len(raw_line)
-                if raw_line.startswith(b">"):
-                    header = raw_line[1:].split(None, 1)[0].decode("utf-8", "replace")
-                    locus, _ = split_allele_id(header)
-                    if locus != cur_locus:
-                        if cur_locus is not None:
-                            prev = offsets.get(cur_locus)
-                            if prev is None:
-                                offsets[cur_locus] = (cur_start, pos)
-                            else:
-                                # Non-contiguous locus -> disable byte slicing safely
-                                offsets[cur_locus] = (-1, -1)
-                        cur_locus = locus
-                        cur_start = pos
-                pos += line_len
-        if cur_locus is not None:
-            prev = offsets.get(cur_locus)
-            if prev is None:
-                offsets[cur_locus] = (cur_start, pos)
-            else:
-                offsets[cur_locus] = (-1, -1)
-
-        if any(span == (-1, -1) for span in offsets.values()):
-            offsets = {}
-        else:
-            try:
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=".reps_offsets_", suffix=".json", dir=resolved.parent
-                )
-                tmp_path = Path(tmp_name)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(
-                            {
-                                "size": st.st_size,
-                                "mtime_ns": st.st_mtime_ns,
-                                "offsets": offsets,
-                            },
-                            fh,
-                        )
-                    os.replace(tmp_path, offsets_file)
-                except BaseException:
-                    tmp_path.unlink(missing_ok=True)
-                    raise
-            except OSError:
-                pass  # Read-only index dir; keep offsets in memory
-
-        if len(_REP_OFFSETS_CACHE) >= 8:
-            _REP_OFFSETS_CACHE.clear()
-        _REP_OFFSETS_CACHE[cache_key] = offsets
-        return offsets
-
-
-def _write_subset_representatives(
-    reps_fasta: Path,
-    offsets: dict[str, tuple[int, int]],
-    loci: list[str],
-    out_path: Path,
-) -> int:
-    """Copy contiguous byte ranges for *loci* from *reps_fasta* to *out_path*."""
-    written = 0
-    with reps_fasta.open("rb") as src, out_path.open("wb") as dst:
-        for loc in loci:
-            span = offsets.get(loc)
-            if span is None:
-                continue
-            start, end = span
-            if end <= start:
-                continue
-            src.seek(start)
-            dst.write(src.read(end - start))
-            written += 1
-    return written
-
-
-def _resolve_cds_exact_matches(
-    *,
-    ctx: Any,
-    sample_path: Path,
-    cluster_index: ClusteredSchemeIndex,
-    loci: list[str],
-    backend: str,
-) -> dict[str, AlleleMatch]:
-    """Stage-0 Pyrodigal CDS exact-hash fast path using ``cluster_index`` xxh3_128."""
-    core_mod = getattr(ctx, "core", None)
-    if core_mod is None:
-        return {}
-    eh_flag = core_mod._exact_hash_prefilter_flag()
-    if eh_flag is False:
-        return {}
-    if getattr(ctx, "count_same_copy", False):
-        return {}
-
-    try:
-        genes = core_mod._predict_cds_genes(
-            sample_path,
-            cds_prediction_mode=getattr(ctx, "cds_prediction_mode", "single"),
-            cds_training_file=getattr(ctx, "cds_training_file", None),
-            cds_closed_ends=getattr(ctx, "cds_closed_ends", False),
-        )
-    except Exception as exc:  # noqa: BLE001  # fall back cleanly to Stage 1 alignment
-        logger.debug(
-            "Clustered Stage-0 CDS prediction skipped for %s: %s", sample_path, exc
-        )
-        return {}
-
-    if not genes:
-        return {}
-
-    len_to_loci = _length_to_loci(cluster_index)
-    loci_set = set(loci)
-    hits_by_locus: dict[str, list[tuple[Any, tuple[str, ...], str]]] = defaultdict(list)
-
-    for gene in genes:
-        seq = gene.sequence.upper()
-        cand_loci = len_to_loci.get(len(seq))
-        if not cand_loci:
-            continue
-        digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
-        for loc in cand_loci:
-            if loc not in loci_set:
-                continue
-            hit_ids = cluster_index.locus_hashes.get(loc, {}).get(digest)
-            if hit_ids:
-                hits_by_locus[loc].append((gene, hit_ids, seq))
-
-    exact_matches: dict[str, AlleleMatch] = {}
-    for loc, entries in hits_by_locus.items():
-        if len(entries) != 1:
-            continue
-        gene, hit_ids, seq = entries[0]
-        if len(hit_ids) != 1:
-            continue
-        exact_matches[loc] = _make_exact_match(
-            locus=loc,
-            allele_id=hit_ids[0],
-            strand=gene.strand or "+",
-            qlen=len(seq),
-            backend=backend,
-            seq_oriented=seq,
-            contig=gene.contig_id or "",
-            contig_len=None,
-            slice_start=gene.start if gene.start is not None else 0,
-            slice_end=gene.end if gene.end is not None else len(seq),
-        )
-    return exact_matches
 
 
 def run_clustered_alignment_phase_impl(
@@ -651,3 +236,15 @@ def run_clustered_alignment_phase_impl(
             fragments=stage2_aln.fragments,
         ),
     )
+
+
+__all__ = [
+    "_length_to_loci",
+    "_load_or_build_rep_offsets",
+    "_make_exact_match",
+    "_resolve_cds_exact_matches",
+    "_revcomp",
+    "_write_subset_representatives",
+    "resolve_stage1_exact_matches",
+    "run_clustered_alignment_phase_impl",
+]
