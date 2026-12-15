@@ -298,6 +298,52 @@ def test_typing_cgmlst_default_backend_is_minimap2(monkeypatch, tmp_path: Path) 
     assert captured["backend"] == "minimap2"
 
 
+def test_typing_mlst_default_backends_for_fasta_and_fastq(
+    monkeypatch, tmp_path: Path
+) -> None:
+    fna = tmp_path / "sample.fna"
+    fna.write_text(">s\nATGC\n")
+    fq = tmp_path / "sample_R1.fastq"
+    fq.write_text("@r1\nATGC\n+\nIIII\n")
+
+    captured: dict[str, object] = {}
+
+    def fake_run_mlst_like_typing(**kwargs):
+        captured.clear()
+        captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "gmlst.commands.typing._run_mlst_like_typing",
+        fake_run_mlst_like_typing,
+    )
+
+    runner = CliRunner()
+    # FASTA defaults to minimap2
+    res_fa = runner.invoke(main, ["typing", "mlst", "-s", "saureus_1", str(fna)])
+    assert res_fa.exit_code == 0, res_fa.output
+    assert captured["backend"] == "minimap2"
+
+    # FASTQ defaults to kma
+    res_fq = runner.invoke(main, ["typing", "mlst", "-s", "saureus_1", str(fq)])
+    assert res_fq.exit_code == 0, res_fq.output
+    assert captured["backend"] == "kma"
+
+    # FASTQ explicit minimap2 is preserved
+    res_fq_mm2 = runner.invoke(
+        main, ["typing", "mlst", "-s", "saureus_1", "-b", "minimap2", str(fq)]
+    )
+    assert res_fq_mm2.exit_code == 0, res_fq_mm2.output
+    assert captured["backend"] == "minimap2"
+
+    # FASTA supports blastn and nucmer explicitly
+    for explicit in ("blastn", "nucmer"):
+        res_exp = runner.invoke(
+            main, ["typing", "mlst", "-s", "saureus_1", "-b", explicit, str(fna)]
+        )
+        assert res_exp.exit_code == 0, res_exp.output
+        assert captured["backend"] == explicit
+
+
 def test_typing_cgmlst_max_workers_option_forwarded(
     monkeypatch, tmp_path: Path
 ) -> None:

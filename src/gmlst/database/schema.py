@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import os
+import sqlite3
+import tempfile
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +18,10 @@ from gmlst.utils import open_text
 
 ProfileRows = tuple[tuple[int, dict[str, str]], ...]
 ProfileTable = dict[tuple[str, ...], int]
+
+_MAX_IN_MEMORY_PROFILE_BYTES = 32 * 1024 * 1024  # 32 MB -> on-disk SQLite hash index
+_PROFILE_HASH_BYTES = 16
+_PROFILE_DB_LOCK = threading.Lock()
 
 # Shared per-process: results are immutable after build and never mutated.
 _PROFILE_ROWS_MEMO: OrderedDict[tuple, ProfileRows] = OrderedDict()
@@ -73,6 +82,7 @@ class Scheme:
     # Lazy-loaded caches
     _alleles: dict[str, list[Allele]] = field(default_factory=dict, repr=False)
     _profiles: dict[tuple[str, ...], int] = field(default_factory=dict, repr=False)
+    _profile_db_path: Path | None = field(default=None, repr=False)
     _profiles_loaded: bool = field(default=False, repr=False)
 
     # ------------------------------------------------------------------
@@ -112,7 +122,13 @@ class Scheme:
     def _load_profiles(self) -> None:
         if self._profiles_loaded:
             return
-        if self.profile_file is None:
+        if self.profile_file is None or not self.profile_file.exists():
+            self._profiles_loaded = True
+            return
+        if self.profile_file.stat().st_size > _MAX_IN_MEMORY_PROFILE_BYTES:
+            self._profile_db_path = _ensure_profile_hash_db(
+                self.profile_file, tuple(self.loci)
+            )
             self._profiles_loaded = True
             return
         self._profiles = _load_profile_table(self.profile_file, tuple(self.loci))
@@ -127,6 +143,11 @@ class Scheme:
             Mapping from locus name to called allele ID string.
         """
         self._load_profiles()
+        if self._profile_db_path is not None:
+            values = [allele_ids.get(loc, "-") for loc in self.loci]
+            if any(v in ("", "-") for v in values):
+                return None
+            return _query_profile_hash_db(self._profile_db_path, _profile_hash(values))
         key = tuple(allele_ids.get(loc, "-") for loc in self.loci)
         return self._profiles.get(key)
 
@@ -175,6 +196,145 @@ def _load_profile_table(path: Path, loci: tuple[str, ...]) -> ProfileTable:
 
     key = (*_file_stat_key(path), loci)
     return memoized(_PROFILE_TABLE_MEMO, key, build)
+
+
+def _profile_hash(values: list[str]) -> bytes:
+    payload = "\t".join(values).encode("utf-8")
+    return hashlib.blake2b(payload, digest_size=_PROFILE_HASH_BYTES).digest()
+
+
+def _loci_signature(loci: tuple[str, ...]) -> str:
+    return hashlib.blake2b("\t".join(loci).encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _profile_db_is_fresh(
+    db_path: Path, *, size: int, mtime_ns: int, loci_sig: str
+) -> bool:
+    if not db_path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = dict(conn.execute("SELECT key, val FROM meta").fetchall())
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return (
+        rows.get("size") == str(size)
+        and rows.get("mtime_ns") == str(mtime_ns)
+        and rows.get("loci_sig") == loci_sig
+    )
+
+
+def _ensure_profile_hash_db(path: Path, loci: tuple[str, ...]) -> Path:
+    """Build or reuse an on-disk SQLite exact-hash ST index for large profile TSVs."""
+    resolved = path.resolve()
+    st_info = resolved.stat()
+    loci_sig = _loci_signature(loci)
+    pre_dir = resolved.parent / "pre_computed"
+    db_path = pre_dir / f"{resolved.stem}_profile_hashes.sqlite"
+
+    if _profile_db_is_fresh(
+        db_path, size=st_info.st_size, mtime_ns=st_info.st_mtime_ns, loci_sig=loci_sig
+    ):
+        return db_path
+
+    with _PROFILE_DB_LOCK:
+        if _profile_db_is_fresh(
+            db_path,
+            size=st_info.st_size,
+            mtime_ns=st_info.st_mtime_ns,
+            loci_sig=loci_sig,
+        ):
+            return db_path
+        pre_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".profile_hashes_", suffix=".sqlite", dir=pre_dir
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("PRAGMA synchronous = OFF")
+                conn.execute("PRAGMA journal_mode = OFF")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, val TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE st_profiles ("
+                    "h BLOB PRIMARY KEY, "
+                    "st INTEGER NOT NULL"
+                    ") WITHOUT ROWID"
+                )
+                with open_text(resolved) as fh:
+                    header_line = fh.readline()
+                    if header_line:
+                        cols = header_line.rstrip("\r\n").split("\t")
+                        col_idx = {name: idx for idx, name in enumerate(cols)}
+                        st_idx = col_idx.get("ST")
+                        if st_idx is None:
+                            st_idx = col_idx.get("st")
+                        locus_indices = [col_idx.get(loc) for loc in loci]
+                        if st_idx is not None and all(
+                            i is not None for i in locus_indices
+                        ):
+                            valid_indices = [i for i in locus_indices if i is not None]
+                            max_idx = max(st_idx, max(valid_indices))
+                            batch: list[tuple[bytes, int]] = []
+                            for raw_line in fh:
+                                parts = raw_line.rstrip("\r\n").split("\t")
+                                if len(parts) <= max_idx:
+                                    continue
+                                try:
+                                    st_val = int(parts[st_idx])
+                                except ValueError:
+                                    continue
+                                vals = [parts[i] for i in valid_indices]
+                                if any(v == "" for v in vals):
+                                    continue
+                                batch.append((_profile_hash(vals), st_val))
+                                if len(batch) >= 20_000:
+                                    conn.executemany(
+                                        "INSERT OR IGNORE INTO st_profiles "
+                                        "VALUES (?, ?)",
+                                        batch,
+                                    )
+                                    batch.clear()
+                            if batch:
+                                conn.executemany(
+                                    "INSERT OR IGNORE INTO st_profiles VALUES (?, ?)",
+                                    batch,
+                                )
+                conn.executemany(
+                    "INSERT INTO meta VALUES (?, ?)",
+                    [
+                        ("size", str(st_info.st_size)),
+                        ("mtime_ns", str(st_info.st_mtime_ns)),
+                        ("loci_sig", loci_sig),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            os.replace(tmp_path, db_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    return db_path
+
+
+def _query_profile_hash_db(db_path: Path, digest: bytes) -> int | None:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT st FROM st_profiles WHERE h = ?", (digest,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row[0]) if row is not None else None
 
 
 # ---------------------------------------------------------------------------

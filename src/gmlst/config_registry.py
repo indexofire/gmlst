@@ -239,6 +239,12 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "8",
         "cgMLST",
     ),
+    ConfigEntry(
+        "GMLST_KMA_ALLOW_LARGE_INDEX",
+        "Bypass host RAM pre-flight guard before kma index (1/0)",
+        "0",
+        "cgMLST",
+    ),
 ]
 
 REGISTRY_BY_NAME: dict[str, ConfigEntry] = {e.name: e for e in CONFIG_REGISTRY}

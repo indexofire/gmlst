@@ -352,12 +352,20 @@ def _gseek_minimap2(
     *,
     threads: int = 1,
 ) -> AlignmentResult:
-    if isinstance(sample, tuple):
-        raise ValueError("Minimap2Aligner does not support paired input")
-    if input_type != "fasta":
-        raise ValueError(
-            "Minimap2Aligner does not support FASTQ input. Use kma backend."
+    if input_type == "fastq":
+        from gmlst.aligners._minimap2_fastq import align_fastq_minimap2
+
+        resolved = _resolver().resolve("minimap2")
+        mm2_bin = str(resolved) if resolved is not None else "minimap2"
+        return align_fastq_minimap2(
+            sample,
+            index_path,
+            loci,
+            threads=threads,
+            minimap2_bin=mm2_bin,
         )
+    if isinstance(sample, tuple):
+        raise ValueError("Minimap2Aligner does not support paired FASTA input")
     from gmlst.aligners.minimap2 import (
         _FASTA_PRESET,
         _FASTA_SPEED_PROFILES,
@@ -609,6 +617,7 @@ def _gseek_kma(
 
             from gmlst._gseek_adapters import fast_kma_adapter, run_adapter_plan
             from gmlst._gseek_parsers import parse_kma_res_fast
+            from gmlst.aligners._kma_consensus import refine_kma_matches
 
             query_paths = sample if isinstance(sample, tuple) else (sample,)
             query_kind = InputKind.FASTA if input_type == "fasta" else InputKind.FASTQ
@@ -623,6 +632,13 @@ def _gseek_kma(
             )
             with run_adapter_plan(fast_kma_adapter(), request, _resolver()) as res_path:
                 matches = parse_kma_res_fast(res_path, loci, input_type)
+                matches = refine_kma_matches(
+                    matches,
+                    res_path=res_path,
+                    alleles_fasta=index_path / "alleles.fasta",
+                    loci=loci,
+                    input_type=input_type,
+                )
             called = {match.locus for match in matches}
             return AlignmentResult(
                 sample_id=SampleInput.from_path(sample_path).sample_id,

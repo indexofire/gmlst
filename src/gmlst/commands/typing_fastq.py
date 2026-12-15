@@ -141,7 +141,7 @@ def maybe_subsample_fastq(
         per_file_reads = max(target_reads // len(paths), 1)
         new_paths: list[Path] = []
         for i, p in enumerate(paths):
-            out = tmp / f"sub_{i}.fastq.gz"
+            out = tmp / f"sub_{i}.fastq"
             _subsample_fastq_file(p, out, per_file_reads)
             new_paths.append(out)
 
@@ -163,13 +163,19 @@ def maybe_subsample_fastq(
 def _subsample_fastq_file(
     input_path: Path, output_path: Path, target_reads: int
 ) -> None:
+    """Truncate *input_path* to the first *target_reads* records as plain FASTQ.
+
+    Writing uncompressed temporary FASTQ avoids Python's slow gzip compression
+    (which previously added ~500s on high-depth Illumina runs) and lets KMA
+    and minimap2 stream the truncated reads directly without re-decompression.
+    """
     import gzip as _gzip
+    from itertools import islice
 
     opener = _gzip.open if input_path.suffix == ".gz" else open
     lines_needed = target_reads * 4
-    with opener(input_path, "rb") as fin, _gzip.open(output_path, "wb") as fout:
-        for _ in range(lines_needed):
-            line = fin.readline()
-            if not line:
-                break
-            fout.write(line)
+    with (
+        opener(input_path, "rb") as fin,
+        output_path.open("wb", buffering=1 << 20) as fout,
+    ):
+        fout.writelines(islice(fin, lines_needed))

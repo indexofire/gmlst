@@ -18,16 +18,79 @@ percentages and are normalised; read depth is kept only for FASTQ input.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Literal
 
+from gmlst.aligners._kma_consensus import refine_kma_matches
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.fasta_io import merge_fasta_files
 from gmlst.readers.sample import SampleInput
 from gmlst.utils import temp_dir
+
+# Empirically, ``kma index`` dense 16-mer hash tables consume ~5.5x-6x the raw
+# uncompressed allele FASTA bytes (e.g. 1.5 GB -> 9.4 GB; 13.4 GB -> >55 GB).
+_KMA_INDEX_RAM_MULTIPLIER = 5.5
+_KMA_MIN_GUARD_INPUT_BYTES = 512 * 1024 * 1024  # Only guard >= 512 MiB schemes
+_KMA_HOST_RAM_SAFETY_FRACTION = 0.80
+
+
+def _host_available_ram_bytes() -> int | None:
+    """Return host available (or total) RAM in bytes, or ``None`` if unknown."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        vals: dict[str, int] = {}
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    vals[parts[0][:-1]] = int(parts[1]) * 1024
+            avail = vals.get("MemAvailable") or vals.get("MemTotal")
+            if avail and avail > 0:
+                return avail
+        except (OSError, ValueError):
+            pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return int(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _check_kma_index_memory_guard(allele_fastas: list[Path]) -> None:
+    """Fail fast before ``kma index`` when estimated RAM exceeds host capacity."""
+    if os.environ.get("GMLST_KMA_ALLOW_LARGE_INDEX", "").strip() == "1":
+        return
+    raw_bytes = 0
+    for path in allele_fastas:
+        try:
+            size = path.stat().st_size
+            # Gzipped FASTAs expand roughly 3.5x on disk/merge
+            raw_bytes += int(size * 3.5) if path.name.endswith(".gz") else size
+        except OSError:
+            continue
+    if raw_bytes < _KMA_MIN_GUARD_INPUT_BYTES:
+        return
+    host_ram = _host_available_ram_bytes()
+    if host_ram is None:
+        return
+    estimated = raw_bytes * _KMA_INDEX_RAM_MULTIPLIER
+    safe_budget = host_ram * _KMA_HOST_RAM_SAFETY_FRACTION
+    if estimated > safe_budget:
+        gb = 1024.0**3
+        raise MemoryError(
+            f"kma index on {raw_bytes / gb:.1f} GB allele FASTA requires "
+            f"~{estimated / gb:.1f} GB RAM, exceeding safe host budget "
+            f"({safe_budget / gb:.1f} GB of {host_ram / gb:.1f} GB available). "
+            "Use '--backend minimap2' (low-RAM clustered/SQLite index) or set "
+            "GMLST_KMA_ALLOW_LARGE_INDEX=1 to override."
+        )
 
 
 class KmaAligner:
@@ -66,6 +129,7 @@ class KmaAligner:
             The index **directory** (the database prefix used by
             :meth:`align` is ``index_dir / "kma_db"``).
         """
+        _check_kma_index_memory_guard(allele_fastas)
         index_dir.mkdir(parents=True, exist_ok=True)
         merged = merge_fasta_files(allele_fastas, index_dir / "alleles.fasta")
         db_prefix = index_dir / "kma_db"
@@ -111,6 +175,8 @@ class KmaAligner:
                 "kma",
                 "-o",
                 str(out_prefix),
+                "-tmp",
+                f"{tmp_dir}/",
                 "-t_db",
                 str(db_prefix),
                 "-t",
@@ -130,6 +196,13 @@ class KmaAligner:
 
             res_file = out_prefix.with_suffix(".res")
             matches = _parse_kma_res(res_file, loci, input_type)
+            matches = refine_kma_matches(
+                matches,
+                res_path=res_file,
+                alleles_fasta=index_path / "alleles.fasta",
+                loci=loci,
+                input_type=input_type,
+            )
 
         runtime = time.perf_counter() - t0
         called_loci = {m.locus for m in matches}
@@ -169,8 +242,18 @@ def _parse_kma_res(
             if locus not in loci_set:
                 continue
 
-            identity = float(cols[header.get("Template_Identity", 4)])
-            coverage = float(cols[header.get("Template_Coverage", 5)]) / 100.0
+            template_id = float(cols[header.get("Template_Identity", 4)])
+            template_cov = float(cols[header.get("Template_Coverage", 5)])
+            q_id_idx = header.get("Query_Identity")
+            q_cov_idx = header.get("Query_Coverage")
+            if q_id_idx is not None and q_id_idx < len(cols):
+                identity = min(template_id, float(cols[q_id_idx]))
+            else:
+                identity = template_id
+            if q_cov_idx is not None and q_cov_idx < len(cols):
+                coverage = min(template_cov, float(cols[q_cov_idx])) / 100.0
+            else:
+                coverage = template_cov / 100.0
             score = float(cols[header.get("Score", 1)])
             raw_depth = float(cols[header.get("Depth", 8)])
             depth = raw_depth if input_type == "fastq" else None

@@ -12,13 +12,18 @@ from __future__ import annotations
 import logging
 import struct
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import xxhash
 
 from gmlst.aligners.base import split_allele_id
+from gmlst.core.cluster_hash_store import (
+    _BINARY_MAGIC_V2,
+    open_exact_hashes_v2,
+    write_exact_hashes_v2,
+)
 from gmlst.fasta_io import count_fasta_records, iter_fasta_records
 from gmlst.metadata_io import read_json_metadata, write_json_metadata
 from gmlst.scheme_load_cache import memo_store, register_memo
@@ -37,7 +42,7 @@ class ClusteredSchemeIndex:
     """In-memory view of a persisted clustered representative & hash index."""
 
     index_dir: Path
-    locus_hashes: dict[str, dict[bytes, tuple[str, ...]]]
+    locus_hashes: Mapping[str, Mapping[bytes, tuple[str, ...]]]
     locus_lengths: dict[str, tuple[int, ...]]
     total_alleles: int
     representative_alleles: int
@@ -151,7 +156,7 @@ def _write_exact_hashes_bin(
     path.write_bytes(b"".join(chunks))
 
 
-def _read_exact_hashes_bin(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
+def _read_exact_hashes_v1(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
     buf = path.read_bytes()
     mv = memoryview(buf)
     magic_len = len(_BINARY_MAGIC)
@@ -213,6 +218,49 @@ def _read_exact_hashes_bin(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
     )
 
 
+def _open_v2_index(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
+    store, locus_lengths, total_alleles, rep_alleles = open_exact_hashes_v2(path)
+    return ClusteredSchemeIndex(
+        index_dir=index_dir,
+        locus_hashes=store,
+        locus_lengths=locus_lengths,
+        total_alleles=total_alleles,
+        representative_alleles=rep_alleles,
+    )
+
+
+def _read_exact_hashes_bin(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
+    with path.open("rb") as fh:
+        magic = fh.read(len(_BINARY_MAGIC_V2))
+    if magic == _BINARY_MAGIC_V2:
+        return _open_v2_index(path, index_dir)
+    if magic != _BINARY_MAGIC:
+        raise ValueError(f"Invalid clustered hash index magic in {path}")
+
+    # Legacy V1 index: prefer or auto-build a read-only mmap V2 sidecar
+    v2_sidecar = path.parent / "exact_hashes.v2.bin"
+    try:
+        src_mtime = path.stat().st_mtime_ns
+        if v2_sidecar.is_file() and v2_sidecar.stat().st_mtime_ns >= src_mtime:
+            return _open_v2_index(v2_sidecar, index_dir)
+    except (OSError, ValueError, struct.error):
+        pass
+
+    v1_index = _read_exact_hashes_v1(path, index_dir)
+    try:
+        write_exact_hashes_v2(
+            v2_sidecar,
+            v1_index.locus_hashes,
+            v1_index.locus_lengths,
+            v1_index.total_alleles,
+            v1_index.representative_alleles,
+        )
+        return _open_v2_index(v2_sidecar, index_dir)
+    except (OSError, ValueError):
+        # Read-only cache directory: fall back to the loaded V1 dict
+        return v1_index
+
+
 def _build_and_persist_cluster_index(
     *,
     allele_files: dict[str, Path],
@@ -267,7 +315,7 @@ def _build_and_persist_cluster_index(
                 rep_lines.append(f">{locus}_{rep_id}\n{rep_seq}\n")
 
     reps_fasta.write_text("".join(rep_lines), encoding="utf-8")
-    _write_exact_hashes_bin(
+    write_exact_hashes_v2(
         hashes_bin,
         locus_hashes,
         locus_lengths,
@@ -284,13 +332,7 @@ def _build_and_persist_cluster_index(
             "representative_alleles": representative_alleles,
         },
     )
-    return ClusteredSchemeIndex(
-        index_dir=index_dir,
-        locus_hashes=locus_hashes,
-        locus_lengths=locus_lengths,
-        total_alleles=total_alleles,
-        representative_alleles=representative_alleles,
-    )
+    return _open_v2_index(hashes_bin, index_dir)
 
 
 def load_or_build_cluster_index_impl(

@@ -220,7 +220,7 @@ def test_cgmlst_mode_preserves_resolved_wgmlst_for_runtime(
     assert captured["scheme_type"] == "wgmlst"
 
 
-def test_cgmlst_fastq_auto_switches_minimap2_to_kma(
+def test_cgmlst_fastq_defaults_to_kma_and_honors_explicit_minimap2(
     monkeypatch, tmp_path: Path
 ) -> None:
     sample = tmp_path / "sample_R1.fastq"
@@ -251,11 +251,12 @@ def test_cgmlst_fastq_auto_switches_minimap2_to_kma(
     monkeypatch.setattr(typing_cmd, "DatabaseCache", DummyCache)
     monkeypatch.setattr(typing_cmd, "run_typing", fake_run_typing)
 
+    # Omitted backend on FASTQ defaults to kma
     typing_cmd._run_mlst_like_typing(
         mode="cgmlst",
         samples=(sample,),
         scheme="vparahaemolyticus_3",
-        backend="minimap2",
+        backend=None,
         min_id=95.0,
         min_cov=0.95,
         min_depth=10.0,
@@ -276,6 +277,56 @@ def test_cgmlst_fastq_auto_switches_minimap2_to_kma(
     assert captured["backend"] == "kma"
     assert captured["cgmlst_mode"] == "fast"
     assert captured["threads"] >= 1
+
+    # Assembly-only blastn on FASTQ auto-switches to kma
+    captured.clear()
+    typing_cmd._run_mlst_like_typing(
+        mode="cgmlst",
+        samples=(sample,),
+        scheme="vparahaemolyticus_3",
+        backend="blastn",
+        min_id=95.0,
+        min_cov=0.95,
+        min_depth=10.0,
+        fmt="tsv",
+        output=None,
+        cache_dir=None,
+        force_reindex=False,
+        no_header=False,
+        threads=1,
+        count_same_copy=False,
+        provider=None,
+        novel_allele=False,
+        novel_profile=False,
+        output_dir=None,
+        cgmlst_mode="fast",
+    )
+    assert captured["backend"] == "kma"
+
+    # Explicit minimap2 on FASTQ is honored
+    captured.clear()
+    typing_cmd._run_mlst_like_typing(
+        mode="cgmlst",
+        samples=(sample,),
+        scheme="vparahaemolyticus_3",
+        backend="minimap2",
+        min_id=95.0,
+        min_cov=0.95,
+        min_depth=10.0,
+        fmt="tsv",
+        output=None,
+        cache_dir=None,
+        force_reindex=False,
+        no_header=False,
+        threads=1,
+        count_same_copy=False,
+        provider=None,
+        novel_allele=False,
+        novel_profile=False,
+        output_dir=None,
+        cgmlst_mode="fast",
+    )
+    assert captured["backend"] == "minimap2"
 
 
 def test_fastq_kma_auto_threads_uses_env_and_cpu(monkeypatch) -> None:

@@ -94,6 +94,13 @@ def _validate_guess_flags(
         raise click.UsageError("--guess cannot be combined with novel flags.")
 
 
+def _resolve_default_backend(backend: str | None, samples: tuple[Path, ...]) -> str:
+    """Resolve omitted ``--backend``: ``kma`` for FASTQ, ``minimap2`` for FASTA."""
+    if backend is not None:
+        return backend
+    return "kma" if contains_fastq_samples(list(samples)) else "minimap2"
+
+
 @cmd_typing.command("mlst", context_settings=HELP_SETTINGS, no_args_is_help=True)
 @click.argument(
     "samples",
@@ -123,7 +130,7 @@ def _validate_guess_flags(
         "prompt. Incompatible with -s/-n and the novel flags."
     ),
 )
-@backend_option("blastn")
+@backend_option(None)
 @typing_threshold_options
 @typing_output_options
 @typing_parallel_options
@@ -155,7 +162,7 @@ def cmd_typing_mlst(
     scheme: str | None,
     organism: str | None,
     guess: bool,
-    backend: str,
+    backend: str | None,
     min_id: float,
     min_cov: float,
     min_depth: float,
@@ -213,11 +220,12 @@ def cmd_typing_mlst(
             samples=samples_fasta,
             cache_dir=cache_dir,
         )
+        effective_backend = _resolve_default_backend(backend, samples_fasta)
         _run_mlst_like_typing(
             mode="mlst",
             samples=samples_fasta,
             scheme=scheme,
-            backend=backend,
+            backend=effective_backend,
             min_id=min_id,
             min_cov=min_cov,
             min_depth=min_depth,
@@ -270,7 +278,7 @@ def cmd_typing_mlst(
         "prompt. Incompatible with -s/-n and the novel flags."
     ),
 )
-@backend_option("minimap2")
+@backend_option(None)
 @click.option(
     "--cgmlst-mode",
     type=click.Choice(
@@ -354,7 +362,7 @@ def cmd_typing_cgmlst(
     scheme: str | None,
     organism: str | None,
     guess: bool,
-    backend: str,
+    backend: str | None,
     cgmlst_mode: str,
     min_id: float,
     min_cov: float,
@@ -420,11 +428,12 @@ def cmd_typing_cgmlst(
             samples=samples_fasta,
             cache_dir=cache_dir,
         )
+        effective_backend = _resolve_default_backend(backend, samples_fasta)
         _run_mlst_like_typing(
             mode="cgmlst",
             samples=samples_fasta,
             scheme=scheme,
-            backend=backend,
+            backend=effective_backend,
             cgmlst_mode=cgmlst_mode,
             min_id=min_id,
             min_cov=min_cov,
@@ -562,7 +571,7 @@ def _run_mlst_like_typing(
     cgmlst_mode: str = "fast",
     samples: tuple[Path, ...],
     scheme: str,
-    backend: str,
+    backend: str | None,
     min_id: float,
     min_cov: float,
     min_depth: float,

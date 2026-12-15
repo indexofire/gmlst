@@ -527,3 +527,217 @@ def test_clustered_short_201bp_paralog_rescued_by_min_dp_score(
     call = res.locus_calls["shortLoc"]
     assert call.multiple_hits is True
     assert sorted(call.allele_ids) == ["1", "4"]
+
+
+def test_cluster_rep_offsets_and_subset_slicing(tmp_path: Path) -> None:
+    from gmlst.core.cluster_typing import (
+        _load_or_build_rep_offsets,
+        _write_subset_representatives,
+    )
+
+    reps_fa = tmp_path / "alleles.fasta"
+    reps_fa.write_text(
+        ">locA_1\nAAAA\n>locA_2\nAAAT\n>locB_1\nCCCC\n>locC_1\nGGGG\n",
+        encoding="utf-8",
+    )
+    offsets = _load_or_build_rep_offsets(reps_fa)
+    assert set(offsets) == {"locA", "locB", "locC"}
+    assert (tmp_path / "reps_offsets.json").is_file()
+
+    sub_fa = tmp_path / "sub.fasta"
+    n_written = _write_subset_representatives(
+        reps_fa, offsets, ["locA", "locC"], sub_fa
+    )
+    assert n_written == 2
+    assert sub_fa.read_text(encoding="utf-8") == (
+        ">locA_1\nAAAA\n>locA_2\nAAAT\n>locC_1\nGGGG\n"
+    )
+
+
+def test_cluster_stage0_cds_exact_hash_skips_multicopy_loci(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    import xxhash
+
+    from gmlst.core.cluster_index import ClusteredSchemeIndex
+    from gmlst.core.cluster_typing import _resolve_cds_exact_matches
+    from gmlst.core.gene_predictor import PredictedGene
+
+    s1 = "ATG" + "GCT" * 30 + "TAA"
+    s2 = "ATG" + "CGA" * 30 + "TAG"
+    idx = ClusteredSchemeIndex(
+        index_dir=tmp_path,
+        locus_hashes={
+            "loc1": {xxhash.xxh3_128_digest(s1.encode("ascii")): ("7",)},
+            "locDup": {xxhash.xxh3_128_digest(s2.encode("ascii")): ("3",)},
+        },
+        locus_lengths={"loc1": (len(s1),), "locDup": (len(s2),)},
+        total_alleles=2,
+        representative_alleles=2,
+    )
+
+    fake_genes = [
+        PredictedGene("s", "g1", s1, contig_id="c1", start=10, end=106, strand="+"),
+        PredictedGene("s", "g2", s2, contig_id="c1", start=200, end=296, strand="+"),
+        PredictedGene("s", "g3", s2, contig_id="c2", start=300, end=396, strand="-"),
+    ]
+    fake_core = SimpleNamespace(
+        _exact_hash_prefilter_flag=lambda: None,
+        _predict_cds_genes=lambda *_a, **_k: fake_genes,
+    )
+    ctx = SimpleNamespace(
+        core=fake_core,
+        count_same_copy=False,
+        cds_prediction_mode="single",
+        cds_training_file=None,
+        cds_closed_ends=False,
+    )
+
+    exact = _resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "dummy.fna",
+        cluster_index=idx,
+        loci=["loc1", "locDup"],
+        backend="minimap2",
+    )
+    # Single-copy loc1 resolves cleanly; multi-copy locDup falls back to Stage 1/2
+    assert list(exact) == ["loc1"]
+    assert exact["loc1"].allele_id == "7"
+    assert exact["loc1"].query_contig == "c1"
+
+
+def test_cluster_hash_store_v2_roundtrip_and_v1_sidecar_upgrade(
+    tmp_path: Path,
+) -> None:
+    import xxhash
+
+    from gmlst.core.cluster_hash_store import MmapClusterHashStore
+    from gmlst.core.cluster_index import (
+        _read_exact_hashes_bin,
+        _write_exact_hashes_bin,
+    )
+
+    d_int = xxhash.xxh3_128_digest(b"AAAA")
+    d_zero = xxhash.xxh3_128_digest(b"CCCC")
+    d_alpha = xxhash.xxh3_128_digest(b"GGGG")
+    d_multi = xxhash.xxh3_128_digest(b"TTTT")
+    d_miss = xxhash.xxh3_128_digest(b"ACGT")
+
+    hashes = {
+        "locA": {
+            d_int: ("42",),
+            d_zero: ("007",),
+            d_alpha: ("new_1",),
+            d_multi: ("9", "10"),
+        },
+        "locEmpty": {},
+    }
+    lengths = {"locA": (4,), "locEmpty": ()}
+    v1_path = tmp_path / "exact_hashes.bin"
+    _write_exact_hashes_bin(v1_path, hashes, lengths, 5, 2)
+
+    loaded = _read_exact_hashes_bin(v1_path, tmp_path)
+    assert isinstance(loaded.locus_hashes, MmapClusterHashStore)
+    assert (tmp_path / "exact_hashes.v2.bin").is_file()
+    assert loaded.locus_hashes["locA"].get(d_int) == ("42",)
+    assert loaded.locus_hashes["locA"].get(d_zero) == ("007",)
+    assert loaded.locus_hashes["locA"].get(d_alpha) == ("new_1",)
+    assert loaded.locus_hashes["locA"].get(d_multi) == ("9", "10")
+    assert loaded.locus_hashes["locA"].get(d_miss) is None
+    assert len(loaded.locus_hashes["locEmpty"]) == 0
+    assert loaded.locus_hashes == hashes
+
+    # Second load hits sidecar directly
+    reloaded = _read_exact_hashes_bin(v1_path, tmp_path)
+    assert reloaded == loaded
+
+    # Exercise zero-copy mmap path explicitly
+    from gmlst.core.cluster_hash_store import open_exact_hashes_v2
+
+    mm_store, mm_lengths, mm_total, mm_reps = open_exact_hashes_v2(
+        tmp_path / "exact_hashes.v2.bin",
+        mmap_threshold_bytes=0,
+    )
+    try:
+        assert mm_total == 5
+        assert mm_reps == 2
+        assert mm_lengths == lengths
+        assert mm_store["locA"].get(d_int) == ("42",)
+        assert mm_store["locA"].get(d_multi) == ("9", "10")
+        assert mm_store == hashes
+    finally:
+        mm_store.close()
+
+
+def test_chunked_align_partitions_by_byte_budget_and_merges_losslessly(
+    tmp_path: Path,
+) -> None:
+    from gmlst.aligners.base import AlignmentResult, AlleleMatch
+    from gmlst.core.chunked_align import (
+        align_targeted_fastas_chunked,
+        partition_locus_fastas,
+    )
+
+    f1 = tmp_path / "l1.tfa"
+    f2 = tmp_path / "l2.tfa"
+    f3 = tmp_path / "l3.tfa"
+    f1.write_text(">l1_1\n" + "A" * 60 + "\n", encoding="utf-8")
+    f2.write_text(">l2_1\n" + "C" * 60 + "\n", encoding="utf-8")
+    f3.write_text(">l3_1\n" + "G" * 60 + "\n", encoding="utf-8")
+
+    pairs = [("l1", f1), ("l2", f2), ("l3", f3)]
+    chunks = partition_locus_fastas(pairs, max_chunk_bytes=100)
+    assert len(chunks) == 3
+    assert [locs for locs, _ in chunks] == [["l1"], ["l2"], ["l3"]]
+
+    seen_calls: list[list[str]] = []
+
+    class _FakeAligner:
+        name = "minimap2"
+
+        def align(self, sample_source, index_path, loci, input_type):
+            seen_calls.append(list(loci))
+            matches = [
+                AlleleMatch(
+                    locus=loc,
+                    allele_id="1",
+                    identity=100.0,
+                    coverage=1.0,
+                    alignment_length=60,
+                    allele_length=60,
+                    strand="+",
+                )
+                for loc in loci
+                if loc != "l2"
+            ]
+            failed = [loc for loc in loci if loc == "l2"]
+            return AlignmentResult(
+                sample_id="s1",
+                matches=matches,
+                failed_loci=failed,
+                backend="minimap2",
+                runtime_seconds=0.5,
+            )
+
+    def _merge(fastas: list[Path], out: Path) -> None:
+        out.write_text("".join(p.read_text(encoding="utf-8") for p in fastas))
+
+    aln, _ = align_targeted_fastas_chunked(
+        aligner=_FakeAligner(),
+        backend="minimap2",
+        sample_source=tmp_path / "sample.fna",
+        sample_id="s1",
+        sample_input_type="fasta",
+        loci=["l1", "l2", "l3"],
+        targeted_fastas=[f1, f2, f3],
+        locus_fastas=pairs,
+        temp_prefix="test_chunk_",
+        write_merged_fasta_fn=_merge,
+        max_chunk_bytes=100,
+    )
+    assert seen_calls == [["l1"], ["l2"], ["l3"]]
+    assert [m.locus for m in aln.matches] == ["l1", "l3"]
+    assert aln.failed_loci == ["l2"]
+    assert aln.runtime_seconds == pytest.approx(1.5)

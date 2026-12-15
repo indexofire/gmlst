@@ -18,7 +18,7 @@ class TypingOptions:
     """
 
     mode: str
-    backend: str
+    backend: str | None
     cgmlst_mode: str
     min_id: float
     min_cov: float

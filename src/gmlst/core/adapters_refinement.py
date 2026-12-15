@@ -216,6 +216,7 @@ def apply_post_alignment_refinements_impl(
     allele_fastas: list[Path],
     force_reindex: bool,
     min_join_overlap: int = 10,
+    use_cluster_index: bool = False,
 ) -> dict[str, LocusCall]:
     """Run all post-alignment refinement passes and return updated calls.
 
@@ -249,6 +250,7 @@ def apply_post_alignment_refinements_impl(
         allele_fastas=allele_fastas,
         force_reindex=force_reindex,
         min_join_overlap=min_join_overlap,
+        use_cluster_index=use_cluster_index,
         align_targeted_loci_fn=_core._align_targeted_loci,
         recompute_all_loci_with_additional_alignment_fn=(
             recompute_all_loci_with_additional_alignment_impl

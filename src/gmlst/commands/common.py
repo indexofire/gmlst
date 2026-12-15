@@ -277,17 +277,22 @@ def novel_data_options(f):
     return f
 
 
-def backend_option(default: str):
+def backend_option(default: str | None = None):
     """Click decorator factory adding the ``--backend`` option with a custom default."""
 
     def decorator(f):
+        help_text = (
+            "Alignment backend to use (default: minimap2 for FASTA, kma for FASTQ)."
+            if default is None
+            else "Alignment backend to use."
+        )
         return click.option(
             "--backend",
             "-b",
             default=default,
-            show_default=True,
+            show_default=default is not None,
             type=click.Choice(AVAILABLE_BACKENDS, case_sensitive=False),
-            help="Alignment backend to use.",
+            help=help_text,
         )(f)
 
     return decorator

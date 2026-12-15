@@ -107,6 +107,7 @@ def _finalize_sample_result(
         allele_fastas=ctx.allele_fastas,
         force_reindex=ctx.force_reindex,
         min_join_overlap=ctx.min_join_overlap,
+        use_cluster_index=ctx.use_cluster_index,
     )
     chew_cds_hashes: set[str] | None = None
     chew_cds_sequences: list[str] | None = None
@@ -157,7 +158,8 @@ def _resolve_sample_source(
 ) -> Path | tuple[Path, Path]:
     if not aligner.supports_fastq and sample.input_type == "fastq":
         raise ValueError(
-            f"Backend '{backend}' does not support FASTQ input. Use 'kma'."
+            f"Backend '{backend}' does not support FASTQ input. "
+            "Use 'kma' or 'minimap2'."
         )
     if sample.mate_path is not None:
         return (sample.path, sample.mate_path)
@@ -575,7 +577,11 @@ def _setup_typing_config(
         if mode_overrides.minimap2_fasta_speed_profile is not None
         else core._minimap2_fasta_speed_profile()
     )
-    kma_fastq_mem_mode = backend == "kma" and core._kma_fastq_mem_mode_enabled()
+    kma_fastq_mem_mode = (
+        backend == "kma"
+        and scheme_type in {"cgmlst", "wgmlst"}
+        and core._kma_fastq_mem_mode_enabled()
+    )
     minimap2_representative_main_alignment = (
         mode_overrides.minimap2_representative_main_alignment
         if mode_overrides.minimap2_representative_main_alignment is not None
@@ -666,12 +672,18 @@ def _setup_typing_config(
             force_reindex=force_reindex,
         )
         if backend == "minimap2":
+            stage1_profile = (
+                "fast"
+                if minimap2_fasta_speed_profile == "default"
+                else minimap2_fasta_speed_profile
+            )
             cluster_stage1_aligner = core.get_aligner(
                 "minimap2",
                 threads=threads,
                 count_same_copy=count_same_copy,
-                fasta_emit_cigar=minimap2_fasta_emit_cigar,
-                fasta_speed_profile=minimap2_fasta_speed_profile,
+                # Stage 1 only projects coordinates onto contigs for xxh3_128 check.
+                fasta_emit_cigar=False,
+                fasta_speed_profile=stage1_profile,
                 secondary=True,
                 max_secondary=20,
                 secondary_min_ratio=0.8,
@@ -725,15 +737,35 @@ def _setup_typing_config(
             )
             use_prefilter = False
 
+        all_fastq = bool(samples) and all(
+            sample.input_type == "fastq" for sample in samples
+        )
         if not use_prefilter:
-            index_path = core._ensure_full_index(
-                aligner=aligner,
-                backend=backend,
-                scheme_name=scheme_name,
-                allele_fastas=allele_fastas,
-                index_dir=index_dir,
-                force_reindex=force_reindex,
-            )
+            if (
+                backend == "minimap2"
+                and all_fastq
+                and scheme_type in {"cgmlst", "wgmlst"}
+            ):
+                from gmlst.aligners._minimap2_fastq import (
+                    ensure_fastq_exact_hash_db,
+                    ensure_fastq_rep_fasta,
+                )
+
+                if force_reindex:
+                    for name in ("fastq_reps.fasta", "fastq_exact_hashes.sqlite"):
+                        (index_dir / name).unlink(missing_ok=True)
+                ensure_fastq_rep_fasta(allele_fastas, scheme.loci, index_dir=index_dir)
+                ensure_fastq_exact_hash_db(allele_fastas, index_dir=index_dir)
+                index_path = index_dir
+            else:
+                index_path = core._ensure_full_index(
+                    aligner=aligner,
+                    backend=backend,
+                    scheme_name=scheme_name,
+                    allele_fastas=allele_fastas,
+                    index_dir=index_dir,
+                    force_reindex=force_reindex,
+                )
 
         use_minimap2_hash_prefilter = (
             backend == "minimap2" and minimap2_hash_prefilter_enabled
@@ -803,6 +835,7 @@ def _setup_typing_config(
     )
     needs_cds = (
         use_exact_hash_prefilter
+        or (use_cluster_index and scheme_type == "cgmlst" and len(scheme.loci) >= 50)
         or (normalized_policy == "chewbbaca" and chew_cds_gate and all_single_fasta)
         or effective_cds_coordinates_out is not None
     )

@@ -10,10 +10,19 @@ package can wire them via adapter modules without import cycles.
 from __future__ import annotations
 
 import csv
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from gmlst.readers.sample import SampleInput
+from gmlst.scheme_load_cache import register_memo
+
+_CdsCacheKey = tuple[str, int, int, str, str | None, bool]
+_CDS_GENES_CACHE: OrderedDict[_CdsCacheKey, list[Any]] = OrderedDict()
+_CDS_GENES_CACHE_MAX = 8
+_CDS_GENES_LOCK = threading.Lock()
+register_memo("cds_genes", _CDS_GENES_CACHE)
 
 
 def resolve_cgmlst_cds_training_file_impl(
@@ -82,8 +91,35 @@ def predict_cds_genes_impl(
     Uses a Pyrodigal-backed :class:`ProdigalPredictor` with fallback to the
     external ``prodigal`` binary. *cds_prediction_mode* selects Prodigal's
     ``meta``/``single`` strategy; *cds_closed_ends* suppresses partial genes
-    at contig edges.
+    at contig edges. Results are memoized in a small stat-keyed LRU cache so
+    Stage-0 CDS hashing, chewBBACA CDS gating, and coordinate export do not
+    re-run Pyrodigal on the same genome.
     """
+    cache_key: _CdsCacheKey | None = None
+    try:
+        resolved = sample_path.resolve()
+        st = resolved.stat()
+        trn = (
+            str(cds_training_file.resolve()) if cds_training_file is not None else None
+        )
+        cache_key = (
+            str(resolved),
+            st.st_size,
+            st.st_mtime_ns,
+            cds_prediction_mode,
+            trn,
+            cds_closed_ends,
+        )
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _CDS_GENES_LOCK:
+            cached = _CDS_GENES_CACHE.get(cache_key)
+            if cached is not None:
+                _CDS_GENES_CACHE.move_to_end(cache_key)
+                return list(cached)
+
     from gmlst.core.gene_predictor import ProdigalPredictor
 
     predictor = ProdigalPredictor(
@@ -93,7 +129,14 @@ def predict_cds_genes_impl(
         closed_ends=cds_closed_ends,
         enable_fallback=True,
     )
-    return predictor.predict(sample_path, sample_path.stem)
+    genes = predictor.predict(sample_path, sample_path.stem)
+    if cache_key is not None:
+        with _CDS_GENES_LOCK:
+            _CDS_GENES_CACHE[cache_key] = list(genes)
+            _CDS_GENES_CACHE.move_to_end(cache_key)
+            while len(_CDS_GENES_CACHE) > _CDS_GENES_CACHE_MAX:
+                _CDS_GENES_CACHE.popitem(last=False)
+    return genes
 
 
 def write_cds_coordinates_impl(

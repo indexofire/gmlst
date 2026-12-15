@@ -14,7 +14,7 @@ def normalize_cgmlst_fastq_runtime(
     mode: str,
     prepared_samples: list[Path | SampleInput],
     normalized_policy: str,
-    backend: str,
+    backend: str | None,
     cgmlst_mode: str,
     max_workers: int,
     threads: int,
@@ -24,20 +24,24 @@ def normalize_cgmlst_fastq_runtime(
 ) -> tuple[str, str, int]:
     """Apply FASTQ-aware runtime adjustments, returning (backend, mode, threads).
 
-    FASTQ input forces a switch to kma for assembly-only backends
-    (blastn/nucmer/minimap2). For cgMLST on FASTQ: chewbbaca call policy is
-    rejected (exits 1), cgmlst_mode is coerced to "fast", and single-threaded
-    serial kma runs may be bumped to the auto thread count.
+    When *backend* is None, FASTQ inputs default to ``kma`` and FASTA inputs
+    default to ``minimap2``.  Explicit assembly-only backends (``blastn``,
+    ``nucmer``) on FASTQ auto-switch to ``kma``; explicit ``minimap2`` on
+    FASTQ is honoured.  For cgMLST on FASTQ: chewbbaca call policy is rejected
+    (exits 1), cgmlst_mode is coerced to "fast", and single-threaded serial
+    kma runs may be bumped to the auto thread count.
     """
     contains_fastq = contains_fastq_samples_fn(prepared_samples)
 
-    if contains_fastq and backend.lower() in ("blastn", "nucmer", "minimap2"):
+    if backend is None:
+        backend = "kma" if contains_fastq else "minimap2"
+    elif contains_fastq and backend.lower() in ("blastn", "nucmer"):
         auto_backend = "kma"
         status_console.print(
             f"[yellow]Auto-switch:[/yellow] FASTQ input detected, "
             f"backend '{backend}' does not support reads. "
             f"Using [cyan]{auto_backend}[/cyan] "
-            f"(consensus-based, higher accuracy than minimap2 for FASTQ)."
+            f"(use -b minimap2 to run minimap2 on FASTQ)."
         )
         backend = auto_backend
 

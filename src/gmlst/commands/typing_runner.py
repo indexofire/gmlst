@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+)
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +40,22 @@ def _make_progress(quiet: bool) -> Progress | None:
         TimeRemainingColumn(),
         transient=False,
         console=status_console,
+    )
+
+
+def _run_process_sample_worker(
+    sample_entry: Any,
+    base_kwargs: dict[str, Any],
+) -> list:
+    """Top-level picklable worker avoiding Python GIL on FASTQ SAM pileup."""
+    from gmlst.core import run_typing
+
+    return run_typing(
+        sample_paths=[sample_entry],
+        **base_kwargs,
+        force_reindex=False,
+        threads=1,
+        on_result=None,
     )
 
 
@@ -108,6 +129,7 @@ def execute_typing_run(
             )
         from gmlst.core import run_typing as _default_run_typing
 
+        use_process_pool = False
         work_items: list[Any]
         if run_typing_fn is _default_run_typing:
             from gmlst.core.pipeline import (
@@ -122,6 +144,9 @@ def execute_typing_run(
                 threads=1,
             )
             work_items = list(prepared_inputs)
+            use_process_pool = backend.lower() == "minimap2" and any(
+                getattr(s, "input_type", "") == "fastq" for s in prepared_inputs
+            )
 
             def _worker(sample_entry: Any) -> list:
                 return [type_single_prepared_sample(shared_ctx, sample_entry)]
@@ -172,9 +197,17 @@ def execute_typing_run(
                 task_id = progress.add_task(
                     f"Typing ({max_workers} workers)", total=total
                 )
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            executor_cls = (
+                ProcessPoolExecutor if use_process_pool else ThreadPoolExecutor
+            )
+            with executor_cls(max_workers=max_workers) as executor:
                 for idx, sample_entry in enumerate(work_items):
-                    future = executor.submit(_worker, sample_entry)
+                    if use_process_pool:
+                        future = executor.submit(
+                            _run_process_sample_worker, sample_entry, base_kwargs
+                        )
+                    else:
+                        future = executor.submit(_worker, sample_entry)
                     futures[future] = idx
                 for future in as_completed(futures):
                     idx = futures[future]

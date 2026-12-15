@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import tempfile
 import threading
 from collections.abc import Iterable, Iterator
@@ -281,7 +282,17 @@ class _FastKmaAdapter(_kma.KmaAdapter):
                 "KMA paired mode requires FASTQ inputs", context={"input": kind.value}
             )
         out, db = ctx.path("out"), str(Path(str(ext_db)).resolve())
-        argv = ["kma", "-t_db", db, "-o", str(out), "-t", str(max(1, request.threads))]
+        argv = [
+            "kma",
+            "-t_db",
+            db,
+            "-o",
+            str(out),
+            "-tmp",
+            f"{out.parent}/",
+            "-t",
+            str(max(1, request.threads)),
+        ]
         qs = [str(p.resolve()) for p in request.query[: 2 if request.paired else 1]]
         argv += ["-ipe", *qs] if request.paired else ["-i", *qs]
         argv.append("-asm" if kind is InputKind.FASTA else "-ill")
@@ -342,7 +353,12 @@ def run_adapter_plan(
 ) -> Iterator[Path]:
     """Plan and execute *adapter* via gseek, yielding its primary output file."""
     exec_ = bound_executor(adapter, resolver)
-    with tempfile.TemporaryDirectory(prefix=f"gseek-{adapter.spec.name}-") as tmp:
+    tmp_root = os.getenv("GMLST_TMPDIR") or None
+    if tmp_root is not None:
+        Path(tmp_root).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f"gseek-{adapter.spec.name}-", dir=tmp_root
+    ) as tmp:
         ctx = PlanContext(workspace=Path(tmp), threads=request.threads)
         plan = adapter.plan_align(request, None, ctx)
         for cmd in plan.commands:

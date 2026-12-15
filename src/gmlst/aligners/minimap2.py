@@ -8,7 +8,10 @@ FASTA input (assembled genome):
     Target = genome assembly
     Output = PAF
 
-FASTQ input is not supported. Use KMA for raw reads.
+FASTQ input (raw short reads):
+    Preset ``sr`` with ``-k 15 -w 5 --end-bonus 20 --sam-hit-only`` against
+    one modal representative allele per locus, followed by soft-clip-aware
+    pileup consensus reconstruction and exact-hash allele resolution.
 
 PAF format (tab-separated, 12+ columns)
 ----------------------------------------
@@ -34,6 +37,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from gmlst.aligners._minimap2_fastq import align_fastq_minimap2
 from gmlst.aligners.base import (
     AlignmentResult,
     AlleleMatch,
@@ -76,7 +80,7 @@ _FASTA_SPEED_PROFILES: dict[str, list[str]] = {
 
 
 class Minimap2Aligner:
-    """MLST aligner using minimap2 (FASTA assemblies only)."""
+    """MLST aligner using minimap2 (FASTA assemblies and FASTQ reads)."""
 
     def __init__(self, threads: int = 1, **kwargs) -> None:
         """Initialize aligner. Accepts kwargs for compatibility with other aligners."""
@@ -125,7 +129,7 @@ class Minimap2Aligner:
 
     @property
     def supports_fastq(self) -> bool:
-        return False
+        return True
 
     def check_dependencies(self) -> None:
         require_tool("minimap2")
@@ -170,13 +174,21 @@ class Minimap2Aligner:
         loci: list[str],
         input_type: Literal["fasta", "fastq"],
     ) -> AlignmentResult:
-        """Align an assembly against the prebuilt allele index.
+        """Align an assembly or FASTQ reads against the prebuilt allele index.
 
-        Runs minimap2 (alleles as query, genome as target) in a temporary
-        directory and parses the PAF output into :class:`AlleleMatch`
-        entries. FASTA assemblies only — FASTQ input is not supported
-        (use the KMA backend).
+        For FASTA input, runs minimap2 (alleles as query, genome as target)
+        and parses the PAF output into :class:`AlleleMatch` entries.
+        For FASTQ input, aligns single-end or paired-end reads against
+        per-locus representative alleles and resolves consensus alleles.
         """
+        if input_type == "fastq":
+            return align_fastq_minimap2(
+                sample,
+                index_path,
+                loci,
+                threads=self.threads,
+            )
+
         sample_path = sample[0] if isinstance(sample, tuple) else sample
         sample_id = SampleInput.from_path(sample_path).sample_id
         t0 = time.perf_counter()

@@ -1,0 +1,438 @@
+"""KMA consensus post-processing: case-aware remapping, k-mer rescue, noise filter.
+
+KMA maps reads against full allele databases where closely related alleles
+differ by as little as 1 SNP (often at the 5'/3' locus boundary).  Four
+failure modes occur in raw ``.res`` tabular output alone:
+
+1. Indels in a consensus sequence inflate ``Template_Coverage`` above 100 %
+   while dropping ``Query_Identity`` / ``Query_Coverage`` below 100 %.  The
+   parsers in :mod:`gmlst.aligners.kma` and :mod:`gmlst._gseek_parsers` guard
+   against this by taking ``min(Template_Identity, Query_Identity)`` and
+   ``min(Template_Coverage, Query_Coverage)``.
+2. ConClave template selection can route reads to a 1-SNP neighbour template
+   whose all-uppercase assembled ``.fsa`` consensus is nonetheless 100 %
+   identical to the true known allele.  Exact-sequence lookup against
+   ``alleles.fasta`` recovers the true allele without extra alignment cost.
+3. Redundant neighbour templates can steal boundary-spanning reads, causing
+   KMA either to truncate 1–15 bp from the 5'/3' end of ``.fsa`` OR to emit
+   **lowercase** (statistically unconfirmed template-fill) bases while still
+   reporting ``100.00%`` in ``.res``.  For any locus with truncation or
+   lowercase bases in ``.fsa``, streaming KMA's already-filtered ``.frag.gz``
+   read subset verifies the unconfirmed positions via exact 31-mer counts
+   across all candidate alleles matching every confirmed uppercase base.
+4. At high sequencing depth (150x–300x), sequencing errors / overhang reads
+   can yield a secondary ghost exact hit at < 10.5 % of the primary allele's
+   depth.  Filtering low-ratio secondary hits preserves true mixed strains
+   (typically >= 11–50 % minor fraction) while avoiding false multi-hit calls.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import gzip
+import threading
+from pathlib import Path
+from typing import Literal
+
+from gmlst.aligners.base import AlleleMatch, split_allele_id
+from gmlst.fasta_io import iter_fasta_records
+
+_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_CACHE_LOCK = threading.Lock()
+_ALLELE_LOOKUP_CACHE: dict[
+    tuple[str, int, int],
+    tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]],
+] = {}
+_MAX_CACHE_ENTRIES = 16
+_MAX_BOUNDARY_TRUNCATION_BP = 15
+_END_KMER_LEN = 31
+_SECONDARY_MIN_PRIMARY_DEPTH = 50.0
+_SECONDARY_MIN_DEPTH_RATIO = 0.105
+_MAX_IN_MEMORY_ALLELES_BYTES = 64 * 1024 * 1024  # 64 MB guard (skip huge cgMLST FASTAs)
+
+
+def _revcomp(seq: str) -> str:
+    return seq.translate(_COMPLEMENT)[::-1]
+
+
+def load_allele_lookup(
+    alleles_fasta: Path,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Load cached ``(seq->allele_id, allele_id->seq)`` maps grouped by locus."""
+    resolved = alleles_fasta.resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_mtime_ns, st.st_size)
+
+    with _CACHE_LOCK:
+        cached = _ALLELE_LOOKUP_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    seq_to_id: dict[str, dict[str, str]] = {}
+    id_to_seq: dict[str, dict[str, str]] = {}
+    for header, seq in iter_fasta_records(resolved):
+        name = header.split()[0]
+        locus, allele_id = split_allele_id(name)
+        if not allele_id:
+            continue
+        upper = seq.upper()
+        seq_to_id.setdefault(locus, {}).setdefault(upper, allele_id)
+        id_to_seq.setdefault(locus, {})[allele_id] = upper
+
+    result = (seq_to_id, id_to_seq)
+    with _CACHE_LOCK:
+        if len(_ALLELE_LOOKUP_CACHE) >= _MAX_CACHE_ENTRIES:
+            _ALLELE_LOOKUP_CACHE.clear()
+        _ALLELE_LOOKUP_CACHE[key] = result
+    return result
+
+
+def _read_fsa_sequences(fsa_path: Path) -> dict[str, str]:
+    """Read KMA ``.fsa`` consensus sequences preserving case (gaps stripped).
+
+    Note: ``gmlst.fasta_io.iter_fasta_records`` uppercases sequences, which
+    would erase KMA's lowercase markers for statistically unconfirmed bases.
+    """
+    if not fsa_path.is_file():
+        return {}
+    seqs: dict[str, str] = {}
+    header: str | None = None
+    chunks: list[str] = []
+    with fsa_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    seqs[header] = "".join(chunks).replace("-", "")
+                header = line[1:].split()[0]
+                chunks = []
+                continue
+            chunks.append(line)
+    if header is not None:
+        seqs[header] = "".join(chunks).replace("-", "")
+    return seqs
+
+
+def _lookup_fsa_for_match(
+    fsa_seqs: dict[str, str], locus: str, allele_id: str
+) -> str | None:
+    if not fsa_seqs:
+        return None
+    for sep in ("_", "-"):
+        seq = fsa_seqs.get(f"{locus}{sep}{allele_id}")
+        if seq is not None:
+            return seq
+    return None
+
+
+def _merge_duplicate_matches(matches: list[AlleleMatch]) -> list[AlleleMatch]:
+    """Collapse hits that resolved to the same ``(locus, allele_id)``."""
+    merged: dict[tuple[str, str], AlleleMatch] = {}
+    for match in matches:
+        key = (match.locus, match.allele_id)
+        prev = merged.get(key)
+        if prev is None:
+            merged[key] = match
+            continue
+        prev_rank = (prev.identity, prev.coverage, prev.score)
+        cur_rank = (match.identity, match.coverage, match.score)
+        winner = match if cur_rank > prev_rank else prev
+        combined_depth: float | None
+        if prev.depth is not None and match.depth is not None:
+            combined_depth = prev.depth + match.depth
+        else:
+            combined_depth = winner.depth
+        merged[key] = dataclasses.replace(
+            winner,
+            score=prev.score + match.score,
+            depth=combined_depth,
+        )
+    return list(merged.values())
+
+
+def _collect_frag_reads_for_loci(
+    frag_path: Path, target_loci: set[str]
+) -> dict[str, list[str]]:
+    """Stream KMA ``.frag.gz`` and keep read sequences for *target_loci* only."""
+    reads_by_locus: dict[str, list[str]] = {locus: [] for locus in target_loci}
+    if not target_loci or not frag_path.is_file():
+        return reads_by_locus
+    with gzip.open(frag_path, "rt", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            cols = line.split("\t")
+            if len(cols) < 6:
+                continue
+            locus, _ = split_allele_id(cols[5].strip())
+            bucket = reads_by_locus.get(locus)
+            if bucket is not None:
+                bucket.append(cols[0].upper())
+    return reads_by_locus
+
+
+def _match_unconfirmed_pattern(
+    raw_fsa: str, ref_seq: str
+) -> tuple[int, list[int]] | None:
+    """Match *raw_fsa* (uppercase=confirmed, lowercase=wildcard) against *ref_seq*.
+
+    Returns ``(offset, unconfirmed_ref_positions)`` if every uppercase base of
+    *raw_fsa* matches *ref_seq* at some boundary-clipped offset, else ``None``.
+    """
+    fsa_len = len(raw_fsa)
+    ref_len = len(ref_seq)
+    delta = ref_len - fsa_len
+    if delta < 0 or delta > _MAX_BOUNDARY_TRUNCATION_BP:
+        return None
+
+    # Find longest uppercase anchor to narrow candidate offsets in O(1)
+    best_start = best_len = cur_start = cur_len = 0
+    for idx, ch in enumerate(raw_fsa):
+        if ch.isupper():
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+
+    if best_len < 16:
+        return None
+
+    anchor = raw_fsa[best_start : best_start + best_len]
+    search_from = 0
+    while True:
+        hit = ref_seq.find(anchor, search_from)
+        if hit == -1:
+            return None
+        offset = hit - best_start
+        search_from = hit + 1
+        if offset < 0 or offset + fsa_len > ref_len:
+            continue
+        ok = True
+        unconfirmed: list[int] = list(range(0, offset))
+        for i, ch in enumerate(raw_fsa):
+            ref_pos = offset + i
+            if ch.isupper():
+                if ref_seq[ref_pos] != ch:
+                    ok = False
+                    break
+            else:
+                unconfirmed.append(ref_pos)
+        if not ok:
+            continue
+        unconfirmed.extend(range(offset + fsa_len, ref_len))
+        return offset, unconfirmed
+
+
+def _kmer_windows_for_positions(ref_len: int, positions: list[int]) -> list[int]:
+    """Return deduplicated start offsets for 31-mers covering *positions*."""
+    k = min(_END_KMER_LEN, ref_len)
+    if not positions or k <= 0:
+        return [0, max(0, ref_len - k)]
+    starts: list[int] = []
+    covered_until = -1
+    for pos in sorted(positions):
+        if pos <= covered_until:
+            continue
+        if pos < k:
+            start = 0
+        elif pos >= ref_len - k:
+            start = ref_len - k
+        else:
+            start = max(0, min(ref_len - k, pos - k // 2))
+        if not starts or starts[-1] != start:
+            starts.append(start)
+        covered_until = start + k - 1
+    return starts
+
+
+def _verify_unconfirmed_loci(
+    matches: list[AlleleMatch],
+    *,
+    fsa_seqs: dict[str, str],
+    frag_path: Path,
+    seq_to_id: dict[str, dict[str, str]],
+    id_to_seq: dict[str, dict[str, str]],
+    loci: list[str],
+) -> list[AlleleMatch]:
+    """Resolve KMA lowercase template-fill or end truncation via ``.frag.gz``."""
+    if not fsa_seqs or not frag_path.is_file():
+        return matches
+
+    by_locus: dict[str, list[AlleleMatch]] = {locus: [] for locus in loci}
+    for match in matches:
+        if match.locus in by_locus:
+            by_locus[match.locus].append(match)
+
+    # Identify primary / major hits whose .fsa has lowercase bases or truncation
+    candidates_by_locus: dict[
+        str, list[tuple[AlleleMatch, list[tuple[str, list[int]]]]]
+    ] = {}
+    for locus, locus_hits in by_locus.items():
+        if not locus_hits:
+            continue
+        locus_seqs = seq_to_id.get(locus)
+        if not locus_seqs:
+            continue
+        max_depth = max((m.depth or 0.0) for m in locus_hits)
+        min_hit_depth = max_depth * _SECONDARY_MIN_DEPTH_RATIO
+        locus_entries: list[tuple[AlleleMatch, list[tuple[str, list[int]]]]] = []
+        for hit in locus_hits:
+            if hit.identity < 95.0 or hit.coverage < 0.90:
+                continue
+            if hit.depth is not None and max_depth > 0.0 and hit.depth < min_hit_depth:
+                continue
+            raw_fsa = _lookup_fsa_for_match(fsa_seqs, hit.locus, hit.allele_id)
+            if not raw_fsa:
+                continue
+            has_lowercase = not raw_fsa.isupper()
+            is_exact = hit.identity == 100.0 and hit.coverage >= 1.0
+            if is_exact and not has_lowercase:
+                continue
+
+            matched_cands: list[tuple[str, list[int]]] = []
+            for ref_seq, aid in locus_seqs.items():
+                pat = _match_unconfirmed_pattern(raw_fsa, ref_seq)
+                if pat is not None and pat[1]:
+                    matched_cands.append((aid, pat[1]))
+            if matched_cands:
+                locus_entries.append((hit, matched_cands))
+        if locus_entries:
+            candidates_by_locus[locus] = locus_entries
+
+    if not candidates_by_locus:
+        return matches
+
+    reads_by_locus = _collect_frag_reads_for_loci(
+        frag_path, set(candidates_by_locus.keys())
+    )
+    rescued_by_id: dict[int, AlleleMatch] = {}
+
+    for locus, locus_entries in candidates_by_locus.items():
+        reads = reads_by_locus.get(locus, [])
+        if not reads:
+            continue
+        locus_id_map = id_to_seq.get(locus, {})
+        for hit, matched_cands in locus_entries:
+            scored: list[tuple[int, int, str, int]] = []
+            for aid, unconfirmed_pos in matched_cands:
+                ref_seq = locus_id_map.get(aid, "")
+                if not ref_seq:
+                    continue
+                k = min(_END_KMER_LEN, len(ref_seq))
+                starts = _kmer_windows_for_positions(len(ref_seq), unconfirmed_pos)
+                kmer_pairs = [
+                    (ref_seq[s : s + k], _revcomp(ref_seq[s : s + k])) for s in starts
+                ]
+                win_counts = [0] * len(kmer_pairs)
+                for read in reads:
+                    for idx, (km, km_rc) in enumerate(kmer_pairs):
+                        if km in read or km_rc in read:
+                            win_counts[idx] += 1
+                scored.append((min(win_counts), sum(win_counts), aid, len(ref_seq)))
+
+            if not scored:
+                continue
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            best_min, _best_tot, best_aid, best_len = scored[0]
+            second_min = scored[1][0] if len(scored) > 1 else 0
+            min_support = 3 if (hit.depth is not None and hit.depth < 15.0) else 5
+            if best_min >= min_support and (
+                len(scored) == 1 or best_min >= max(second_min, 1) * 3
+            ):
+                rescued_by_id[id(hit)] = dataclasses.replace(
+                    hit,
+                    allele_id=best_aid,
+                    identity=100.0,
+                    coverage=1.0,
+                    alignment_length=best_len,
+                )
+
+    if not rescued_by_id:
+        return matches
+
+    updated = [rescued_by_id.get(id(match), match) for match in matches]
+    return _merge_duplicate_matches(updated)
+
+
+def _filter_low_ratio_secondary_hits(matches: list[AlleleMatch]) -> list[AlleleMatch]:
+    """Drop high-depth ghost secondary KMA hits below 10.5% of the primary exact hit."""
+    max_exact_depth: dict[str, float] = {}
+    for match in matches:
+        if (
+            match.identity == 100.0
+            and match.coverage >= 1.0
+            and match.depth is not None
+        ):
+            prev = max_exact_depth.get(match.locus, 0.0)
+            if match.depth > prev:
+                max_exact_depth[match.locus] = match.depth
+
+    filtered: list[AlleleMatch] = []
+    for match in matches:
+        primary_depth = max_exact_depth.get(match.locus, 0.0)
+        if (
+            primary_depth >= _SECONDARY_MIN_PRIMARY_DEPTH
+            and match.depth is not None
+            and match.depth < primary_depth * _SECONDARY_MIN_DEPTH_RATIO
+        ):
+            continue
+        filtered.append(match)
+    return filtered
+
+
+def refine_kma_matches(
+    matches: list[AlleleMatch],
+    *,
+    res_path: Path,
+    alleles_fasta: Path | None,
+    loci: list[str],
+    input_type: Literal["fasta", "fastq"],
+) -> list[AlleleMatch]:
+    """Refine parsed KMA ``.res`` hits using ``.fsa`` consensus and ``.frag.gz``.
+
+    Gracefully returns *matches* unchanged when inputs are FASTA or when
+    ``alleles.fasta`` / ``.fsa`` artifacts are absent (e.g. unit-test mocks).
+    """
+    if input_type != "fastq" or not matches:
+        return matches
+    if alleles_fasta is None or not alleles_fasta.is_file():
+        return matches
+    if alleles_fasta.stat().st_size > _MAX_IN_MEMORY_ALLELES_BYTES:
+        return _filter_low_ratio_secondary_hits(matches)
+
+    fsa_seqs = _read_fsa_sequences(res_path.with_suffix(".fsa"))
+    if not fsa_seqs:
+        return matches
+
+    seq_to_id, id_to_seq = load_allele_lookup(alleles_fasta)
+    remapped: list[AlleleMatch] = []
+    for match in matches:
+        raw_fsa = _lookup_fsa_for_match(fsa_seqs, match.locus, match.allele_id)
+        if raw_fsa and raw_fsa.isupper():
+            exact_aid = seq_to_id.get(match.locus, {}).get(raw_fsa)
+            if exact_aid is not None:
+                remapped.append(
+                    dataclasses.replace(
+                        match,
+                        allele_id=exact_aid,
+                        identity=100.0,
+                        coverage=1.0,
+                        alignment_length=len(raw_fsa),
+                    )
+                )
+                continue
+        remapped.append(match)
+
+    merged = _merge_duplicate_matches(remapped)
+    verified = _verify_unconfirmed_loci(
+        merged,
+        fsa_seqs=fsa_seqs,
+        frag_path=res_path.with_suffix(".frag.gz"),
+        seq_to_id=seq_to_id,
+        id_to_seq=id_to_seq,
+        loci=loci,
+    )
+    return _filter_low_ratio_secondary_hits(verified)

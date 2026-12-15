@@ -21,11 +21,11 @@ from pathlib import Path
 
 from gmlst.aligners.base import AlignmentResult
 from gmlst.calling.allele import LocusCall
+from gmlst.core.chunked_align import align_targeted_fastas_chunked
 from gmlst.core.types import CgmlstModeOverrides
 from gmlst.core_config import candidate_max_alleles_per_locus
 from gmlst.database.cache import DatabaseCache
 from gmlst.readers.sample import SampleInput
-from gmlst.utils import temp_dir
 
 
 def _write_merged_fasta_impl(fasta_paths: list[Path], out_path: Path) -> None:
@@ -60,23 +60,19 @@ def _align_targeted_loci_impl(
             0.0,
         )
 
-    with temp_dir(temp_prefix) as tmp:
-        index_dir = tmp / "idx"
-        index_dir.mkdir(parents=True, exist_ok=True)
-        if (
-            sample_input_type == "fasta"
-            and merge_fasta_for_fasta
-            and not force_build_index
-        ):
-            write_merged_fasta_fn(targeted_fastas, index_dir / "alleles.fasta")
-            index_path = index_dir
-        else:
-            index_path = aligner.index(targeted_fastas, index_dir)
-
-        align_start = time.perf_counter()
-        aln = aligner.align(sample_source, index_path, loci, sample_input_type)
-        align_elapsed = time.perf_counter() - align_start
-    return aln, align_elapsed
+    return align_targeted_fastas_chunked(
+        aligner=aligner,
+        backend=getattr(aligner, "name", "minimap2"),
+        sample_source=sample_source,
+        sample_id=sample_id,
+        sample_input_type=sample_input_type,
+        loci=loci,
+        targeted_fastas=targeted_fastas,
+        temp_prefix=temp_prefix,
+        write_merged_fasta_fn=write_merged_fasta_fn,
+        merge_fasta_for_fasta=merge_fasta_for_fasta,
+        force_build_index=force_build_index,
+    )
 
 
 def _merge_calls_from_alignment_impl(
@@ -572,6 +568,7 @@ def _refine_evidence_fallback(
     merge_calls_from_alignment_fn,
     logger: Logger,
     min_join_overlap: int = 10,
+    use_cluster_index: bool = False,
 ) -> None:
     fallback_backend = (
         mode_overrides.evidence_fallback_backend
@@ -585,6 +582,14 @@ def _refine_evidence_fallback(
         and fallback_backend != backend
     ):
         low_conf_loci = low_confidence_loci_fn(locus_calls)
+        if use_cluster_index:
+            # Stage 2 already ran full-.tfa CIGAR minimap2 on unresolved loci;
+            # only rescue genuinely missing/partial loci with BLASTN fallback.
+            low_conf_loci = [
+                loc
+                for loc in low_conf_loci
+                if locus_calls[loc].call_type in {"missing", "partial"}
+            ]
         max_loci = (
             mode_overrides.evidence_fallback_max_loci
             if mode_overrides.evidence_fallback_max_loci is not None
@@ -744,6 +749,7 @@ def _apply_post_alignment_refinements_impl(
     cgmlst_evidence_fallback_max_loci_fn,
     logger: Logger,
     min_join_overlap: int = 10,
+    use_cluster_index: bool = False,
 ) -> dict[str, LocusCall]:
     locus_calls = _refine_minimap2_hash_prefilter(
         locus_calls=locus_calls,
@@ -788,28 +794,29 @@ def _apply_post_alignment_refinements_impl(
         min_join_overlap=min_join_overlap,
     )
 
-    _refine_bsr_minimap2_confirmation(
-        locus_calls=locus_calls,
-        scheme_type=scheme_type,
-        backend=backend,
-        sample=sample,
-        sample_source=sample_source,
-        scheme=scheme,
-        mode_overrides=mode_overrides,
-        minimap2_representative_main_alignment=minimap2_representative_main_alignment,
-        threads=threads,
-        count_same_copy=count_same_copy,
-        min_identity=min_identity,
-        min_coverage=min_coverage,
-        effective_min_depth=effective_min_depth,
-        minimap2_bsr_confirm_max_loci_fn=minimap2_bsr_confirm_max_loci_fn,
-        low_confidence_loci_fn=low_confidence_loci_fn,
-        ultrafast_confirmation_rank_fn=ultrafast_confirmation_rank_fn,
-        call_rank_fn=call_rank_fn,
-        confirm_loci_with_tuned_aligner_fn=confirm_loci_with_tuned_aligner_fn,
-        logger=logger,
-        min_join_overlap=min_join_overlap,
-    )
+    if not use_cluster_index:
+        _refine_bsr_minimap2_confirmation(
+            locus_calls=locus_calls,
+            scheme_type=scheme_type,
+            backend=backend,
+            sample=sample,
+            sample_source=sample_source,
+            scheme=scheme,
+            mode_overrides=mode_overrides,
+            minimap2_representative_main_alignment=minimap2_representative_main_alignment,
+            threads=threads,
+            count_same_copy=count_same_copy,
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            effective_min_depth=effective_min_depth,
+            minimap2_bsr_confirm_max_loci_fn=minimap2_bsr_confirm_max_loci_fn,
+            low_confidence_loci_fn=low_confidence_loci_fn,
+            ultrafast_confirmation_rank_fn=ultrafast_confirmation_rank_fn,
+            call_rank_fn=call_rank_fn,
+            confirm_loci_with_tuned_aligner_fn=confirm_loci_with_tuned_aligner_fn,
+            logger=logger,
+            min_join_overlap=min_join_overlap,
+        )
 
     _refine_ultrafast_second_pass(
         locus_calls=locus_calls,
@@ -860,6 +867,7 @@ def _apply_post_alignment_refinements_impl(
         merge_calls_from_alignment_fn=merge_calls_from_alignment_fn,
         logger=logger,
         min_join_overlap=min_join_overlap,
+        use_cluster_index=use_cluster_index,
     )
 
     _refine_capped_non_exact_loci(

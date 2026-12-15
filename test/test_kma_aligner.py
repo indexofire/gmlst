@@ -165,3 +165,325 @@ def test_kma_align_fastq_pair_preserves_normalized_sample_id(
     result = aligner.align((sample.path, sample.mate_path), index_dir, ["abc"], "fastq")
 
     assert result.sample_id == "sample"
+
+
+def test_kma_parse_res_guards_against_insertion_over_100_coverage(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nATGC\n+\n####\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    (index_dir / "kma_db.name").write_text("dapE_1\n")
+
+    def _fake_run(cmd, **kwargs):
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\t"
+            "Template_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "dapE_1\t76954\t134\t462\t100.00\t100.00\t100.00\t100.00\t163.56\t76551\t1e-26\n"
+            "dapE_554\t16266\t146\t462\t100.00\t100.43\t99.57\t99.57\t38.60\t15832\t1e-26\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+
+    result = KmaAligner(threads=1).align(sample, index_dir, ["dapE"], "fastq")
+    by_id = {m.allele_id: m for m in result.matches}
+    assert by_id["1"].identity == 100.0
+    assert by_id["1"].coverage == 1.0
+    # Insertion allele must not masquerade as 100%/100%
+    assert by_id["554"].identity == pytest.approx(99.57)
+    assert by_id["554"].coverage == pytest.approx(0.9957)
+
+
+def test_kma_refine_remaps_fsa_exact_allele_and_rescues_boundary(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import gzip
+
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nATGC\n+\n####\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    glpf_1 = "ACGT" * 20
+    glpf_57 = "ACGT" * 19 + "ACGG"
+    arcc_10 = "TGCA" * 20
+    (index_dir / "alleles.fasta").write_text(
+        f">glpF_1\n{glpf_1}\n>glpF_57\n{glpf_57}\n>arcC_10\n{arcc_10}\n"
+    )
+    (index_dir / "kma_db.name").write_text("glpF_1\n")
+
+    def _fake_run(cmd, **kwargs):
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\t"
+            "Template_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "glpF_57\t60000\t50\t80\t98.75\t100.00\t98.75\t100.00\t120.0\t60000\t1e-26\n"
+            "arcC_10\t50000\t40\t80\t98.75\t98.75\t100.00\t101.27\t90.0\t50000\t1e-26\n"
+        )
+        # glpF_57 consensus is exact glpF_1; arcC_10 consensus misses last 1 base
+        out_prefix.with_suffix(".fsa").write_text(
+            f">glpF_57\n{glpf_1}\n>arcC_10\n{arcc_10[:-1]}\n"
+        )
+        with gzip.open(out_prefix.with_suffix(".frag.gz"), "wt") as fh:
+            for _ in range(10):
+                fh.write(f"{arcc_10}\t1\t0\t0\t80\tarcC_10\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+
+    result = KmaAligner(threads=1).align(sample, index_dir, ["glpF", "arcC"], "fastq")
+    by_locus = {m.locus: m for m in result.matches}
+    assert by_locus["glpF"].allele_id == "1"
+    assert by_locus["glpF"].identity == 100.0
+    assert by_locus["glpF"].coverage == 1.0
+    assert by_locus["arcC"].allele_id == "10"
+    assert by_locus["arcC"].identity == 100.0
+    assert by_locus["arcC"].coverage == 1.0
+
+
+def test_kma_refine_resolves_lowercase_unconfirmed_bases_via_frag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import gzip
+
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nATGC\n+\n####\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    prefix = "ACGT" * 18 + "ATGA"
+    arcc_3 = prefix + "AGGT"
+    arcc_1124 = prefix + "TCAA"
+    (index_dir / "alleles.fasta").write_text(
+        f">arcC_3\n{arcc_3}\n>arcC_1124\n{arcc_1124}\n"
+    )
+    (index_dir / "kma_db.name").write_text("arcC_3\n")
+
+    def _fake_run(cmd, **kwargs):
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        # KMA reports 100%/100% for arcC_1124 despite lowercase template-fill tail
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\t"
+            "Template_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "arcC_1124\t60000\t50\t80\t100.00\t100.00\t100.00\t100.00\t120.0\t60000\t1e-26\n"
+        )
+        out_prefix.with_suffix(".fsa").write_text(f">arcC_1124\n{prefix}tcaa\n")
+        with gzip.open(out_prefix.with_suffix(".frag.gz"), "wt") as fh:
+            for _ in range(25):
+                fh.write(f"{arcc_3}\t1\t0\t0\t80\tarcC_1124\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+
+    result = KmaAligner(threads=1).align(sample, index_dir, ["arcC"], "fastq")
+    assert len(result.matches) == 1
+    hit = result.matches[0]
+    assert hit.locus == "arcC"
+    assert hit.allele_id == "3"
+    assert hit.identity == 100.0
+    assert hit.coverage == 1.0
+
+
+def test_kma_refine_filters_ghost_secondary_hit_but_keeps_true_mixture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nATGC\n+\n####\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    abc_1 = "ACGT" * 20
+    abc_2 = "ACGT" * 19 + "ACGG"
+    def_1 = "TGCA" * 20
+    def_2 = "TGCA" * 19 + "TGCC"
+    (index_dir / "alleles.fasta").write_text(
+        f">abc_1\n{abc_1}\n>abc_2\n{abc_2}\n>def_1\n{def_1}\n>def_2\n{def_2}\n"
+    )
+    (index_dir / "kma_db.name").write_text("abc_1\n")
+
+    def _fake_run(cmd, **kwargs):
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\t"
+            "Template_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "abc_1\t90000\t50\t80\t100.00\t100.00\t100.00\t100.00\t200.0\t90000\t1e-26\n"
+            "abc_2\t8000\t50\t80\t100.00\t100.00\t100.00\t100.00\t15.0\t8000\t1e-26\n"
+            "def_1\t90000\t50\t80\t100.00\t100.00\t100.00\t100.00\t200.0\t90000\t1e-26\n"
+            "def_2\t15000\t50\t80\t100.00\t100.00\t100.00\t100.00\t30.0\t15000\t1e-26\n"
+        )
+        out_prefix.with_suffix(".fsa").write_text(
+            f">abc_1\n{abc_1}\n>abc_2\n{abc_2}\n>def_1\n{def_1}\n>def_2\n{def_2}\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+
+    result = KmaAligner(threads=1).align(sample, index_dir, ["abc", "def"], "fastq")
+    abc_ids = [m.allele_id for m in result.matches if m.locus == "abc"]
+    def_ids = sorted(m.allele_id for m in result.matches if m.locus == "def")
+    assert abc_ids == ["1"]
+    assert def_ids == ["1", "2"]
+
+
+def test_kma_refine_rescues_high_depth_hit_despite_low_depth_exact_hit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import gzip
+
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nATGC\n+\n####\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    aroc_5 = "ACGT" * 10 + "C" + "ACGT" * 9 + "ACG"
+    aroc_617 = "ACGT" * 10 + "T" + "ACGT" * 9 + "ACG"
+    (index_dir / "alleles.fasta").write_text(
+        f">aroC_5\n{aroc_5}\n>aroC_617\n{aroc_617}\n"
+    )
+    (index_dir / "kma_db.name").write_text("aroC_5\n")
+
+    def _fake_run(cmd, **kwargs):
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        # Low-depth aroC_5 (6.5x) + high-depth aroC_617 (125x) with 1 lowercase base
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\t"
+            "Template_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "aroC_5\t3200\t50\t80\t100.00\t100.00\t100.00\t100.00\t6.55\t3000\t1e-26\n"
+            "aroC_617\t63000\t50\t80\t98.75\t100.00\t98.75\t100.00\t125.26\t62000\t1e-26\n"
+        )
+        out_prefix.with_suffix(".fsa").write_text(
+            f">aroC_5\n{aroc_5.lower()}\n>aroC_617\n{'ACGT' * 10}c{'ACGT' * 9}ACG\n"
+        )
+        with gzip.open(out_prefix.with_suffix(".frag.gz"), "wt") as fh:
+            for _ in range(40):
+                fh.write(f"{aroc_5}\t1\t0\t0\t80\taroC_617\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+
+    result = KmaAligner(threads=1).align(sample, index_dir, ["aroC"], "fastq")
+    assert len(result.matches) == 1
+    hit = result.matches[0]
+    assert hit.locus == "aroC"
+    assert hit.allele_id == "5"
+    assert hit.identity == 100.0
+    assert hit.coverage == 1.0
+    assert hit.depth == pytest.approx(131.81)
+
+
+@pytest.mark.parametrize(
+    ("scheme_type", "n_loci", "expected_mem_mode"),
+    [
+        ("mlst", 6, False),
+        ("mlst", 7, False),
+        ("mlst", 8, False),
+        ("cgmlst", 100, True),
+        ("wgmlst", 100, True),
+    ],
+)
+def test_pipeline_kma_mem_mode_disabled_for_all_mlst_locus_counts(
+    monkeypatch, tmp_path: Path, scheme_type: str, n_loci: int, expected_mem_mode: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from gmlst.core import pipeline
+
+    loci = [f"loc{i}" for i in range(n_loci)]
+    allele_files = {}
+    for loc in loci:
+        fa = tmp_path / f"{loc}.tfa"
+        fa.write_text(f">{loc}_1\nACGTACGT\n")
+        allele_files[loc] = fa
+    dummy_scheme = SimpleNamespace(loci=loci, allele_files=allele_files)
+
+    class DummyCache:
+        def __init__(self, _root):
+            self.root = tmp_path
+
+        def ensure_scheme(self, *_a, **_k):
+            return dummy_scheme
+
+        def index_dir(self, *_a, **_k):
+            return tmp_path / "idx"
+
+    captured_kwargs: dict[str, object] = {}
+
+    class DummyAligner:
+        supports_fastq = True
+
+        def check_dependencies(self):
+            pass
+
+        def index(self, _fastas, index_dir: Path) -> Path:
+            return index_dir
+
+    def fake_get_aligner(_backend, **kwargs):
+        captured_kwargs.update(kwargs)
+        return DummyAligner()
+
+    monkeypatch.setenv("GMLST_CGMLST_KMA_FASTQ_MEM_MODE", "1")
+    fq = tmp_path / "sample_R1.fastq"
+    fq.write_text("@r1\nACGT\n+\nIIII\n")
+
+    import gmlst.core as core_mod
+
+    monkeypatch.setattr(core_mod, "DatabaseCache", DummyCache)
+    monkeypatch.setattr(core_mod, "get_aligner", fake_get_aligner)
+
+    ctx, _samples = pipeline._setup_typing_config(
+        core_mod,
+        sample_paths=[fq],
+        scheme_name="dummy",
+        backend="kma",
+        provider="pubmlst",
+        scheme_type=scheme_type,
+        cgmlst_mode="fast",
+        cache_root=tmp_path,
+        min_identity=95.0,
+        min_coverage=0.95,
+        min_depth=10.0,
+        min_join_overlap=10,
+        force_reindex=False,
+        threads=1,
+        count_same_copy=False,
+        prefilter_enabled=False,
+        prefilter_k=31,
+        prefilter_top_n=20,
+        prefilter_min_loci_fraction=0.3,
+        cds_coordinates_out=None,
+        call_policy="default",
+        chew_cds_gate=False,
+    )
+    assert ctx.kma_fastq_mem_mode is expected_mem_mode
+    assert captured_kwargs["fastq_mem_mode"] is expected_mem_mode
+
+
+def test_kma_index_memory_guard_blocks_oversized_scheme(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from gmlst.aligners import kma as kma_mod
+
+    fake_fa = tmp_path / "big.tfa"
+    fake_fa.write_text(">a_1\nACGT\n", encoding="utf-8")
+
+    # Simulate a 12 GiB allele FASTA on a 32 GiB host (~66 GiB > 25.6 GiB budget)
+    orig_stat = Path.stat
+
+    class _FakeStat:
+        st_size = 12 * 1024**3
+
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *a, **k: (
+            _FakeStat() if self == fake_fa else orig_stat(self, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(kma_mod, "_host_available_ram_bytes", lambda: 32 * 1024**3)
+    monkeypatch.delenv("GMLST_KMA_ALLOW_LARGE_INDEX", raising=False)
+
+    with pytest.raises(MemoryError, match="backend minimap2"):
+        kma_mod._check_kma_index_memory_guard([fake_fa])
+
+    # Explicit override env var permits proceeding
+    monkeypatch.setenv("GMLST_KMA_ALLOW_LARGE_INDEX", "1")
+    kma_mod._check_kma_index_memory_guard([fake_fa])

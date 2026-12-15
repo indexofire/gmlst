@@ -275,6 +275,8 @@ def parse_kma_res_fast(
     len_idx = 3
     id_idx = 4
     cov_idx = 5
+    qid_idx: int | None = 6
+    qcov_idx: int | None = 7
     dep_idx = 8
     header_seen = False
 
@@ -291,6 +293,8 @@ def parse_kma_res_fast(
                 len_idx = col_map.get("Template_length", 3)
                 id_idx = col_map.get("Template_Identity", 4)
                 cov_idx = col_map.get("Template_Coverage", 5)
+                qid_idx = col_map.get("Query_Identity")
+                qcov_idx = col_map.get("Query_Coverage")
                 dep_idx = col_map.get("Depth", 8)
                 header_seen = True
                 continue
@@ -306,12 +310,24 @@ def parse_kma_res_fast(
             if locus not in loci_set:
                 continue
 
+            t_id = float(cols[id_idx])
+            t_cov = float(cols[cov_idx])
+            identity = (
+                min(t_id, float(cols[qid_idx]))
+                if qid_idx is not None and qid_idx < len(cols)
+                else t_id
+            )
+            coverage = (
+                min(t_cov, float(cols[qcov_idx])) / 100.0
+                if qcov_idx is not None and qcov_idx < len(cols)
+                else t_cov / 100.0
+            )
             matches.append(
                 AlleleMatch(
                     locus=locus,
                     allele_id=allele_id,
-                    identity=float(cols[id_idx]),
-                    coverage=float(cols[cov_idx]) / 100.0,
+                    identity=identity,
+                    coverage=coverage,
                     score=float(cols[sc_idx]),
                     depth=float(cols[dep_idx]) if keep_depth else None,
                     alignment_length=int(float(cols[len_idx])),
