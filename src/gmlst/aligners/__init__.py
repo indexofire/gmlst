@@ -27,19 +27,13 @@ def get_aligner(name: str, **kwargs) -> Aligner:
         Backend name (blastn, kma, minimap2, nucmer).
     **kwargs:
         Additional arguments passed to aligner constructor.
-        For blastn: threads (int, default=1)
     """
     name = name.lower()
     if name not in _REGISTRY:
         raise ValueError(
             f"Unknown backend '{name}'. Available: {', '.join(AVAILABLE_BACKENDS)}"
         )
-    aligner = _REGISTRY[name](**kwargs)
-    from gmlst.gseek_engine import GseekAligner, engine_mode
-
-    if engine_mode() == "legacy":
-        return aligner
-    return GseekAligner(name, aligner)
+    return _REGISTRY[name](**kwargs)
 
 
 __all__ = [

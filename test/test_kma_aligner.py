@@ -1,12 +1,35 @@
 from __future__ import annotations
 
+import contextlib
 import subprocess
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from gseek.adapter import PlanContext
 
+from gmlst.aligners import kma as kma_mod
 from gmlst.aligners.kma import KmaAligner
 from gmlst.readers.sample import SampleInput
+
+
+def _patch_kma_align(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_run: Callable[..., object],
+) -> None:
+    """Intercept ``run_adapter_plan`` in ``kma.py`` using the real gseek KMA plan."""
+
+    @contextlib.contextmanager
+    def _fake_plan(adapter, request, _resolver):
+        with tempfile.TemporaryDirectory(prefix="test-kma-") as tmp:
+            plan = adapter.plan_align(
+                request, None, PlanContext(workspace=Path(tmp), threads=request.threads)
+            )
+            fake_run(list(plan.commands[0].argv))
+            yield plan.result_files[0]
+
+    monkeypatch.setattr(kma_mod, "run_adapter_plan", _fake_plan)
 
 
 def test_kma_dependency_message_when_missing(monkeypatch) -> None:
@@ -58,7 +81,7 @@ def test_kma_align_parses_res(monkeypatch, tmp_path: Path) -> None:
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     aligner = KmaAligner(threads=4)
     result = aligner.align(sample, index_dir, ["abc", "def"], "fastq")
@@ -98,7 +121,7 @@ def test_kma_align_fasta_ignores_depth_threshold_field(
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     aligner = KmaAligner(threads=2)
     result = aligner.align(sample, index_dir, ["abc"], "fasta")
@@ -130,7 +153,7 @@ def test_kma_align_fastq_mem_mode_adds_flag(monkeypatch, tmp_path: Path) -> None
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     aligner = KmaAligner(threads=1, fastq_mem_mode=True)
     _ = aligner.align(sample, index_dir, ["abc"], "fastq")
@@ -158,7 +181,7 @@ def test_kma_align_fastq_pair_preserves_normalized_sample_id(
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     sample = SampleInput.from_fastq_pair(r1, r2, "sample")
     aligner = KmaAligner(threads=1)
@@ -186,7 +209,7 @@ def test_kma_parse_res_guards_against_insertion_over_100_coverage(
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     result = KmaAligner(threads=1).align(sample, index_dir, ["dapE"], "fastq")
     by_id = {m.allele_id: m for m in result.matches}
@@ -231,7 +254,7 @@ def test_kma_refine_remaps_fsa_exact_allele_and_rescues_boundary(
                 fh.write(f"{arcc_10}\t1\t0\t0\t80\tarcC_10\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     result = KmaAligner(threads=1).align(sample, index_dir, ["glpF", "arcC"], "fastq")
     by_locus = {m.locus: m for m in result.matches}
@@ -274,7 +297,7 @@ def test_kma_refine_resolves_lowercase_unconfirmed_bases_via_frag(
                 fh.write(f"{arcc_3}\t1\t0\t0\t80\tarcC_1124\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     result = KmaAligner(threads=1).align(sample, index_dir, ["arcC"], "fastq")
     assert len(result.matches) == 1
@@ -316,7 +339,7 @@ def test_kma_refine_filters_ghost_secondary_hit_but_keeps_true_mixture(
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     result = KmaAligner(threads=1).align(sample, index_dir, ["abc", "def"], "fastq")
     abc_ids = [m.allele_id for m in result.matches if m.locus == "abc"]
@@ -358,7 +381,7 @@ def test_kma_refine_rescues_high_depth_hit_despite_low_depth_exact_hit(
                 fh.write(f"{aroc_5}\t1\t0\t0\t80\taroC_617\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("gmlst.aligners.kma.subprocess.run", _fake_run)
+    _patch_kma_align(monkeypatch, _fake_run)
 
     result = KmaAligner(threads=1).align(sample, index_dir, ["aroC"], "fastq")
     assert len(result.matches) == 1

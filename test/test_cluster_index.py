@@ -231,20 +231,9 @@ def test_cluster_index_binary_roundtrip_staleness_corrupt_rebuild_and_memo(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("backend", "engine"),
-    [
-        ("minimap2", "legacy"),
-        ("minimap2", "gseek"),
-        ("minimap2", "shadow"),
-        ("blastn", "legacy"),
-        ("blastn", "gseek"),
-        ("blastn", "shadow"),
-    ],
-)
+@pytest.mark.parametrize("backend", ["minimap2", "blastn"])
 def test_clustered_typing_exact_parity_all_call_types(
     backend: str,
-    engine: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -254,7 +243,6 @@ def test_clustered_typing_exact_parity_all_call_types(
         pytest.skip(f"{backend} tool chain not on PATH")
 
     clear_scheme_load_memos()
-    monkeypatch.setenv("GMLST_ENGINE", engine)
     monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
 
     # locA: + strand exact match to allele 2, which collapses under rep 1
@@ -328,9 +316,6 @@ def test_clustered_typing_exact_parity_all_call_types(
             threads=1,
         )[0]
 
-    if engine == "shadow":
-        assert "results differ" not in caplog.text
-
     assert res_on.format_tsv_row(loci, detail=True) == res_off.format_tsv_row(
         loci, detail=True
     )
@@ -360,7 +345,6 @@ def test_clustered_parity_multicopy_and_paralogs(
         pytest.skip(f"{backend} tool chain not on PATH")
 
     clear_scheme_load_memos()
-    monkeypatch.setenv("GMLST_ENGINE", "gseek")
     monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
 
     # All 3 alleles in locPara collapse into ONE cluster rep (locPara_1)
@@ -427,7 +411,6 @@ def test_clustered_parity_cgmlst_mode_skips_prodigal(
         pytest.skip("minimap2 not on PATH")
 
     clear_scheme_load_memos()
-    monkeypatch.setenv("GMLST_ENGINE", "gseek")
     monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
 
     loci_alleles: dict[str, list[tuple[str, str]]] = {}
@@ -473,9 +456,7 @@ def test_clustered_parity_cgmlst_mode_skips_prodigal(
     assert res.locus_calls["cg0005"].call_type == "missing"
 
 
-@pytest.mark.parametrize("engine", ("legacy", "gseek", "shadow"))
 def test_clustered_short_201bp_paralog_rescued_by_min_dp_score(
-    engine: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -485,7 +466,6 @@ def test_clustered_short_201bp_paralog_rescued_by_min_dp_score(
         pytest.skip("minimap2 not on PATH")
 
     clear_scheme_load_memos()
-    monkeypatch.setenv("GMLST_ENGINE", engine)
     monkeypatch.setenv("GSEEK_CACHE_DIR", str(tmp_path / "gseek_cache"))
     monkeypatch.setenv("GMLST_CLUSTER_INDEX", "1")
 
@@ -522,8 +502,6 @@ def test_clustered_short_201bp_paralog_rescued_by_min_dp_score(
             cache_root=cache_root,
         )[0]
 
-    if engine == "shadow":
-        assert "results differ" not in caplog.text
     call = res.locus_calls["shortLoc"]
     assert call.multiple_hits is True
     assert sorted(call.allele_ids) == ["1", "4"]

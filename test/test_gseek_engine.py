@@ -1,172 +1,43 @@
-"""Tests for the gseek/legacy alignment engine switch."""
+"""Tests for the unified gseek-backed aligner registry and fast adapters."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
+import contextlib
 from pathlib import Path
 
 import pytest
 
 from gmlst.aligners import get_aligner
 from gmlst.aligners.blastn import BlastnAligner
+from gmlst.aligners.kma import KmaAligner
+from gmlst.aligners.minimap2 import Minimap2Aligner
+from gmlst.aligners.nucmer import NucmerAligner
 
 
-def test_gseek_is_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("gseek")
-    from gmlst.gseek_engine import GseekAligner
-
-    monkeypatch.delenv("GMLST_ENGINE", raising=False)
-    assert isinstance(get_aligner("blastn"), GseekAligner)
-
-
-def test_legacy_mode_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GMLST_ENGINE", "legacy")
+def test_get_aligner_returns_unified_backends() -> None:
     assert isinstance(get_aligner("blastn"), BlastnAligner)
+    assert isinstance(get_aligner("minimap2"), Minimap2Aligner)
+    assert isinstance(get_aligner("kma"), KmaAligner)
+    assert isinstance(get_aligner("nucmer"), NucmerAligner)
 
 
-def test_gseek_wraps_all_backends(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("gseek")
-    from gmlst.gseek_engine import GseekAligner
-
-    monkeypatch.setenv("GMLST_ENGINE", "gseek")
-    assert isinstance(get_aligner("blastn"), GseekAligner)
-    assert isinstance(get_aligner("minimap2"), GseekAligner)
-    assert isinstance(get_aligner("kma"), GseekAligner)
-    assert isinstance(get_aligner("nucmer"), GseekAligner)
-
-
-def test_invalid_engine_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GMLST_ENGINE", "fastest")
-    with pytest.raises(RuntimeError, match="unknown GMLST_ENGINE"):
-        get_aligner("blastn")
-
-
-def test_default_without_gseek_falls_back_to_legacy() -> None:
-    code = """
-import sys
-
-class Blocker:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "gseek" or fullname.startswith("gseek."):
-            raise ImportError("gseek blocked")
-
-sys.meta_path.insert(0, Blocker())
-import os
-os.environ.pop("GMLST_ENGINE", None)
-from gmlst.aligners import get_aligner
-from gmlst.gseek_engine import engine_mode
-
-assert type(get_aligner("blastn")).__name__ == "BlastnAligner"
-assert engine_mode() == "legacy"
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "falling back to the legacy alignment engine" in result.stderr
-
-
-def test_explicit_gseek_without_gseek_raises() -> None:
-    code = """
-import sys
-
-class Blocker:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "gseek" or fullname.startswith("gseek."):
-            raise ImportError("gseek blocked")
-
-sys.meta_path.insert(0, Blocker())
-import os
-os.environ["GMLST_ENGINE"] = "gseek"
-from gmlst.aligners import get_aligner
-
-get_aligner("blastn")
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode != 0
-    assert "requires the gseek package" in result.stderr
-
-
-def test_legacy_import_does_not_require_gseek() -> None:
-    code = """
-import sys
-class Blocker:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "gseek" or fullname.startswith("gseek."):
-            raise ImportError("gseek blocked")
-sys.meta_path.insert(0, Blocker())
-import os
-os.environ["GMLST_ENGINE"] = "legacy"
-from gmlst.aligners import get_aligner
-assert type(get_aligner("blastn")).__name__ == "BlastnAligner"
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_gseek_align_passes_threads_to_gseek(
+def test_minimap2_align_passes_threads_to_gseek_request(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """-t/--threads must reach gseek.align (regression: it was dropped).
-
-    With threads silently defaulting to 1 in gseek, the gseek engine ran
-    minimap2 single-cored while the legacy path honored -t (3m48s vs
-    1m20s on a 3002-locus scheme with -t 16).
-    """
-    import types
-
-    from gmlst import gseek_engine
+    """-t/--threads must reach gseek AlignRequest (regression guard)."""
+    from gmlst.aligners import minimap2 as mm2_mod
 
     captured: dict[str, object] = {}
+    empty_paf = tmp_path / "empty.paf"
+    empty_paf.write_text("", encoding="utf-8")
 
-    class _FakeRecords:
-        records: list = []
+    @contextlib.contextmanager
+    def _fake_run_plan(_adapter, request, _resolver):
+        captured["threads"] = request.threads
+        captured["params"] = dict(request.params)
+        yield empty_paf
 
-    def _fake_gseek_align(**kwargs):
-        captured.update(kwargs)
-        return _FakeRecords()
-
-    fake_gseek = types.SimpleNamespace(align=_fake_gseek_align)
-    fake_execution = types.SimpleNamespace(ToolResolver=lambda: object())
-
-    def _fake_import(name: str):
-        if name == "gseek.execution":
-            return fake_execution
-        return fake_gseek
-
-    class _FakeLegacy:
-        name = "minimap2"
-        fasta_emit_cigar = False
-        fasta_speed_profile = "default"
-        threads = 16
-
-    gseek_engine._resolver.cache_clear()
-    # Resolve string targets BEFORE swapping gseek_engine's importlib, so
-    # pytest's own monkeypatch path resolution uses the real import system.
-    monkeypatch.setattr(
-        "gmlst.readers.sample.SampleInput.from_path",
-        lambda _p: types.SimpleNamespace(sample_id="s1"),
-    )
-    # Scope the fake import_module to gseek_engine's own reference only —
-    # patching the global importlib would hijack every import in the
-    # process (including pytest's monkeypatch machinery).
-    monkeypatch.setattr(
-        gseek_engine, "importlib", types.SimpleNamespace(import_module=_fake_import)
-    )
+    monkeypatch.setattr(mm2_mod, "run_adapter_plan", _fake_run_plan)
 
     sample_fna = tmp_path / "s1.fna"
     sample_fna.write_text(">contig1\nATGCGTACGTTAGCTAGCTAATGCGTACGTTAGCTA\n")
@@ -174,22 +45,15 @@ def test_gseek_align_passes_threads_to_gseek(
     index_dir.mkdir()
     (index_dir / "alleles.fasta").write_text(">abc_1\nATGC\n")
 
-    gseek_engine._gseek_minimap2(
-        sample_fna,
-        index_dir,
-        ["abc"],
-        "fasta",
-        _FakeLegacy(),  # type: ignore[arg-type]
-        threads=16,
-    )
+    aligner = Minimap2Aligner(threads=16, fasta_emit_cigar=False)
+    aligner.align(sample_fna, index_dir, ["abc"], "fasta")
 
-    assert captured.get("threads") == 16
-    gseek_engine._resolver.cache_clear()
+    assert captured["threads"] == 16
+    assert captured["params"]["cigar"] is False
 
 
 def test_fast_adapters_skip_target_copy_and_stream_pipe(tmp_path: Path) -> None:
     """Fast gseek adapters pass uncompressed targets directly and write output files."""
-    pytest.importorskip("gseek")
     from gseek.adapter import AlignRequest, PlanContext
     from gseek.index import IndexPolicy
     from gseek.types import InputKind

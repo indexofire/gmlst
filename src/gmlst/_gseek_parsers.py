@@ -53,7 +53,7 @@ def _cap_grouped_fragments(
 def parse_minimap2_paf_fast(
     paf_path: Path,
     loci: list[str],
-    sample: Path,
+    sample: Path | dict[str, str],
 ) -> tuple[list[AlleleMatch], list[AlleleMatch]]:
     """Parse minimap2 PAF directly into ``(best_matches, capped_fragments)``."""
     if not paf_path.is_file():
@@ -142,7 +142,7 @@ def parse_minimap2_paf_fast(
     if not raw_capped:
         return matches, []
 
-    contigs = dict(iter_fasta_records(sample))
+    contigs = sample if isinstance(sample, dict) else dict(iter_fasta_records(sample))
     capped: list[AlleleMatch] = []
     for frag in raw_capped:
         contig_seq = contigs.get(frag.query_contig or "")

@@ -159,16 +159,11 @@ def test_bound_executor_caches_adapter_probe_per_resolver() -> None:
     assert probe_calls == 1
 
 
-@pytest.mark.parametrize("engine", ["legacy", "gseek"])
 def test_execute_typing_run_shared_context_matches_serial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str
+    tmp_path: Path,
 ) -> None:
     if not shutil.which("minimap2"):
         pytest.skip("minimap2 not on PATH")
-    if engine == "gseek":
-        pytest.importorskip("gseek")
-
-    monkeypatch.setenv("GMLST_ENGINE", engine)
 
     cache_root = tmp_path / "cache"
     scheme_dir = DatabaseCache(cache_root).scheme_dir("demo_1", "pubmlst")

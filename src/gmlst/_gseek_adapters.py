@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import tempfile
 import threading
@@ -325,6 +326,12 @@ def disabled_index_store() -> IndexStore:
 
 def shared_executor() -> Executor:
     return _EXECUTOR
+
+
+@functools.lru_cache(maxsize=1)
+def tool_resolver() -> ToolResolver:
+    """Cache external-binary probes for one gmlst process."""
+    return ToolResolver()
 
 
 def bound_executor(adapter: AlignmentAdapter, resolver: ToolResolver) -> Executor:

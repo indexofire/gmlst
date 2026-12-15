@@ -110,12 +110,6 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ),
     ConfigEntry("ENTEROBASE_TOKEN", "Enterobase API auth token", "", "Auth"),
     ConfigEntry(
-        "GMLST_ENGINE",
-        "Alignment engine: gseek/legacy/shadow",
-        "gseek",
-        "Alignment",
-    ),
-    ConfigEntry(
         "GMLST_CLUSTER_INDEX",
         "Clustered representative + exact-hash index mode (auto/1/0)",
         "auto",

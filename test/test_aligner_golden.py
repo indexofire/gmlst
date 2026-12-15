@@ -414,6 +414,9 @@ def test_blastn_parser_golden(tmp_path: Path) -> None:
             "query_contig": "contig1",
             "query_start": 100,
             "query_end": 579,
+            "allele_length": 480,
+            "allele_start": 0,
+            "allele_end": 480,
             "seq_len": 480,
         },
         {
@@ -428,6 +431,9 @@ def test_blastn_parser_golden(tmp_path: Path) -> None:
             "query_contig": "contig1",
             "query_start": 520,
             "query_end": 999,
+            "allele_length": 480,
+            "allele_start": 0,
+            "allele_end": 480,
             "seq_len": 480,
         },
         {
@@ -442,6 +448,9 @@ def test_blastn_parser_golden(tmp_path: Path) -> None:
             "query_contig": "contig3",
             "query_start": 10,
             "query_end": 309,
+            "allele_length": 480,
+            "allele_start": 0,
+            "allele_end": 300,
             "seq_len": 300,
         },
         {
@@ -456,6 +465,9 @@ def test_blastn_parser_golden(tmp_path: Path) -> None:
             "query_contig": "contig1",
             "query_start": 2000,
             "query_end": 2449,
+            "allele_length": 450,
+            "allele_start": 0,
+            "allele_end": 450,
             "seq_len": 448,
         },
         {
@@ -470,6 +482,9 @@ def test_blastn_parser_golden(tmp_path: Path) -> None:
             "query_contig": "contigA",
             "query_start": 50,
             "query_end": 449,
+            "allele_length": 400,
+            "allele_start": 0,
+            "allele_end": 400,
             "seq_len": 400,
         },
     ]

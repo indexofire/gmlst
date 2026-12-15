@@ -25,33 +25,12 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 | Result confirmation after a fast pass | `blastn` | Useful as a slower second pass on flagged samples |
 
 
-## Alignment engine (gseek by default)
+## Alignment engine (gseek)
 
-`GMLST_ENGINE=gseek|legacy|shadow` selects the alignment implementation. The
-default is `gseek`, which routes all four backends (`blastn`, `kma`,
-`minimap2`, `nucmer`) through [gseek](https://github.com/indexofire/gseek).
-`legacy` keeps the original built-in aligners, and `shadow` runs both,
-compares the allele calls, and returns legacy.
-
-```bash
-# gseek is the default engine
-gmlst typing mlst -s vparahaemolyticus_1 -b blastn sample.fna
-
-# opt out and use the built-in aligners
-GMLST_ENGINE=legacy gmlst typing mlst -s vparahaemolyticus_1 -b blastn sample.fna
-
-# compare both engines and return the legacy result
-GMLST_ENGINE=shadow gmlst typing mlst -s vparahaemolyticus_1 -b blastn sample.fna
-```
-
-gseek is a core dependency (`gseek>=0.10.3`) and requires Python >= 3.12. If it
-is missing and the mode was not set explicitly, gmlst logs a warning and falls
-back to the legacy engine; an explicit `GMLST_ENGINE=gseek` or `shadow` raises
-instead.
-
-Pure-JSON output can differ only in runtime metadata and in the reported
-contig/strand when the same exact allele occurs on multiple contigs; the allele
-calls, ST, identity, and coverage are identical. TSV output is unchanged.
+All four alignment backends (`blastn`, `kma`, `minimap2`, `nucmer`) run through
+[gseek](https://github.com/indexofire/gseek) (`gseek>=0.10.3`, a core dependency)
+with gmlst's single-pass fast parsers (`src/gmlst/_gseek_parsers.py`) and custom
+FASTQ consensus modules.
 
 ## BLASTN (`blastn`)
 
