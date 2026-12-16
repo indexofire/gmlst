@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from concurrent.futures import (
     Future,
@@ -26,6 +27,9 @@ from rich.progress import (
 from gmlst.commands.common import status_console
 from gmlst.readers.sample import SampleInput
 
+# Process-local cached TypingContext initialized once per ProcessPoolExecutor worker.
+_PROCESS_WORKER_CTX: Any = None
+
 
 def _make_progress(quiet: bool) -> Progress | None:
     if quiet:
@@ -43,19 +47,61 @@ def _make_progress(quiet: bool) -> Progress | None:
     )
 
 
+def _init_process_worker(
+    probe_sample: Any,
+    base_kwargs: dict[str, Any],
+    worker_threads: int,
+) -> None:
+    """Initialize a reusable per-process :class:`TypingContext` (zero-copy mmap)."""
+    global _PROCESS_WORKER_CTX
+    from gmlst.core.pipeline import prepare_parallel_typing_context
+
+    worker_kwargs = dict(base_kwargs)
+    worker_kwargs["cds_coordinates_out"] = None
+    _PROCESS_WORKER_CTX, _ = prepare_parallel_typing_context(
+        sample_paths=[probe_sample],
+        **worker_kwargs,
+        force_reindex=False,
+        threads=worker_threads,
+    )
+
+
 def _run_process_sample_worker(
     sample_entry: Any,
     base_kwargs: dict[str, Any],
+    worker_threads: int = 1,
 ) -> list:
-    """Top-level picklable worker avoiding Python GIL on FASTQ SAM pileup."""
+    """Top-level picklable worker avoiding Python GIL across cgMLST/FASTQ samples."""
+    if _PROCESS_WORKER_CTX is not None:
+        from gmlst.core.pipeline import type_single_prepared_sample
+
+        return [type_single_prepared_sample(_PROCESS_WORKER_CTX, sample_entry)]
+
     from gmlst.core import run_typing
 
     return run_typing(
         sample_paths=[sample_entry],
         **base_kwargs,
         force_reindex=False,
-        threads=1,
+        threads=worker_threads,
         on_result=None,
+    )
+
+
+def _should_use_process_pool(
+    *,
+    shared_ctx: Any,
+    backend: str,
+    scheme_type: str,
+    prepared_inputs: list[Any],
+) -> bool:
+    """Return True when sample workers benefit from escaping the Python GIL."""
+    if getattr(shared_ctx, "use_cluster_index", False):
+        return True
+    if scheme_type in {"cgmlst", "wgmlst"}:
+        return True
+    return backend.lower() == "minimap2" and any(
+        getattr(s, "input_type", "") == "fastq" for s in prepared_inputs
     )
 
 
@@ -89,12 +135,12 @@ def execute_typing_run(
 ) -> list:
     """Run typing over all prepared samples, returning results in input order.
 
-    With ``max_workers > 1`` (and more than one sample) samples run in a
-    thread pool: per-sample backend threads are forced to 1 (a warning is
-    printed if *threads* differed), kma/minimap2 get a warm-up call to build
-    shared indexes first, and *on_result* is invoked in original input order
-    via an ordered flush. Otherwise a single serial ``run_typing_fn`` call
-    handles the whole batch with *threads* backend threads.
+    With ``max_workers > 1`` (and more than one sample), samples execute in
+    parallel using *threads* per worker: cgMLST, clustered-index FASTA, and
+    minimap2 FASTQ runs use a :class:`ProcessPoolExecutor` with per-worker
+    reused :class:`TypingContext` (zero-copy ``mmap`` hash tables, no Python
+    GIL contention), while lightweight MLST runs use a thread pool. Results are
+    flushed to *on_result* in original input order.
     """
     total = len(prepared_samples)
     progress = _make_progress(quiet or total <= 1)
@@ -122,10 +168,19 @@ def execute_typing_run(
     }
 
     if max_workers > 1 and total > 1:
-        if threads != 1:
+        worker_threads = max(1, int(threads))
+        effective_workers = min(max_workers, total)
+        cpu_count = os.cpu_count() or 0
+        if (
+            cpu_count > 0
+            and worker_threads > 1
+            and effective_workers * worker_threads > cpu_count
+        ):
             status_console.print(
-                "[yellow]Warning:[/yellow] --max-workers uses sample-level "
-                "parallelism; forcing per-sample backend threads to 1."
+                f"[yellow]Warning:[/yellow] --max-workers {effective_workers} x "
+                f"--threads {worker_threads} ({effective_workers * worker_threads}) "
+                f"exceeds detected CPU cores ({cpu_count}); consider lowering "
+                "one of them to avoid CPU oversubscription."
             )
         from gmlst.core import run_typing as _default_run_typing
 
@@ -141,11 +196,14 @@ def execute_typing_run(
                 sample_paths=prepared_samples,
                 **base_kwargs,
                 force_reindex=force_reindex,
-                threads=1,
+                threads=worker_threads,
             )
             work_items = list(prepared_inputs)
-            use_process_pool = backend.lower() == "minimap2" and any(
-                getattr(s, "input_type", "") == "fastq" for s in prepared_inputs
+            use_process_pool = _should_use_process_pool(
+                shared_ctx=shared_ctx,
+                backend=backend,
+                scheme_type=scheme_type,
+                prepared_inputs=prepared_inputs,
             )
 
             def _worker(sample_entry: Any) -> list:
@@ -156,7 +214,7 @@ def execute_typing_run(
                     sample_paths=[],
                     **base_kwargs,
                     force_reindex=force_reindex,
-                    threads=1,
+                    threads=worker_threads,
                     on_result=None,
                 )
             work_items = list(prepared_samples)
@@ -166,7 +224,7 @@ def execute_typing_run(
                     sample_paths=[sample_entry],
                     **base_kwargs,
                     force_reindex=False,
-                    threads=1,
+                    threads=worker_threads,
                     on_result=None,
                 )
 
@@ -195,16 +253,24 @@ def execute_typing_run(
             if show_progress:
                 assert progress is not None
                 task_id = progress.add_task(
-                    f"Typing ({max_workers} workers)", total=total
+                    f"Typing ({effective_workers} workers)", total=total
                 )
-            executor_cls = (
-                ProcessPoolExecutor if use_process_pool else ThreadPoolExecutor
-            )
-            with executor_cls(max_workers=max_workers) as executor:
+            if use_process_pool:
+                executor_cm: Any = ProcessPoolExecutor(
+                    max_workers=effective_workers,
+                    initializer=_init_process_worker,
+                    initargs=(work_items[0], base_kwargs, worker_threads),
+                )
+            else:
+                executor_cm = ThreadPoolExecutor(max_workers=effective_workers)
+            with executor_cm as executor:
                 for idx, sample_entry in enumerate(work_items):
                     if use_process_pool:
                         future = executor.submit(
-                            _run_process_sample_worker, sample_entry, base_kwargs
+                            _run_process_sample_worker,
+                            sample_entry,
+                            base_kwargs,
+                            worker_threads,
                         )
                     else:
                         future = executor.submit(_worker, sample_entry)

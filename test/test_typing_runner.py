@@ -77,9 +77,11 @@ def test_execute_typing_run_parallel_preserves_input_order(
     assert [result.sample_id for result in results] == ["b_sample", "a_sample"]
     assert streamed == ["b_sample", "a_sample"]
     assert calls[0]["sample_paths"] == []
-    assert calls[0]["threads"] == 1
+    assert calls[0]["threads"] == 4
     assert calls[1]["sample_paths"] == [sample_a]
+    assert calls[1]["threads"] == 4
     assert calls[2]["sample_paths"] == [sample_b]
+    assert calls[2]["threads"] == 4
 
 
 @pytest.mark.parametrize("max_workers", [1, 2])
@@ -139,13 +141,14 @@ def test_execute_typing_run_passes_identical_shared_kwargs(
     )
 
     if max_workers > 1:
-        # kma backend triggers a warm-up call plus one worker per sample.
+        # kma backend triggers a warm-up call plus one worker per sample,
+        # preserving user-requested threads per worker (e.g. 4j x 4t).
         assert len(calls) == 1 + len(samples)
         assert calls[0]["sample_paths"] == []
-        assert calls[0]["threads"] == 1
+        assert calls[0]["threads"] == 4
         for worker_call in calls[1:]:
             assert worker_call["sample_paths"]
-            assert worker_call["threads"] == 1
+            assert worker_call["threads"] == 4
             assert worker_call["force_reindex"] is False
             assert worker_call["on_result"] is None
     else:
@@ -158,3 +161,50 @@ def test_execute_typing_run_passes_identical_shared_kwargs(
         for key in SHARED_KWARGS:
             assert key in call, key
             assert call[key] == shared_values[key], (key, call.get(key))
+
+
+def test_should_use_process_pool_selection() -> None:
+    from gmlst.commands.typing_runner import _should_use_process_pool
+
+    fasta_sample = SimpleNamespace(input_type="fasta")
+    fastq_sample = SimpleNamespace(input_type="fastq")
+
+    # Clustered FASTA and cgMLST use process pool to avoid GIL contention
+    assert (
+        _should_use_process_pool(
+            shared_ctx=SimpleNamespace(use_cluster_index=True),
+            backend="minimap2",
+            scheme_type="mlst",
+            prepared_inputs=[fasta_sample],
+        )
+        is True
+    )
+    assert (
+        _should_use_process_pool(
+            shared_ctx=SimpleNamespace(use_cluster_index=False),
+            backend="minimap2",
+            scheme_type="cgmlst",
+            prepared_inputs=[fasta_sample],
+        )
+        is True
+    )
+    # minimap2 FASTQ uses process pool for NumPy SAM pileup
+    assert (
+        _should_use_process_pool(
+            shared_ctx=SimpleNamespace(use_cluster_index=False),
+            backend="minimap2",
+            scheme_type="mlst",
+            prepared_inputs=[fastq_sample],
+        )
+        is True
+    )
+    # Lightweight MLST KMA keeps lightweight ThreadPoolExecutor
+    assert (
+        _should_use_process_pool(
+            shared_ctx=SimpleNamespace(use_cluster_index=False),
+            backend="kma",
+            scheme_type="mlst",
+            prepared_inputs=[fastq_sample],
+        )
+        is False
+    )
