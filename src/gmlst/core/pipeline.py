@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
+from gmlst.calling.chew_inferred import ChewInferredAssigner, hash_inferred_sequence
+from gmlst.calling.chew_metadata import load_chew_max_allele_ids
 from gmlst.calling.st_lookup import STResult
 from gmlst.core.pipeline_prefilter import _resolve_exact_matches, _run_prefilter_phase
 from gmlst.core.pipeline_setup import _setup_typing_config
@@ -104,23 +106,45 @@ def _finalize_sample_result(
     )
     chew_cds_hashes: set[str] | None = None
     chew_cds_sequences: list[str] | None = None
+    chew_cds_genes: list[Any] | None = None
     if (
         ctx.normalized_policy == "chewbbaca"
         and ctx.chew_cds_gate
         and sample.input_type == "fasta"
         and sample.mate_path is None
     ):
-        sample_cds_hashes, sample_cds_sequences = (
-            core_mod._load_or_build_sample_cds_data(
-                sample.path,
-                cache_root=getattr(ctx.cache, "root", ctx.cache_root),
-                cds_prediction_mode=ctx.cds_prediction_mode,
-                cds_training_file=ctx.cds_training_file,
-                cds_closed_ends=ctx.cds_closed_ends,
-            )
+        chew_cds_genes = core_mod._predict_cds_genes(
+            sample.path,
+            cds_prediction_mode=ctx.cds_prediction_mode,
+            cds_training_file=ctx.cds_training_file,
+            cds_closed_ends=ctx.cds_closed_ends,
         )
-        chew_cds_hashes = set(sample_cds_hashes)
-        chew_cds_sequences = sample_cds_sequences
+        chew_cds_sequences = [gene.sequence.upper() for gene in chew_cds_genes]
+        chew_cds_hashes = {
+            hash_inferred_sequence(seq) for seq in chew_cds_sequences if seq
+        }
+
+    chew_inferred_hashes: dict[str, str] | None = (
+        {} if ctx.normalized_policy == "chewbbaca" else None
+    )
+    chew_style_calls = (
+        core_mod.classify_chew_style_calls(
+            locus_calls=locus_calls,
+            allele_files=scheme.allele_files,
+            cds_dna_hashes=chew_cds_hashes,
+            cds_sequences=chew_cds_sequences,
+            cds_genes=chew_cds_genes,
+            sample_path=(
+                sample.path
+                if sample.input_type == "fasta" and sample.mate_path is None
+                else None
+            ),
+            enforce_cds_gate=ctx.chew_cds_gate,
+            inferred_hashes_out=chew_inferred_hashes,
+        )
+        if ctx.normalized_policy == "chewbbaca"
+        else None
+    )
 
     st_result = core_mod.lookup_st(
         sample.sample_id,
@@ -129,17 +153,8 @@ def _finalize_sample_result(
         backend=backend,
         runtime_seconds=aln.runtime_seconds,
         call_policy=ctx.normalized_policy,
-        chew_style_calls=(
-            core_mod.classify_chew_style_calls(
-                locus_calls=locus_calls,
-                allele_files=scheme.allele_files,
-                cds_dna_hashes=chew_cds_hashes,
-                cds_sequences=chew_cds_sequences,
-                enforce_cds_gate=ctx.chew_cds_gate,
-            )
-            if ctx.normalized_policy == "chewbbaca"
-            else None
-        ),
+        chew_style_calls=chew_style_calls,
+        chew_inferred_hashes=chew_inferred_hashes,
     )
     return st_result, index_path
 
@@ -270,9 +285,16 @@ def _type_all_samples(
     """Type all *samples* sequentially, threading the persistent index path."""
     results: list[STResult] = []
     index_path = base_ctx.index_path
+    chew_assigner: ChewInferredAssigner | None = None
+    if base_ctx.normalized_policy == "chewbbaca":
+        chew_assigner = ChewInferredAssigner(
+            load_chew_max_allele_ids(base_ctx.scheme.allele_files)
+        )
     for sample in samples:
         ctx = base_ctx.evolve(sample=sample, index_path=index_path)
         st_result, index_path = _type_single_sample(ctx)
+        if chew_assigner is not None:
+            chew_assigner.assign_result(st_result)
         results.append(st_result)
         if on_result is not None:
             on_result(st_result)

@@ -401,3 +401,218 @@ def test_chew_size_outliers(tmp_path: Path) -> None:
             allele_files={locus: allele_file},
         )
         assert classes[locus] == expected
+
+
+def test_chew_cds_index_recovers_closest_inf_and_flags_truncated_cds_as_asm(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    locus = "LOC_CDS"
+    allele_file = tmp_path / f"{locus}.tfa"
+    ref_seq = "ATG" + "GCT" * 38 + "TAA"  # 120 bp
+    allele_file.write_text(f">{locus}_1\n{ref_seq}\n>{locus}_12\n{ref_seq}\n")
+
+    novel_seq_a = "ATG" + "GCC" + "GCT" * 37 + "TAA"  # 120 bp, 1 SNP
+    novel_seq_b = "ATG" + "GCA" + "GCT" * 37 + "TAA"  # 120 bp, different SNP
+    trunc_seq = "ATG" + "GCT" * 20 + "TAA"  # 66 bp (< 80% of 120 bp -> ASM)
+
+    call = LocusCall(
+        locus=locus,
+        allele_id="1",
+        call_type="closest",
+        confidence=0.95,
+        best_match=AlleleMatch(
+            locus=locus,
+            allele_id="1",
+            identity=99.1,
+            coverage=1.0,
+            strand="+",
+            query_contig="ctg1",
+            query_contig_length=1000,
+            query_start=100,
+            query_end=220,
+            allele_length=120,
+            allele_start=0,
+            allele_end=120,
+        ),
+    )
+
+    genes_a = [
+        SimpleNamespace(
+            contig_id="ctg1", start=101, end=220, strand="+", sequence=novel_seq_a
+        )
+    ]
+    genes_b = [
+        SimpleNamespace(
+            contig_id="ctg1", start=101, end=220, strand="+", sequence=novel_seq_b
+        )
+    ]
+    genes_trunc = [
+        SimpleNamespace(
+            contig_id="ctg1", start=101, end=166, strand="+", sequence=trunc_seq
+        )
+    ]
+
+    hashes_a: dict[str, str] = {}
+    classes_a = classify_chew_style_calls(
+        locus_calls={locus: call},
+        allele_files={locus: allele_file},
+        cds_dna_hashes=set(),
+        cds_genes=genes_a,
+        inferred_hashes_out=hashes_a,
+    )
+    assert classes_a[locus] == "INF-1"
+    assert locus in hashes_a
+
+    hashes_b: dict[str, str] = {}
+    classes_b = classify_chew_style_calls(
+        locus_calls={locus: call},
+        allele_files={locus: allele_file},
+        cds_dna_hashes=set(),
+        cds_genes=genes_b,
+        inferred_hashes_out=hashes_b,
+    )
+    assert classes_b[locus] == "INF-1"
+    assert hashes_b[locus] != hashes_a[locus]
+
+    # Truncated predicted CDS (< 80% of mode_len) is flagged as ASM, not INF.
+    hashes_t: dict[str, str] = {}
+    classes_t = classify_chew_style_calls(
+        locus_calls={locus: call},
+        allele_files={locus: allele_file},
+        cds_dna_hashes=set(),
+        cds_genes=genes_trunc,
+        inferred_hashes_out=hashes_t,
+    )
+    assert classes_t[locus] == "ASM"
+    assert locus not in hashes_t
+
+    # Missing predicted CDS at the locus coordinate is demoted to LNF.
+    classes_none = classify_chew_style_calls(
+        locus_calls={locus: call},
+        allele_files={locus: allele_file},
+        cds_dna_hashes=set(),
+        cds_genes=[],
+    )
+    assert classes_none[locus] == "LNF"
+
+
+def test_chew_inferred_assigner_matches_chewbbaca_numbering(tmp_path: Path) -> None:
+    from gmlst.calling.chew_inferred import ChewInferredAssigner, hash_inferred_sequence
+    from gmlst.calling.chew_metadata import load_chew_max_allele_ids
+    from gmlst.calling.st_lookup import STResult
+
+    locus = "LOC_INF"
+    allele_file = tmp_path / f"{locus}.tfa"
+    allele_file.write_text(
+        f">{locus}_1\nATGAAATAG\n>{locus}_12\nATGAAGTAG\n>{locus}_custom\nATGACATAG\n"
+    )
+    max_ids = load_chew_max_allele_ids({locus: allele_file})
+    assert max_ids == {locus: 12}
+
+    assigner = ChewInferredAssigner(max_ids)
+    h1 = hash_inferred_sequence("ATGACCTAG")
+    h2 = hash_inferred_sequence("ATGACGTAG")
+
+    r1 = STResult(
+        sample_id="s1",
+        scheme="demo",
+        st=None,
+        call_policy="chewbbaca",
+        chew_style_calls={locus: "INF-1", "OTHER": "5"},
+        chew_inferred_hashes={locus: h1},
+    )
+    r2 = STResult(
+        sample_id="s2",
+        scheme="demo",
+        st=None,
+        call_policy="chewbbaca",
+        chew_style_calls={locus: "INF-1", "OTHER": "LNF"},
+        chew_inferred_hashes={locus: h1},
+    )
+    r3 = STResult(
+        sample_id="s3",
+        scheme="demo",
+        st=None,
+        call_policy="chewbbaca",
+        chew_style_calls={locus: "INF-1", "OTHER": "5"},
+        chew_inferred_hashes={locus: h2},
+    )
+
+    assigner.assign_result(r1)
+    assigner.assign_result(r2)
+    assigner.assign_result(r3)
+
+    # First occurrence of h1 -> INF-13; repeat of h1 -> bare 13; distinct h2 -> INF-14
+    assert r1.chew_style_calls[locus] == "INF-13"
+    assert r2.chew_style_calls[locus] == "13"
+    assert r3.chew_style_calls[locus] == "INF-14"
+    # Non-inferred calls remain untouched
+    assert r1.chew_style_calls["OTHER"] == "5"
+    assert r2.chew_style_calls["OTHER"] == "LNF"
+
+
+def test_chew_inferred_assigner_no_cds_gate_extracts_contig_slice(
+    tmp_path: Path,
+) -> None:
+    from gmlst.calling.chew_inferred import ChewInferredAssigner
+    from gmlst.calling.st_lookup import STResult
+
+    locus = "LOC_NOCDS"
+    allele_file = tmp_path / f"{locus}.tfa"
+    allele_file.write_text(f">{locus}_1\n" + "ATG" + "GCT" * 10 + "TAA\n")
+
+    fa1 = tmp_path / "s1.fna"
+    fa2 = tmp_path / "s2.fna"
+    fa3 = tmp_path / "s3.fna"
+    seq_a = "ATG" + "GCC" + "GCT" * 9 + "TAA"
+    seq_b = "ATG" + "GCA" + "GCT" * 9 + "TAA"
+    fa1.write_text(f">c1\nAAAAA{seq_a}TTTTT\n")
+    fa2.write_text(f">c1\nAAAAA{seq_a}TTTTT\n")
+    fa3.write_text(f">c1\nAAAAA{seq_b}TTTTT\n")
+
+    call = LocusCall(
+        locus=locus,
+        allele_id="1",
+        call_type="closest",
+        confidence=0.95,
+        best_match=AlleleMatch(
+            locus=locus,
+            allele_id="1",
+            identity=97.0,
+            coverage=1.0,
+            strand="+",
+            query_contig="c1",
+            query_contig_length=46,
+            query_start=5,
+            query_end=41,
+            allele_length=36,
+            allele_start=0,
+            allele_end=36,
+        ),
+    )
+
+    assigner = ChewInferredAssigner({locus: 1})
+    assigned: list[str] = []
+    for idx, sample_fa in enumerate((fa1, fa2, fa3), start=1):
+        hashes: dict[str, str] = {}
+        classes = classify_chew_style_calls(
+            locus_calls={locus: call},
+            allele_files={locus: allele_file},
+            sample_path=sample_fa,
+            enforce_cds_gate=False,
+            inferred_hashes_out=hashes,
+        )
+        res = STResult(
+            sample_id=f"s{idx}",
+            scheme="demo",
+            st=None,
+            call_policy="chewbbaca",
+            chew_style_calls=classes,
+            chew_inferred_hashes=hashes,
+        )
+        assigner.assign_result(res)
+        assigned.append(res.chew_style_calls[locus])
+
+    assert assigned == ["INF-2", "2", "INF-3"]

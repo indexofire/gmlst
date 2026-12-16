@@ -185,6 +185,7 @@ def execute_typing_run(
         from gmlst.core import run_typing as _default_run_typing
 
         use_process_pool = False
+        chew_assigner: Any = None
         work_items: list[Any]
         if run_typing_fn is _default_run_typing:
             from gmlst.core.pipeline import (
@@ -198,6 +199,13 @@ def execute_typing_run(
                 force_reindex=force_reindex,
                 threads=worker_threads,
             )
+            if shared_ctx.normalized_policy == "chewbbaca":
+                from gmlst.calling.chew_inferred import ChewInferredAssigner
+                from gmlst.calling.chew_metadata import load_chew_max_allele_ids
+
+                chew_assigner = ChewInferredAssigner(
+                    load_chew_max_allele_ids(shared_ctx.scheme.allele_files)
+                )
             work_items = list(prepared_inputs)
             use_process_pool = _should_use_process_pool(
                 shared_ctx=shared_ctx,
@@ -243,6 +251,8 @@ def execute_typing_run(
                     if result is pending_sentinel:
                         break
                     if result is not None:
+                        if chew_assigner is not None:
+                            chew_assigner.assign_result(result)
                         on_result(result)
                     next_flush_idx += 1
 

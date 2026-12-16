@@ -79,6 +79,7 @@ class STResult:
 
     call_policy: str = "default"
     chew_style_calls: dict[str, str] = field(default_factory=dict)
+    chew_inferred_hashes: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def is_novel(self) -> bool:
@@ -242,6 +243,7 @@ def lookup_st(
     runtime_seconds: float = 0.0,
     call_policy: str = "default",
     chew_style_calls: dict[str, str] | None = None,
+    chew_inferred_hashes: dict[str, str] | None = None,
 ) -> STResult:
     """Perform ST lookup and assemble a complete :class:`STResult`.
 
@@ -276,4 +278,5 @@ def lookup_st(
         runtime_seconds=runtime_seconds,
         call_policy=call_policy,
         chew_style_calls=chew_style_calls or {},
+        chew_inferred_hashes=chew_inferred_hashes or {},
     )

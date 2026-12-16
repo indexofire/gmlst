@@ -23,8 +23,13 @@ from gmlst.scheme_load_cache import memoized, register_memo
 
 _ChewMetadataKey = tuple[tuple[str, str, int, int], ...]
 _ChewStatsMap = dict[str, tuple[int, int, int]]
+_ChewMaxIdsMap = dict[str, int]
+_ChewBundle = tuple[_ChewStatsMap, _ChewMaxIdsMap]
 _CHEW_METADATA_CACHE: OrderedDict[_ChewMetadataKey, _ChewStatsMap] = OrderedDict()
+_CHEW_MAX_IDS_CACHE: OrderedDict[_ChewMetadataKey, _ChewMaxIdsMap] = OrderedDict()
 register_memo("chew_metadata", _CHEW_METADATA_CACHE)
+register_memo("chew_max_ids", _CHEW_MAX_IDS_CACHE)
+_STATS_CACHE_VERSION = 2
 
 _AlleleSeqKey = tuple[str, int, int, str]
 _CHEW_ALLELE_SEQ_CACHE: OrderedDict[_AlleleSeqKey, str | None] = OrderedDict()
@@ -184,20 +189,25 @@ def _stats_cache_path(allele_files: dict[str, Path]) -> Path | None:
 def _load_persisted_stats(
     cache_path: Path,
     fingerprint: str,
-) -> _ChewStatsMap | None:
+) -> _ChewBundle | None:
     if not cache_path.is_file():
         return None
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        if payload.get("version") != _STATS_CACHE_VERSION:
+            return None
         if payload.get("fingerprint") != fingerprint:
             return None
         raw = payload.get("stats")
-        if not isinstance(raw, dict):
+        raw_max_ids = payload.get("max_ids")
+        if not isinstance(raw, dict) or not isinstance(raw_max_ids, dict):
             return None
-        return {
+        stats = {
             str(loc): (int(vals[0]), int(vals[1]), int(vals[2]))
             for loc, vals in raw.items()
         }
+        max_ids = {str(loc): int(val) for loc, val in raw_max_ids.items()}
+        return stats, max_ids
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return None
 
@@ -206,6 +216,7 @@ def _save_persisted_stats(
     cache_path: Path,
     fingerprint: str,
     stats: _ChewStatsMap,
+    max_ids: _ChewMaxIdsMap,
 ) -> None:
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +228,15 @@ def _save_persisted_stats(
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"fingerprint": fingerprint, "stats": stats}, fh)
+                json.dump(
+                    {
+                        "version": _STATS_CACHE_VERSION,
+                        "fingerprint": fingerprint,
+                        "stats": stats,
+                        "max_ids": max_ids,
+                    },
+                    fh,
+                )
             os.replace(tmp_path, cache_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -226,6 +245,53 @@ def _save_persisted_stats(
         # Read-only scheme directory: keep stats in memory only.
         with contextlib.suppress(OSError):
             pass
+
+
+def _metadata_key(allele_files: dict[str, Path]) -> _ChewMetadataKey:
+    return tuple(
+        sorted(
+            (
+                locus,
+                str(path),
+                path.stat().st_size,
+                path.stat().st_mtime_ns,
+            )
+            for locus, path in allele_files.items()
+        )
+    )
+
+
+def _compute_stats_and_max_ids(
+    allele_files: dict[str, Path],
+    key: _ChewMetadataKey,
+    iter_records_fn: _IterRecordsFn,
+) -> _ChewBundle:
+    cache_path = _stats_cache_path(allele_files)
+    fp = _stats_fingerprint(key) if cache_path is not None else ""
+    if cache_path is not None:
+        loaded = _load_persisted_stats(cache_path, fp)
+        if loaded is not None:
+            return loaded
+
+    stats: _ChewStatsMap = {}
+    max_ids: _ChewMaxIdsMap = {}
+    for locus, allele_file in allele_files.items():
+        lengths: list[int] = []
+        max_id = 0
+        for header, seq in iter_records_fn(allele_file):
+            lengths.append(len(seq))
+            aid = resolve_allele_id(locus, header)
+            if aid.isdigit():
+                aid_int = int(aid)
+                if aid_int > max_id:
+                    max_id = aid_int
+        if lengths:
+            stats[locus] = (min(lengths), _mode(lengths), max(lengths))
+        max_ids[locus] = max_id
+
+    if cache_path is not None:
+        _save_persisted_stats(cache_path, fp, stats, max_ids)
+    return stats, max_ids
 
 
 def load_chew_metadata(
@@ -238,34 +304,11 @@ def load_chew_metadata(
     Mapping[tuple[str, str], str],
 ]:
     """Load per-locus length stats (memoized + persisted) and lazy allele maps."""
-    key = tuple(
-        sorted(
-            (
-                locus,
-                str(path),
-                path.stat().st_size,
-                path.stat().st_mtime_ns,
-            )
-            for locus, path in allele_files.items()
-        )
-    )
+    key = _metadata_key(allele_files)
 
     def _build() -> _ChewStatsMap:
-        cache_path = _stats_cache_path(allele_files)
-        fp = _stats_fingerprint(key) if cache_path is not None else ""
-        if cache_path is not None:
-            loaded = _load_persisted_stats(cache_path, fp)
-            if loaded is not None:
-                return loaded
-
-        stats: _ChewStatsMap = {}
-        for locus, allele_file in allele_files.items():
-            lengths = [len(seq) for _, seq in iter_records_fn(allele_file)]
-            if lengths:
-                stats[locus] = (min(lengths), _mode(lengths), max(lengths))
-
-        if cache_path is not None:
-            _save_persisted_stats(cache_path, fp, stats)
+        stats, max_ids = _compute_stats_and_max_ids(allele_files, key, iter_records_fn)
+        _CHEW_MAX_IDS_CACHE[key] = max_ids
         return stats
 
     stats = memoized(_CHEW_METADATA_CACHE, key, _build)
@@ -274,3 +317,19 @@ def load_chew_metadata(
         LazyAlleleHashMap(allele_files, iter_records_fn=iter_records_fn),
         LazyAlleleSequenceMap(allele_files, iter_records_fn=iter_records_fn),
     )
+
+
+def load_chew_max_allele_ids(
+    allele_files: dict[str, Path],
+    *,
+    iter_records_fn: _IterRecordsFn = iter_fasta_records,
+) -> dict[str, int]:
+    """Return ``{locus: max_numeric_allele_id}`` (memoized + persisted)."""
+    key = _metadata_key(allele_files)
+
+    def _build() -> _ChewMaxIdsMap:
+        stats, max_ids = _compute_stats_and_max_ids(allele_files, key, iter_records_fn)
+        _CHEW_METADATA_CACHE[key] = stats
+        return max_ids
+
+    return memoized(_CHEW_MAX_IDS_CACHE, key, _build)
