@@ -18,6 +18,61 @@ from gmlst.fasta_io import iter_fasta_records
 
 _OFFSET_LOCK = threading.Lock()
 _REP_OFFSETS_CACHE: dict[tuple[str, int, int], dict[str, tuple[int, int]]] = {}
+_MAX_INDEL_LENGTH_PROBES = 32
+
+
+def _iter_indel_probe_candidates(
+    *,
+    tstart: int,
+    tend: int,
+    qlen: int,
+    qstart: int,
+    qend: int,
+    strand: str,
+    locus_lengths: tuple[int, ...],
+) -> list[tuple[int, int]]:
+    """Generate anchored genomic ``(start, end)`` slices for indel-length alleles."""
+    obs_span = tend - tstart
+    implied_span = obs_span + qstart + (qlen - qend)
+    max_delta = max(60, qlen // 4)
+
+    alt_lens: list[int] = []
+    if obs_span != qlen and obs_span in locus_lengths:
+        alt_lens.append(obs_span)
+    ranked = sorted(
+        (
+            length
+            for length in locus_lengths
+            if length != qlen
+            and length != obs_span
+            and abs(length - implied_span) <= max_delta
+        ),
+        key=lambda length: abs(length - implied_span),
+    )
+    alt_lens.extend(ranked[: _MAX_INDEL_LENGTH_PROBES - len(alt_lens)])
+
+    out: list[tuple[int, int]] = []
+    if strand == "-":
+        e5 = tend + qstart
+        s3 = tstart - (qlen - qend)
+        for length in alt_lens:
+            if length == obs_span:
+                out.append((tstart, tend))
+            out.append((e5 - length, e5))
+            out.append((s3, s3 + length))
+            out.append((tstart, tstart + length))
+            out.append((tend - length, tend))
+    else:
+        s5 = tstart - qstart
+        e3 = tend + (qlen - qend)
+        for length in alt_lens:
+            if length == obs_span:
+                out.append((tstart, tend))
+            out.append((s5, s5 + length))
+            out.append((e3 - length, e3))
+            out.append((tstart, tstart + length))
+            out.append((tend - length, tend))
+    return out
 
 
 def load_or_build_rep_offsets(reps_fasta: Path) -> dict[str, tuple[int, int]]:
@@ -135,13 +190,18 @@ def resolve_stage1_exact_matches(
     backend: str,
     scheme_type: str,
     cgmlst_refine_missing_cap: int = 0,
+    extra_matches_out: list[AlleleMatch] | None = None,
+    count_same_copy: bool = False,
 ) -> tuple[dict[str, AlleleMatch], list[str]]:
     """Resolve unambiguous exact allele matches from Stage 1 hits.
 
     Returns ``(exact_matches, stage2_loci)`` where *exact_matches* maps each
-    cleanly resolved locus to its single exact :class:`AlleleMatch` and
-    *stage2_loci* lists the remaining loci requiring full ``<locus>.tfa``
-    alignment.
+    cleanly resolved locus to its primary exact :class:`AlleleMatch` and
+    *stage2_loci* lists the remaining loci requiring Stage-2 alignment.
+    When *extra_matches_out* is provided, identical-sequence sibling allele IDs
+    (or distinct paralogous exact alleles when ``count_same_copy`` is False)
+    are appended so downstream calling produces full multi-hit exact calls
+    without needing Stage 2.
     """
     source_hits = stage1_aln.fragments if stage1_aln.fragments else stage1_aln.matches
     by_locus: dict[str, list[AlleleMatch]] = defaultdict(list)
@@ -159,6 +219,7 @@ def resolve_stage1_exact_matches(
         if not locus_frags or not locus_table:
             continue
 
+        locus_lengths = cluster_index.locus_lengths.get(locus, ())
         seen_slices: set[tuple[str, int, int, str]] = set()
         matched_alleles: dict[str, AlleleMatch] = {}
         matched_intervals: set[tuple[str, int, int]] = set()
@@ -213,6 +274,7 @@ def resolve_stage1_exact_matches(
             qend = frag.allele_end
             strand = frag.strand or "+"
 
+            frag_matched = False
             if (
                 qstart == 0
                 and qend == qlen
@@ -239,7 +301,9 @@ def resolve_stage1_exact_matches(
                             qlen,
                             seq_oriented,
                         )
-                continue
+                        frag_matched = True
+                if frag_matched:
+                    continue
 
             if contigs is None:
                 contigs = dict(iter_fasta_records(sample_path))
@@ -280,12 +344,52 @@ def resolve_stage1_exact_matches(
                         s,
                         e,
                         strand,
-                        qlen,
+                        e - s,
                         seq_oriented,
                     )
+                    frag_matched = True
 
-        if len(matched_alleles) == 1 and len(matched_intervals) == 1:
-            exact_matches[locus] = next(iter(matched_alleles.values()))
+            if not frag_matched and len(locus_lengths) > 1:
+                for s, e in _iter_indel_probe_candidates(
+                    tstart=tstart,
+                    tend=tend,
+                    qlen=qlen,
+                    qstart=qstart,
+                    qend=qend,
+                    strand=strand,
+                    locus_lengths=locus_lengths,
+                ):
+                    if s < 0 or e > contig_len or e <= s:
+                        continue
+                    slice_key = (contig, s, e, strand)
+                    if slice_key in seen_slices:
+                        continue
+                    seen_slices.add(slice_key)
+                    raw = contig_seq[s:e]
+                    seq_oriented = revcomp_iupac(raw) if strand == "-" else raw
+                    hit_ids = locus_table.get(
+                        xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
+                    )
+                    if hit_ids is not None:
+                        _record_hits(
+                            hit_ids,
+                            contig,
+                            contig_len,
+                            s,
+                            e,
+                            strand,
+                            e - s,
+                            seq_oriented,
+                        )
+                        break
+
+        if matched_alleles and (len(matched_intervals) == 1 or not count_same_copy):
+            if len(matched_alleles) == 1:
+                exact_matches[locus] = next(iter(matched_alleles.values()))
+            elif extra_matches_out is not None:
+                allele_list = list(matched_alleles.values())
+                exact_matches[locus] = allele_list[0]
+                extra_matches_out.extend(allele_list[1:])
 
     if scheme_type != "cgmlst":
         stage2_loci = [loc for loc in loci if loc not in exact_matches]

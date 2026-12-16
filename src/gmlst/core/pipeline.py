@@ -99,6 +99,8 @@ def _finalize_sample_result(
         force_reindex=ctx.force_reindex,
         min_join_overlap=ctx.min_join_overlap,
         use_cluster_index=ctx.use_cluster_index,
+        cluster_index=ctx.cluster_index,
+        cgmlst_mode=ctx.cgmlst_mode,
     )
     chew_cds_hashes: set[str] | None = None
     chew_cds_sequences: list[str] | None = None

@@ -91,19 +91,30 @@ def parse_minimap2_paf_fast(
             nmatch = int(cols[9])
             blen = int(cols[10])
 
-            nm = 0
+            nm: int | None = None
+            dv: float | None = None
             if len(cols) > 12:
                 c12 = cols[12]
                 if c12.startswith("NM:i:"):
                     nm = int(c12[5:])
-                elif len(cols) > 13:
-                    for tag in cols[13].split("\t"):
-                        if tag.startswith("NM:i:"):
-                            nm = int(tag[5:])
-                            break
+                else:
+                    if c12.startswith("dv:f:"):
+                        dv = float(c12[5:])
+                    if len(cols) > 13:
+                        for tag in cols[13].split("\t"):
+                            if tag.startswith("NM:i:"):
+                                nm = int(tag[5:])
+                                break
+                            if dv is None and tag.startswith("dv:f:"):
+                                dv = float(tag[5:])
 
-            total = nmatch + nm
-            identity = (nmatch / total * 100.0) if total > 0 else 0.0
+            if nm is not None:
+                total = nmatch + nm
+                identity = (nmatch / total * 100.0) if total > 0 else 0.0
+            elif dv is not None:
+                identity = max(0.0, min(100.0, (1.0 - dv) * 100.0))
+            else:
+                identity = (nmatch / blen * 100.0) if blen > 0 else 0.0
             coverage = ((qend - qstart) / qlen) if qlen > 0 else 0.0
             if tstart > tend:
                 tstart, tend = tend, tstart

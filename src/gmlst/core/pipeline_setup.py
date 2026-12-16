@@ -343,9 +343,13 @@ def _resolve_cds_setup(
     all_single_fasta: bool,
     use_exact_hash_prefilter: bool,
     use_cluster_index: bool,
+    cluster_index: Any | None,
+    cgmlst_mode: str,
     cds_coordinates_out: Path | None,
 ) -> tuple[str, Path | None, bool]:
     """Resolve Pyrodigal CDS prediction settings and optionally dump coordinates."""
+    from gmlst.core.cluster_typing import _ULTRAFAST_CDS_MIN_REPS_BYTES
+
     cds_prediction_mode = core._cgmlst_cds_prediction_mode()
     cds_closed_ends = core._cgmlst_cds_closed_ends()
     if chew_exact_mode:
@@ -355,9 +359,16 @@ def _resolve_cds_setup(
     effective_cds_coordinates_out = (
         cds_coordinates_out or core._cgmlst_cds_coordinates_out()
     )
+    cluster_needs_cds = (
+        use_cluster_index and scheme_type == "cgmlst" and len(scheme.loci) >= 50
+    )
+    if cluster_needs_cds and cgmlst_mode == "ultrafast" and cluster_index is not None:
+        reps_fa = cluster_index.index_dir / "alleles.fasta"
+        if reps_fa.is_file() and reps_fa.stat().st_size < _ULTRAFAST_CDS_MIN_REPS_BYTES:
+            cluster_needs_cds = False
     needs_cds = (
         use_exact_hash_prefilter
-        or (use_cluster_index and scheme_type == "cgmlst" and len(scheme.loci) >= 50)
+        or cluster_needs_cds
         or (normalized_policy == "chewbbaca" and chew_cds_gate and all_single_fasta)
         or effective_cds_coordinates_out is not None
     )
@@ -515,6 +526,7 @@ def _setup_typing_config(
             exact_hash_prefilter_enabled=exact_hash_prefilter_enabled,
         )
 
+    normalized_cgmlst_mode = cgmlst_mode.strip().lower()
     cds_prediction_mode, cds_training_file, cds_closed_ends = _resolve_cds_setup(
         core,
         scheme=scheme,
@@ -526,6 +538,8 @@ def _setup_typing_config(
         all_single_fasta=all_single_fasta,
         use_exact_hash_prefilter=idx_state.use_exact_hash_prefilter,
         use_cluster_index=use_cluster_index,
+        cluster_index=idx_state.cluster_index,
+        cgmlst_mode=normalized_cgmlst_mode,
         cds_coordinates_out=cds_coordinates_out,
     )
 
@@ -540,6 +554,7 @@ def _setup_typing_config(
         scheme_name=scheme_name,
         provider=provider,
         mode_overrides=mode_overrides,
+        cgmlst_mode=normalized_cgmlst_mode,
         scheme_type=scheme_type,
         use_prefilter=idx_state.use_prefilter,
         use_minimap2_hash_prefilter=idx_state.use_minimap2_hash_prefilter,

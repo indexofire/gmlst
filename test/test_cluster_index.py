@@ -719,3 +719,232 @@ def test_chunked_align_partitions_by_byte_budget_and_merges_losslessly(
     assert [m.locus for m in aln.matches] == ["l1", "l3"]
     assert aln.failed_loci == ["l2"]
     assert aln.runtime_seconds == pytest.approx(1.5)
+
+
+def test_cluster_stage0_retains_identical_sequence_multi_id_exact_hits(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    import xxhash
+
+    from gmlst.aligners.base import AlleleMatch
+    from gmlst.core.cluster_index import ClusteredSchemeIndex
+    from gmlst.core.cluster_stage0 import resolve_cds_exact_matches
+    from gmlst.core.gene_predictor import PredictedGene
+
+    seq = "ATG" + "GCT" * 40 + "TAA"
+    idx = ClusteredSchemeIndex(
+        index_dir=tmp_path,
+        locus_hashes={
+            "locMulti": {
+                xxhash.xxh3_128_digest(seq.encode("ascii")): ("1", "213", "441")
+            }
+        },
+        locus_lengths={"locMulti": (len(seq),)},
+        total_alleles=3,
+        representative_alleles=1,
+    )
+    fake_genes = [
+        PredictedGene(
+            "s", "g1", seq, contig_id="c1", start=10, end=10 + len(seq), strand="+"
+        )
+    ]
+    ctx = SimpleNamespace(
+        core=SimpleNamespace(
+            _exact_hash_prefilter_flag=lambda: None,
+            _predict_cds_genes=lambda *_a, **_k: fake_genes,
+        ),
+        count_same_copy=False,
+        cds_prediction_mode="single",
+        cds_training_file=None,
+        cds_closed_ends=False,
+    )
+    extra: list[AlleleMatch] = []
+    exact = resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "dummy.fna",
+        cluster_index=idx,
+        loci=["locMulti"],
+        backend="minimap2",
+        extra_matches_out=extra,
+    )
+    assert list(exact) == ["locMulti"]
+    assert exact["locMulti"].allele_id == "1"
+    assert [m.allele_id for m in extra] == ["213", "441"]
+
+
+def test_cluster_stage1_indel_length_probe_rescues_shorter_exact_allele(
+    tmp_path: Path,
+) -> None:
+    import xxhash
+
+    from gmlst.aligners.base import AlignmentResult, AlleleMatch
+    from gmlst.core.cluster_index import ClusteredSchemeIndex
+    from gmlst.core.cluster_stage1 import resolve_stage1_exact_matches
+
+    allele_short = _seq(701, 198)
+    flank = _seq(702, 100)
+    genome = tmp_path / "g.fna"
+    genome.write_text(f">c1\n{flank}{allele_short}{flank}\n", encoding="utf-8")
+
+    idx = ClusteredSchemeIndex(
+        index_dir=tmp_path,
+        locus_hashes={
+            "locIndel": {
+                xxhash.xxh3_128_digest(allele_short.encode("ascii")): ("1",),
+            }
+        },
+        locus_lengths={"locIndel": (198, 207)},
+        total_alleles=2,
+        representative_alleles=1,
+    )
+    # Simulate a 207bp rep aligning across the 198bp allele with terminal clips
+    frag = AlleleMatch(
+        locus="locIndel",
+        allele_id="229",
+        identity=96.0,
+        coverage=0.95,
+        strand="+",
+        alignment_length=198,
+        query_contig="c1",
+        query_contig_length=398,
+        query_start=100,
+        query_end=298,
+        allele_length=207,
+        allele_start=2,
+        allele_end=203,
+    )
+    stage1_aln = AlignmentResult(
+        sample_id="g",
+        matches=[frag],
+        fragments=[frag],
+        failed_loci=[],
+        backend="minimap2",
+    )
+    extra: list[AlleleMatch] = []
+    exact, stage2 = resolve_stage1_exact_matches(
+        stage1_aln=stage1_aln,
+        cluster_index=idx,
+        sample_path=genome,
+        loci=["locIndel"],
+        backend="minimap2",
+        scheme_type="cgmlst",
+        extra_matches_out=extra,
+    )
+    assert stage2 == []
+    assert list(exact) == ["locIndel"]
+    assert exact["locIndel"].allele_id == "1"
+    assert exact["locIndel"].alignment_length == 198
+
+
+def test_ultrafast_stage1_reuse_caps_non_cigar_identity_below_exact() -> None:
+    from gmlst.aligners.base import AlignmentResult, AlleleMatch
+    from gmlst.core.cluster_typing import _reuse_stage1_for_ultrafast
+
+    m_full = AlleleMatch(
+        locus="locA",
+        allele_id="1",
+        identity=100.0,
+        coverage=1.0,
+        score=100.0,
+        alignment_length=400,
+    )
+    m_other = AlleleMatch(
+        locus="locB",
+        allele_id="2",
+        identity=98.2,
+        coverage=1.0,
+        score=98.2,
+        alignment_length=400,
+    )
+    aln = AlignmentResult(
+        sample_id="s1",
+        matches=[m_full, m_other],
+        fragments=[m_full, m_other],
+        failed_loci=[],
+        backend="minimap2",
+    )
+    reused = _reuse_stage1_for_ultrafast(
+        stage1_aln=aln,
+        stage2_loci=["locA", "locC"],
+        stage1_emitted_cigar=False,
+    )
+    assert len(reused.matches) == 1
+    assert reused.matches[0].locus == "locA"
+    assert reused.matches[0].identity == pytest.approx(99.9)
+    assert reused.failed_loci == ["locC"]
+
+
+def test_balanced_selective_rescue_picks_boundary_loci_only() -> None:
+    from gmlst.aligners.base import AlignmentResult, AlleleMatch
+    from gmlst.core.cluster_typing import (
+        _merge_selective_rescue,
+        _select_balanced_rescue_loci,
+    )
+
+    clean_novel = AlleleMatch(
+        locus="locClean",
+        allele_id="1",
+        identity=99.4,
+        coverage=1.0,
+        score=99.4,
+        alignment_length=500,
+    )
+    partial_hit = AlleleMatch(
+        locus="locPartial",
+        allele_id="2",
+        identity=99.0,
+        coverage=0.80,
+        score=79.2,
+        alignment_length=400,
+    )
+    div_hit = AlleleMatch(
+        locus="locDiv",
+        allele_id="3",
+        identity=97.0,
+        coverage=1.0,
+        score=97.0,
+        alignment_length=500,
+    )
+    rep_aln = AlignmentResult(
+        sample_id="s1",
+        matches=[clean_novel, partial_hit, div_hit],
+        fragments=[],
+        failed_loci=["locMiss"],
+        backend="minimap2",
+    )
+    selected = _select_balanced_rescue_loci(
+        rep_aln=rep_aln,
+        stage2_loci=["locClean", "locPartial", "locDiv", "locMiss"],
+        min_identity=95.0,
+        min_coverage=0.95,
+        min_depth=10.0,
+        min_join_overlap=10,
+    )
+    assert selected == ["locMiss", "locPartial", "locDiv"]
+
+    rescue_match = AlleleMatch(
+        locus="locPartial",
+        allele_id="99",
+        identity=100.0,
+        coverage=1.0,
+        score=100.0,
+        alignment_length=500,
+    )
+    merged = _merge_selective_rescue(
+        rep_aln,
+        AlignmentResult(
+            sample_id="s1",
+            matches=[rescue_match],
+            fragments=[],
+            failed_loci=["locMiss"],
+            backend="minimap2",
+        ),
+        selected,
+    )
+    assert {m.locus: m.allele_id for m in merged.matches} == {
+        "locClean": "1",
+        "locPartial": "99",
+    }
+    assert merged.failed_loci == ["locMiss"]

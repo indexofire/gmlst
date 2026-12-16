@@ -307,6 +307,66 @@ def refine_ultrafast_second_pass(
             )
 
 
+def _align_blastn_clustered_reps(
+    *,
+    fallback_aligner,
+    sample: SampleInput,
+    sample_source: Path | tuple[Path, Path],
+    loci: list[str],
+    cluster_index,
+    count_same_copy: bool,
+) -> tuple[AlignmentResult, float] | None:
+    """Align *loci* via BLASTN on clustered reps with exact-hash promotion."""
+    import time
+
+    from gmlst.aligners.base import AlleleMatch
+    from gmlst.core.cluster_stage1 import (
+        load_or_build_rep_offsets,
+        resolve_stage1_exact_matches,
+        write_subset_representatives,
+    )
+    from gmlst.utils import temp_dir
+
+    reps_fasta = cluster_index.index_dir / "alleles.fasta"
+    if not reps_fasta.is_file():
+        return None
+    offsets = load_or_build_rep_offsets(reps_fasta)
+    if not offsets:
+        return None
+
+    started = time.perf_counter()
+    with temp_dir("gmlst_fallback_blastn_reps_") as tmp:
+        rep_fa = tmp / "reps.fasta"
+        if write_subset_representatives(reps_fasta, offsets, loci, rep_fa) <= 0:
+            return None
+        idx_dir = tmp / "idx"
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        index_path = fallback_aligner.index([rep_fa], idx_dir)
+        aln = fallback_aligner.align(sample_source, index_path, loci, sample.input_type)
+
+    extra_exact: list[AlleleMatch] = []
+    exact_map, _ = resolve_stage1_exact_matches(
+        stage1_aln=aln,
+        cluster_index=cluster_index,
+        sample_path=sample.path,
+        loci=loci,
+        backend="blastn",
+        scheme_type="cgmlst",
+        extra_matches_out=extra_exact,
+        count_same_copy=count_same_copy,
+    )
+    if exact_map or extra_exact:
+        aln = AlignmentResult(
+            sample_id=aln.sample_id,
+            matches=[*exact_map.values(), *extra_exact, *aln.matches],
+            failed_loci=[loc for loc in aln.failed_loci if loc not in exact_map],
+            backend=aln.backend,
+            runtime_seconds=aln.runtime_seconds,
+            fragments=aln.fragments,
+        )
+    return aln, time.perf_counter() - started
+
+
 def refine_evidence_fallback(
     *,
     locus_calls: dict[str, LocusCall],
@@ -335,6 +395,8 @@ def refine_evidence_fallback(
     logger: Logger,
     min_join_overlap: int = 10,
     use_cluster_index: bool = False,
+    cluster_index: object | None = None,
+    cgmlst_mode: str = "fast",
 ) -> None:
     fallback_backend = (
         mode_overrides.evidence_fallback_backend
@@ -349,7 +411,7 @@ def refine_evidence_fallback(
     ):
         low_conf_loci = low_confidence_loci_fn(locus_calls)
         if use_cluster_index:
-            # Stage 2 already ran full-.tfa CIGAR minimap2 on unresolved loci;
+            # Stage 2 already ran CIGAR minimap2 on unresolved loci;
             # only rescue genuinely missing/partial loci with BLASTN fallback.
             low_conf_loci = [
                 loc
@@ -369,19 +431,38 @@ def refine_evidence_fallback(
             )
             fallback_aligner.check_dependencies()
             if fallback_aligner.supports_fastq or sample.input_type == "fasta":
-                fallback_result = align_evidence_fallback_loci_fn(
-                    fallback_aligner=fallback_aligner,
-                    fallback_backend=fallback_backend,
-                    sample=sample,
-                    sample_source=sample_source,
-                    loci=sorted(low_conf_loci),
-                    scheme_allele_files=scheme.allele_files,
-                    cache=cache,
-                    scheme_name=scheme_name,
-                    provider=provider,
-                    allele_fastas=allele_fastas,
-                    force_reindex=force_reindex,
-                )
+                sorted_loci = sorted(low_conf_loci)
+                fallback_result = None
+                if (
+                    use_cluster_index
+                    and cluster_index is not None
+                    and cgmlst_mode == "fast"
+                    and fallback_backend == "blastn"
+                    and sample.input_type == "fasta"
+                    and not count_same_copy
+                ):
+                    fallback_result = _align_blastn_clustered_reps(
+                        fallback_aligner=fallback_aligner,
+                        sample=sample,
+                        sample_source=sample_source,
+                        loci=sorted_loci,
+                        cluster_index=cluster_index,
+                        count_same_copy=count_same_copy,
+                    )
+                if fallback_result is None:
+                    fallback_result = align_evidence_fallback_loci_fn(
+                        fallback_aligner=fallback_aligner,
+                        fallback_backend=fallback_backend,
+                        sample=sample,
+                        sample_source=sample_source,
+                        loci=sorted_loci,
+                        scheme_allele_files=scheme.allele_files,
+                        cache=cache,
+                        scheme_name=scheme_name,
+                        provider=provider,
+                        allele_fastas=allele_fastas,
+                        force_reindex=force_reindex,
+                    )
                 if fallback_result is not None:
                     fallback_aln, fallback_elapsed = fallback_result
                     logger.info(
@@ -395,7 +476,7 @@ def refine_evidence_fallback(
                     merge_calls_from_alignment_fn(
                         base_calls=locus_calls,
                         alignment=fallback_aln,
-                        loci=sorted(low_conf_loci),
+                        loci=sorted_loci,
                         min_identity=min_identity,
                         min_coverage=min_coverage,
                         min_depth=effective_min_depth,

@@ -77,6 +77,26 @@ def test_parse_minimap2_paf_fast_matches_legacy_parser(tmp_path: Path) -> None:
     assert minus_frags and minus_frags[0].sequence == "TTGGCCAATTGGCCAA"
 
 
+def test_parse_minimap2_paf_fast_dv_and_blen_fallback_without_nm(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "sample.fna"
+    sample.write_text(">ctg1\n" + "A" * 200 + "\n", encoding="utf-8")
+    rows = [
+        # Non-CIGAR PAF with dv:f:0.0050 -> 99.5% identity (not bogus 100%)
+        "abcZ_1\t100\t0\t100\t+\tctg1\t200\t0\t100\t85\t100\t60\ttp:A:P\tdv:f:0.0050",
+        # Non-CIGAR PAF without NM:i: or dv:f: -> nmatch / blen = 90.0%
+        "abcZ_2\t100\t0\t100\t+\tctg1\t200\t0\t100\t90\t100\t60\ttp:A:P",
+    ]
+    paf = tmp_path / "no_nm.paf"
+    paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    best, _ = parse_minimap2_paf_fast(paf, ["abcZ"], sample)
+    by_id = {m.allele_id: m for m in best}
+    assert by_id["1"].identity == pytest.approx(99.5)
+    assert by_id["2"].identity == pytest.approx(90.0)
+
+
 @pytest.mark.parametrize("count_same_copy", [False, True])
 def test_parse_blast_tsv_fast_matches_legacy_parser(
     tmp_path: Path, count_same_copy: bool

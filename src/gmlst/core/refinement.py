@@ -79,6 +79,8 @@ def _apply_post_alignment_refinements_impl(
     logger: Logger,
     min_join_overlap: int = 10,
     use_cluster_index: bool = False,
+    cluster_index: object | None = None,
+    cgmlst_mode: str = "fast",
 ) -> dict[str, LocusCall]:
     locus_calls = refine_minimap2_hash_prefilter(
         locus_calls=locus_calls,
@@ -197,6 +199,8 @@ def _apply_post_alignment_refinements_impl(
         logger=logger,
         min_join_overlap=min_join_overlap,
         use_cluster_index=use_cluster_index,
+        cluster_index=cluster_index,
+        cgmlst_mode=cgmlst_mode,
     )
 
     refine_capped_non_exact_loci(

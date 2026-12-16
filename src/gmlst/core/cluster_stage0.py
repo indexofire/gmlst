@@ -86,8 +86,16 @@ def resolve_cds_exact_matches(
     cluster_index: ClusteredSchemeIndex,
     loci: list[str],
     backend: str,
+    extra_matches_out: list[AlleleMatch] | None = None,
 ) -> dict[str, AlleleMatch]:
-    """Stage-0 Pyrodigal CDS exact-hash fast path using ``cluster_index`` xxh3_128."""
+    """Stage-0 Pyrodigal CDS exact-hash fast path using ``cluster_index`` xxh3_128.
+
+    When a single predicted CDS matches multiple identical-sequence allele IDs
+    at one locus and *extra_matches_out* is provided, the first ID is stored in
+    the returned dict and the remaining sibling :class:`AlleleMatch` records are
+    appended to *extra_matches_out* so downstream calling emits the full
+    multi-hit exact call without falling through to Stage 2.
+    """
     core_mod = getattr(ctx, "core", None)
     if core_mod is None:
         return {}
@@ -135,18 +143,38 @@ def resolve_cds_exact_matches(
         if len(entries) != 1:
             continue
         gene, hit_ids, seq = entries[0]
-        if len(hit_ids) != 1:
+        if len(hit_ids) != 1 and extra_matches_out is None:
             continue
+        strand = gene.strand or "+"
+        contig = gene.contig_id or ""
+        slice_start = gene.start if gene.start is not None else 0
+        slice_end = gene.end if gene.end is not None else len(seq)
         exact_matches[loc] = make_exact_match(
             locus=loc,
             allele_id=hit_ids[0],
-            strand=gene.strand or "+",
+            strand=strand,
             qlen=len(seq),
             backend=backend,
             seq_oriented=seq,
-            contig=gene.contig_id or "",
+            contig=contig,
             contig_len=None,
-            slice_start=gene.start if gene.start is not None else 0,
-            slice_end=gene.end if gene.end is not None else len(seq),
+            slice_start=slice_start,
+            slice_end=slice_end,
         )
+        if len(hit_ids) > 1 and extra_matches_out is not None:
+            for extra_aid in hit_ids[1:]:
+                extra_matches_out.append(
+                    make_exact_match(
+                        locus=loc,
+                        allele_id=extra_aid,
+                        strand=strand,
+                        qlen=len(seq),
+                        backend=backend,
+                        seq_oriented=seq,
+                        contig=contig,
+                        contig_len=None,
+                        slice_start=slice_start,
+                        slice_end=slice_end,
+                    )
+                )
     return exact_matches

@@ -82,6 +82,7 @@ class TypingContext:
     scheme_name: str = ""
     provider: str = ""
     mode_overrides: CgmlstModeOverrides | None = None
+    cgmlst_mode: str = "fast"
     scheme_type: str = ""
     use_prefilter: bool = False
     use_minimap2_hash_prefilter: bool = False
