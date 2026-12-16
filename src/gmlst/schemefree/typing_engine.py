@@ -7,12 +7,18 @@ tying together gene prediction, clustering, and hashing to generate profiles.
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import sys
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from gmlst.core.gene_predictor import PredictedGene, ProdigalPredictor
+from gmlst.core.gene_predictor import (
+    PredictedGene,
+    ProdigalPredictor,
+    train_pyrodigal_bytes,
+)
 from gmlst.readers.sample import SampleInput
 from gmlst.schemefree.assembly_engine import MegahitAssembler
 from gmlst.schemefree.cluster_engine import MMseqsClusterEngine
@@ -20,6 +26,30 @@ from gmlst.schemefree.config import SchemaFreeConfig
 from gmlst.schemefree.hasher import HashStrategy, HashStrategyManager
 from gmlst.schemefree.io_handler import read_scheme_json, write_scheme_json
 from gmlst.utils import temp_dir
+
+_WORKER_PREDICTOR: ProdigalPredictor | None = None
+_MIN_TRAIN_FILE_BYTES = 20_000
+
+
+def _init_prediction_worker(predictor_kwargs: dict[str, Any]) -> None:
+    """Initialize a reusable per-process :class:`ProdigalPredictor`."""
+    global _WORKER_PREDICTOR
+    _WORKER_PREDICTOR = ProdigalPredictor(**predictor_kwargs)
+
+
+def _predict_fasta_sample_worker(
+    sample_path: Path,
+    sample_id: str,
+) -> SampleGenesOutcome:
+    """Predict genes for one FASTA sample inside a worker process."""
+    assert _WORKER_PREDICTOR is not None
+    try:
+        prediction_start = time.perf_counter()
+        predicted = _WORKER_PREDICTOR.predict(sample_path, sample_id)
+        prediction_dur = time.perf_counter() - prediction_start
+    except Exception as exc:
+        raise SampleProcessingError(sample_id, "prediction", str(exc)) from exc
+    return sample_id, predicted, False, 0.0, prediction_dur
 
 
 class SampleProcessingError(RuntimeError):
@@ -105,6 +135,7 @@ class SchemeFreeTyper:
             coverage=self.config.clustering.coverage,
             cov_mode=self.config.clustering.cov_mode,
             cluster_mode=self.config.clustering.cluster_mode,
+            method=self.config.clustering.method,
             threads=self.config.clustering.threads,
             timeout_sec=self.config.clustering.timeout_sec,
         )
@@ -121,32 +152,98 @@ class SchemeFreeTyper:
         self.last_run_stats: dict[str, Any] = {}
         self.last_run_errors: list[dict[str, str]] = []
 
-    def type_sample_files(self, sample_paths: list[Path]) -> list[SampleProfile]:
+    def _is_default_predictor(self) -> bool:
+        """Return True when gene_predictor is an unpatched ProdigalPredictor."""
+        return (
+            type(self.gene_predictor) is ProdigalPredictor
+            and "predict" not in self.gene_predictor.__dict__
+        )
+
+    def _prepare_shared_training(self, sample_inputs: list[SampleInput]) -> None:
+        """Train Pyrodigal once on a representative genome when in auto/single mode."""
+        if not self._is_default_predictor():
+            return
+        mode = self.gene_predictor.mode.strip().lower()
+        if mode not in {"auto", "single"}:
+            return
+        if (
+            self.gene_predictor.training_file is not None
+            or self.gene_predictor.training_info_bytes is not None
+        ):
+            return
+        fasta_samples = [
+            s for s in sample_inputs if s.input_type == "fasta" and s.path.is_file()
+        ]
+        if not fasta_samples:
+            return
+        rep_path: Path | None = None
+        for sample in fasta_samples:
+            try:
+                if sample.path.stat().st_size >= _MIN_TRAIN_FILE_BYTES:
+                    rep_path = sample.path
+                    break
+            except OSError:
+                continue
+        if rep_path is None:
+            return
+        try:
+            trained_bytes = train_pyrodigal_bytes(rep_path)
+        except Exception:
+            trained_bytes = None
+        if trained_bytes is not None:
+            self.gene_predictor.training_info_bytes = trained_bytes
+            self.gene_predictor._cached_training_info = None
+
+    def _predictor_worker_kwargs(self) -> dict[str, Any]:
+        return {
+            "tool": self.gene_predictor.tool,
+            "mode": self.gene_predictor.mode,
+            "min_gene_len": self.gene_predictor.min_gene_len,
+            "max_gene_len": self.gene_predictor.max_gene_len,
+            "training_file": self.gene_predictor.training_file,
+            "training_info_bytes": self.gene_predictor.training_info_bytes,
+            "closed_ends": self.gene_predictor.closed_ends,
+            "prodigal_bin": self.gene_predictor.prodigal_bin,
+            "enable_fallback": self.gene_predictor.enable_fallback,
+            "timeout_sec": self.gene_predictor.timeout_sec,
+        }
+
+    def type_sample_files(
+        self,
+        sample_paths: Sequence[Path | SampleInput],
+        *,
+        on_progress: Callable[[str, int, int], None] | None = None,
+    ) -> list[SampleProfile]:
         """Run the full tgMLST pipeline over FASTA/FASTQ sample files.
 
         Stages: input parsing, optional FASTQ assembly (megahit), gene
-        prediction (Prodigal), locus clustering (mmseqs2, longest gene per
-        sample wins a locus), and allele hashing into profiles. Per-sample
-        failures are captured in ``last_run_errors`` (with stage tags)
-        instead of aborting the run; ``last_run_stats`` carries stage
-        timings and counts.
+        prediction (Prodigal/Pyrodigal), locus clustering (mmseqs2, longest
+        gene per sample wins a locus), optional core-locus presence filtering,
+        and allele hashing into profiles. Per-sample failures are captured in
+        ``last_run_errors`` (with stage tags) instead of aborting the run;
+        ``last_run_stats`` carries stage timings and counts.
         """
         run_start = time.perf_counter()
         all_genes: list[PredictedGene] = []
         sample_inputs: list[SampleInput] = []
         self.last_run_errors = []
-        for path in sample_paths:
+        for entry in sample_paths:
+            if isinstance(entry, SampleInput):
+                sample_inputs.append(entry)
+                continue
             try:
-                sample_inputs.append(SampleInput.from_path(path))
+                sample_inputs.append(SampleInput.from_path(entry))
             except Exception as exc:
                 self.last_run_errors.append(
                     {
-                        "sample_id": path.name,
+                        "sample_id": entry.name,
                         "stage": "input",
                         "severity": "error",
                         "error": str(exc),
                     }
                 )
+
+        self._prepare_shared_training(sample_inputs)
 
         sample_ids = [sample.sample_id for sample in sample_inputs]
         successful_sample_ids: list[str] = []
@@ -157,10 +254,20 @@ class SchemeFreeTyper:
             max(1, self.config.assembly.max_parallel_samples),
             max(1, len(sample_inputs)),
         )
+        total_inputs = len(sample_inputs)
+        use_process_pool = (
+            max_workers > 1
+            and total_inputs > 1
+            and self._is_default_predictor()
+            and all(s.input_type == "fasta" for s in sample_inputs)
+        )
+        if on_progress is not None and total_inputs > 0:
+            on_progress("prediction", 0, total_inputs)
+
         with temp_dir("gmlst_schemefree_") as tmp:
             temp_path = Path(tmp)
             if max_workers == 1:
-                for sample in sample_inputs:
+                for done_idx, sample in enumerate(sample_inputs, start=1):
                     try:
                         _, predicted, used_fastq, assembly_dur, prediction_dur = (
                             self._prepare_sample_genes(sample, temp_path)
@@ -174,6 +281,8 @@ class SchemeFreeTyper:
                                 "error": str(exc),
                             }
                         )
+                        if on_progress is not None:
+                            on_progress("prediction", done_idx, total_inputs)
                         continue
 
                     successful_sample_ids.append(sample.sample_id)
@@ -182,26 +291,49 @@ class SchemeFreeTyper:
                     assembly_seconds += assembly_dur
                     prediction_seconds += prediction_dur
                     all_genes.extend(predicted)
+                    if on_progress is not None:
+                        on_progress("prediction", done_idx, total_inputs)
             else:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=max_workers
-                ) as executor:
-                    future_to_index = {
-                        executor.submit(
-                            self._prepare_sample_genes, sample, temp_path
-                        ): index
-                        for index, sample in enumerate(sample_inputs)
-                    }
-                    # Store outcomes keyed by sample position (not completion
-                    # order): determinism requires replaying them in input
-                    # order below.
-                    outcomes: dict[int, SampleGenesOutcome | SampleProcessingError] = {}
-                    for future in concurrent.futures.as_completed(future_to_index):
+                outcomes: dict[int, SampleGenesOutcome | SampleProcessingError] = {}
+                if use_process_pool:
+                    executor_cm: Any = concurrent.futures.ProcessPoolExecutor(
+                        max_workers=max_workers,
+                        initializer=_init_prediction_worker,
+                        initargs=(self._predictor_worker_kwargs(),),
+                    )
+                else:
+                    executor_cm = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=max_workers
+                    )
+
+                with executor_cm as executor:
+                    if use_process_pool:
+                        future_to_index = {
+                            executor.submit(
+                                _predict_fasta_sample_worker,
+                                sample.path,
+                                sample.sample_id,
+                            ): index
+                            for index, sample in enumerate(sample_inputs)
+                        }
+                    else:
+                        future_to_index = {
+                            executor.submit(
+                                self._prepare_sample_genes, sample, temp_path
+                            ): index
+                            for index, sample in enumerate(sample_inputs)
+                        }
+                    for completed, future in enumerate(
+                        concurrent.futures.as_completed(future_to_index),
+                        start=1,
+                    ):
                         index = future_to_index[future]
                         try:
                             outcomes[index] = future.result()
                         except SampleProcessingError as exc:
                             outcomes[index] = exc
+                        if on_progress is not None:
+                            on_progress("prediction", completed, total_inputs)
 
                 # Input-order replay keeps gene order, sample order, and
                 # allele numbering identical to the serial path.
@@ -228,16 +360,27 @@ class SchemeFreeTyper:
                     prediction_seconds += prediction_dur
                     all_genes.extend(predicted)
 
+        if on_progress is not None:
+            on_progress("clustering", 0, 1)
         cluster_start = time.perf_counter()
         anchor_genes = self._build_anchor_genes()
-        assignments = self.cluster_engine.cluster_genes(all_genes + anchor_genes)
-        if anchor_genes:
-            assignments = self._remap_anchor_clusters(
-                assignments,
-                {gene.key: gene.gene_id for gene in anchor_genes},
+        exact_assignments, unmatched_genes = self._resolve_exact_scheme_genes(all_genes)
+        if unmatched_genes:
+            clustered = self.cluster_engine.cluster_genes(
+                unmatched_genes + anchor_genes
             )
+            if anchor_genes:
+                clustered = self._remap_anchor_clusters(
+                    clustered,
+                    {gene.key: gene.gene_id for gene in anchor_genes},
+                )
+            assignments = {**clustered, **exact_assignments}
+        else:
+            assignments = exact_assignments
         self._override_locus_for_exact_alleles(all_genes, assignments)
         cluster_seconds = time.perf_counter() - cluster_start
+        if on_progress is not None:
+            on_progress("clustering", 1, 1)
 
         sample_loci: dict[str, dict[str, str]] = {
             sample_id: {} for sample_id in sample_ids
@@ -250,10 +393,42 @@ class SchemeFreeTyper:
             if existing is None or len(gene.sequence) > len(existing):
                 sample_loci[gene.sample_id][locus_id] = gene.sequence
 
+        total_loci_before_filter = len(set(assignments.values()))
+        min_presence = self.config.clustering.min_presence
+        min_presence_applied = (
+            min_presence > 0.0
+            and len(successful_sample_ids) >= 3
+            and not self._scheme_hash_to_allele
+        )
+        retained_loci: set[str] | None = None
+        if min_presence_applied:
+            n_ok = len(successful_sample_ids)
+            presence_counts: dict[str, int] = {}
+            for sample_id in successful_sample_ids:
+                for locus_id in sample_loci[sample_id]:
+                    presence_counts[locus_id] = presence_counts.get(locus_id, 0) + 1
+            retained_loci = {
+                locus_id
+                for locus_id, count in presence_counts.items()
+                if (count / n_ok) >= (min_presence - 1e-12)
+            }
+            for sample_id in successful_sample_ids:
+                sample_loci[sample_id] = {
+                    locus_id: seq
+                    for locus_id, seq in sample_loci[sample_id].items()
+                    if locus_id in retained_loci
+                }
+
+        if on_progress is not None and successful_sample_ids:
+            on_progress("typing", 0, len(successful_sample_ids))
         results: list[SampleProfile] = []
-        for sample_id in successful_sample_ids:
+        for idx, sample_id in enumerate(successful_sample_ids, start=1):
             profile = self.type_sample(sample_loci[sample_id], sample_id)
             results.append(profile)
+            if on_progress is not None and (
+                idx == len(successful_sample_ids) or idx % 10 == 0
+            ):
+                on_progress("typing", idx, len(successful_sample_ids))
 
         self._scheme_max_locus_number = max(
             self._scheme_max_locus_number,
@@ -263,7 +438,9 @@ class SchemeFreeTyper:
             ),
         )
 
-        final_loci = {locus_id for locus_id in assignments.values()}
+        final_loci = (
+            retained_loci if retained_loci is not None else set(assignments.values())
+        )
         scheme_locus_ids = {gene.gene_id for gene in anchor_genes}
         self.last_run_stats = {
             "samples_total": len(sample_paths),
@@ -272,7 +449,9 @@ class SchemeFreeTyper:
             "samples_fastq": assembly_count,
             "samples_fasta": len(successful_sample_ids) - assembly_count,
             "genes_predicted": len(all_genes),
+            "loci_total_discovered": total_loci_before_filter,
             "loci_discovered": len(final_loci),
+            "min_presence_applied": min_presence if min_presence_applied else 0.0,
             "scheme_loci_anchored": len(final_loci & scheme_locus_ids),
             "novel_loci": len(final_loci - scheme_locus_ids),
             "seconds_assembly": round(assembly_seconds, 6),
@@ -286,6 +465,27 @@ class SchemeFreeTyper:
             ),
         }
         return results
+
+    def _resolve_exact_scheme_genes(
+        self,
+        genes: list[PredictedGene],
+    ) -> tuple[dict[str, str], list[PredictedGene]]:
+        """Pre-resolve genes matching loaded scheme alleles before clustering."""
+        if not self._scheme_hash_to_allele:
+            return {}, genes
+        exact_assignments: dict[str, str] = {}
+        unmatched: list[PredictedGene] = []
+        for gene in genes:
+            allele_id = self._scheme_hash_to_allele.get(
+                self._compute_hash(gene.sequence)
+            )
+            if allele_id is not None:
+                locus_id = allele_id.rsplit("_", 1)[0]
+                if locus_id in self.locus_alleles:
+                    exact_assignments[gene.key] = locus_id
+                    continue
+            unmatched.append(gene)
+        return exact_assignments, unmatched
 
     def _build_anchor_genes(self) -> list[PredictedGene]:
         """Create pseudo-genes carrying each scheme locus representative.
@@ -386,11 +586,25 @@ class SchemeFreeTyper:
         if used_fastq:
             try:
                 assembly_start = time.perf_counter()
-                input_path = self.assembly_engine.assemble(
-                    sample.path,
-                    sample.sample_id,
-                    temp_path,
+                assemble_threads = (
+                    int(self.config.clustering.threads)
+                    if str(self.config.clustering.threads).isdigit()
+                    else 1
                 )
+                if sample.mate_path is not None:
+                    input_path = self.assembly_engine.assemble(
+                        sample.path,
+                        sample.sample_id,
+                        temp_path,
+                        mate_path=sample.mate_path,
+                        threads=assemble_threads,
+                    )
+                else:
+                    input_path = self.assembly_engine.assemble(
+                        sample.path,
+                        sample.sample_id,
+                        temp_path,
+                    )
                 assembly_dur = time.perf_counter() - assembly_start
             except Exception as exc:
                 raise SampleProcessingError(
@@ -585,10 +799,11 @@ class SchemeFreeTyper:
         self.profiles = scheme.get("profiles", {})
 
     def _compute_hash(self, sequence: str) -> str:
-        """Compute hash for a sequence (for tracking)."""
-        import hashlib
-
-        clean_seq = sequence.upper().replace("-", "").replace(" ", "")
+        """Compute MD5 hash for a sequence (for tracking)."""
+        if "-" in sequence or " " in sequence:
+            clean_seq = sequence.upper().replace("-", "").replace(" ", "")
+        else:
+            clean_seq = sequence.upper()
         return hashlib.md5(clean_seq.encode()).hexdigest()
 
     def _config_to_dict(self) -> dict[str, Any]:

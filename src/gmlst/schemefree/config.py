@@ -61,6 +61,8 @@ class ClusteringConfig:
     coverage: float = 0.8
     cov_mode: int = 1
     cluster_mode: int = 0
+    method: str = "fast"
+    min_presence: float = 0.0
     threads: str = "auto"
     timeout_sec: float = 300.0
 
@@ -70,7 +72,7 @@ class GenePredictionConfig:
     """Gene prediction configuration."""
 
     tool: str = "pyrodigal"
-    mode: str = "meta"
+    mode: str = "auto"
     training_file: str | None = None
     closed_ends: bool = False
     min_gene_len: int = 100
@@ -165,6 +167,8 @@ class SchemaFreeConfig:
                 "coverage": self.clustering.coverage,
                 "cov_mode": self.clustering.cov_mode,
                 "cluster_mode": self.clustering.cluster_mode,
+                "method": self.clustering.method,
+                "min_presence": self.clustering.min_presence,
                 "threads": self.clustering.threads,
                 "timeout_sec": self.clustering.timeout_sec,
             },

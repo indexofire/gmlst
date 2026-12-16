@@ -433,3 +433,117 @@ class TestSchemeFreeDeterminism:
             "locus_1",
             f"locus_{self.SAMPLE_COUNT + 1}",
         }
+
+
+def test_min_presence_filters_accessory_loci_for_three_or_more_samples(
+    monkeypatch, tmp_path: Path
+) -> None:
+    config = SchemaFreeConfig()
+    config.clustering.min_presence = 0.95
+    typer = SchemeFreeTyper(config)
+
+    paths = []
+    for idx in range(1, 5):
+        p = tmp_path / f"s{idx}.fna"
+        p.write_text(">c1\nATCG\n")
+        paths.append(p)
+
+    def fake_predict(_path: Path, sample_id: str):
+        return [
+            PredictedGene(sample_id, "g_core", "ATCGATCG" * 6),
+            PredictedGene(sample_id, "g_acc", f"GGGGTTTT{sample_id}"),
+        ]
+
+    monkeypatch.setattr(typer.gene_predictor, "predict", fake_predict)
+    monkeypatch.setattr(
+        typer.cluster_engine,
+        "cluster_genes",
+        TestSchemeFreeDeterminism._order_sensitive_cluster,
+    )
+
+    results = typer.type_sample_files(paths)
+    assert len(results) == 4
+    # Only locus_1 (present in 4/4 = 100% >= 95%) is retained; 4 singletons dropped.
+    assert all(set(r.profile) == {"locus_1"} for r in results)
+    assert typer.last_run_stats["loci_total_discovered"] == 5
+    assert typer.last_run_stats["loci_discovered"] == 1
+    assert typer.last_run_stats["min_presence_applied"] == 0.95
+
+
+def test_load_scheme_stage0_exact_hash_skips_clustering(
+    monkeypatch, tmp_path: Path
+) -> None:
+    s1 = tmp_path / "s1.fna"
+    s1.write_text(">c1\nATCG\n")
+
+    builder = SchemeFreeTyper()
+    monkeypatch.setattr(
+        builder.gene_predictor,
+        "predict",
+        lambda _p, sid: [PredictedGene(sid, "g1", "ATCGATCG" * 6)],
+    )
+    monkeypatch.setattr(
+        builder.cluster_engine,
+        "cluster_genes",
+        lambda genes: {g.key: "locus_1" for g in genes},
+    )
+    builder.type_sample_files([s1])
+    scheme_path = tmp_path / "scheme.json"
+    builder.export_scheme(scheme_path)
+
+    retyper = SchemeFreeTyper()
+    retyper.load_scheme(scheme_path)
+    monkeypatch.setattr(
+        retyper.gene_predictor,
+        "predict",
+        lambda _p, sid: [PredictedGene(sid, "g1", "ATCGATCG" * 6)],
+    )
+
+    def boom(_genes):
+        raise AssertionError("clustering should be skipped on 100% exact scheme hits")
+
+    monkeypatch.setattr(retyper.cluster_engine, "cluster_genes", boom)
+
+    results = retyper.type_sample_files([s1])
+    assert results[0].profile == {"locus_1": "locus_1_1"}
+
+
+def test_paired_fastq_sample_input_passes_mate_path_to_assembler(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from gmlst.commands.typing_fastq import prepare_sample_paths_for_pairing
+
+    r1 = tmp_path / "sampleA_R1.fastq"
+    r2 = tmp_path / "sampleA_R2.fastq"
+    r1.write_text("@r1\nATCGATCG\n+\nFFFFFFFF\n")
+    r2.write_text("@r2\nATCGATCG\n+\nFFFFFFFF\n")
+    assembled = tmp_path / "assembled.fasta"
+    assembled.write_text(">c1\nATCGATCG\n")
+
+    typer = SchemeFreeTyper()
+    seen: dict[str, object] = {}
+
+    def fake_assemble(sample_path, sample_id, output_dir, *, mate_path=None, threads=1):
+        seen["r1"] = sample_path
+        seen["r2"] = mate_path
+        seen["threads"] = threads
+        return assembled
+
+    monkeypatch.setattr(typer.assembly_engine, "assemble", fake_assemble)
+    monkeypatch.setattr(
+        typer.gene_predictor,
+        "predict",
+        lambda _p, sid: [PredictedGene(sid, "g1", "ATCGATCG")],
+    )
+    monkeypatch.setattr(
+        typer.cluster_engine,
+        "cluster_genes",
+        lambda genes: {g.key: "locus_1" for g in genes},
+    )
+
+    paired = prepare_sample_paths_for_pairing([r1, r2])
+    assert len(paired) == 1
+    results = typer.type_sample_files(paired)
+    assert len(results) == 1
+    assert seen["r1"] == r1
+    assert seen["r2"] == r2

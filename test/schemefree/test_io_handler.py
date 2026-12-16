@@ -20,15 +20,19 @@ def test_profiles_to_tsv_with_header() -> None:
         {"sample_id": "s1", "profile": {"locus_1": "locus_1_1"}},
         {
             "sample_id": "s2",
-            "profile": {"locus_1": "locus_1_1", "locus_2": "locus_2_1"},
+            "profile": {
+                "locus_10": "locus_10_2",
+                "locus_1": "locus_1_1",
+                "locus_2": "locus_2_1",
+            },
         },
     ]
 
     text = profiles_to_tsv(profiles, include_header=True)
     lines = text.splitlines()
-    assert lines[0] == "sample\tlocus_1\tlocus_2"
-    assert lines[1] == "s1\t1\t0"
-    assert lines[2] == "s2\t1\t1"
+    assert lines[0] == "FILE\tSCHEME\tST\tlocus_1\tlocus_2\tlocus_10"
+    assert lines[1] == "s1\ttgmlst\t-\t1\t-\t-"
+    assert lines[2] == "s2\ttgmlst\t-\t1\t1\t2"
 
 
 def test_profiles_to_json() -> None:

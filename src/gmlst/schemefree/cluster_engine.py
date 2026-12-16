@@ -24,6 +24,7 @@ class MMseqsClusterEngine:
         coverage: float = 0.8,
         cov_mode: int = 1,
         cluster_mode: int = 0,
+        method: str = "fast",
         threads: str = "auto",
         mmseqs_bin: str = "mmseqs",
         enable_fallback: bool = True,
@@ -33,6 +34,7 @@ class MMseqsClusterEngine:
         self.coverage = coverage
         self.cov_mode = cov_mode
         self.cluster_mode = cluster_mode
+        self.method = method
         self.threads = threads
         self.mmseqs_bin = mmseqs_bin
         self.enable_fallback = enable_fallback
@@ -41,9 +43,11 @@ class MMseqsClusterEngine:
     def cluster_genes(self, genes: list[PredictedGene]) -> dict[str, str]:
         """Cluster genes into loci, returning ``{gene key: locus_id}``.
 
-        Uses ``mmseqs easy-cluster`` (identity/coverage per config) in a
-        temp dir; falls back to exact sequence-hash grouping when mmseqs is
-        missing or produces no cluster table (unless fallback is disabled).
+        Deduplicates exact identical DNA sequences before invoking MMseqs2
+        (``easy-linclust`` in ``fast`` mode or ``easy-cluster`` in ``sensitive``
+        mode), then expands cluster assignments back to all member genes.
+        Falls back to exact sequence-hash grouping when mmseqs is missing or
+        produces no cluster table (unless fallback is disabled).
         """
         if not genes:
             return {}
@@ -53,17 +57,36 @@ class MMseqsClusterEngine:
                 return self._fallback_cluster(genes)
             raise ImportError("mmseqs is required for schemefree clustering")
 
+        # Exact DNA pre-deduplication: identical gene sequences always belong
+        # to the same cluster and collapse N-genome redundancy by 3x-15x before
+        # MMseqs2 touches disk or k-mer tables.
+        seq_to_keys: dict[str, list[str]] = {}
+        unique_genes: list[PredictedGene] = []
+        for gene in genes:
+            seq = gene.sequence.upper()
+            bucket = seq_to_keys.get(seq)
+            if bucket is None:
+                seq_to_keys[seq] = [gene.key]
+                unique_genes.append(gene)
+            else:
+                bucket.append(gene.key)
+
+        rep_to_members = {group[0]: group for group in seq_to_keys.values()}
+        mmseqs_subcmd = (
+            "easy-cluster" if self.method == "sensitive" else "easy-linclust"
+        )
+
         with temp_dir("gmlst_schemefree_") as tmp:
             temp_path = Path(tmp)
             input_fasta = temp_path / "genes.fasta"
             result_prefix = temp_path / "clusters"
             tmp_dir = temp_path / "tmp"
 
-            self._write_genes_fasta(genes, input_fasta)
+            self._write_genes_fasta(unique_genes, input_fasta)
 
             cmd = [
                 self.mmseqs_bin,
-                "easy-cluster",
+                mmseqs_subcmd,
                 str(input_fasta),
                 str(result_prefix),
                 str(tmp_dir),
@@ -96,7 +119,7 @@ class MMseqsClusterEngine:
                     "falling back to exact-hash clustering."
                 )
                 return self._fallback_cluster(genes)
-            return self._parse_cluster_tsv(cluster_tsv)
+            return self._parse_cluster_tsv(cluster_tsv, rep_to_members=rep_to_members)
 
     def _resolve_threads(self) -> str:
         if self.threads == "auto":
@@ -104,21 +127,34 @@ class MMseqsClusterEngine:
         return self.threads
 
     def _write_genes_fasta(self, genes: list[PredictedGene], path: Path) -> None:
-        lines: list[str] = []
-        for gene in genes:
-            lines.append(f">{gene.key}")
-            lines.append(gene.sequence)
-        path.write_text("\n".join(lines) + "\n")
+        with path.open("w", encoding="utf-8") as handle:
+            for gene in genes:
+                handle.write(f">{gene.key}\n{gene.sequence}\n")
 
-    def _parse_cluster_tsv(self, cluster_tsv: Path) -> dict[str, str]:
+    def _parse_cluster_tsv(
+        self,
+        cluster_tsv: Path,
+        *,
+        rep_to_members: dict[str, list[str]] | None = None,
+    ) -> dict[str, str]:
         cluster_members: dict[str, list[str]] = {}
         assignments: dict[str, str] = {}
 
-        for line in cluster_tsv.read_text().splitlines():
-            if not line.strip():
-                continue
-            representative, member = line.split("\t", maxsplit=1)
-            cluster_members.setdefault(representative, []).append(member)
+        with cluster_tsv.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                representative, member = stripped.split("\t", maxsplit=1)
+                bucket = cluster_members.setdefault(representative, [])
+                if rep_to_members is not None:
+                    expanded = rep_to_members.get(member)
+                    if expanded is not None:
+                        bucket.extend(expanded)
+                    else:
+                        bucket.append(member)
+                else:
+                    bucket.append(member)
 
         # Canonical locus numbering: representatives are ordered by their
         # lexicographically smallest member gene key, so locus_1..locus_N are

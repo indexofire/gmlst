@@ -32,8 +32,16 @@ class MegahitAssembler:
         self.retries = max(1, retries)
         self.timeout_sec = timeout_sec
 
-    def assemble(self, sample_path: Path, sample_id: str, output_dir: Path) -> Path:
-        """Assemble one sample, returning the contigs FASTA path.
+    def assemble(
+        self,
+        sample_path: Path,
+        sample_id: str,
+        output_dir: Path,
+        *,
+        mate_path: Path | None = None,
+        threads: int = 1,
+    ) -> Path:
+        """Assemble one sample (single-end or paired-end), returning contigs FASTA.
 
         Runs megahit (with retries and a timeout); falls back to a
         read-filtering/pseudo-assembly when megahit is missing, fails, or
@@ -48,15 +56,21 @@ class MegahitAssembler:
             raise ImportError("megahit is required for schemefree FASTQ assembly")
 
         run_dir = output_dir / f"{sample_id}_megahit"
-        cmd = [
-            self.megahit_bin,
-            "-r",
-            str(sample_path),
-            "-o",
-            str(run_dir),
-            "--min-contig-len",
-            str(self.min_contig_len),
-        ]
+        cmd = [self.megahit_bin]
+        if mate_path is not None:
+            cmd.extend(["-1", str(sample_path), "-2", str(mate_path)])
+        else:
+            cmd.extend(["-r", str(sample_path)])
+        cmd.extend(
+            [
+                "-o",
+                str(run_dir),
+                "--min-contig-len",
+                str(self.min_contig_len),
+                "-t",
+                str(max(1, threads)),
+            ]
+        )
 
         last_error: Exception | None = None
         for _ in range(self.retries):

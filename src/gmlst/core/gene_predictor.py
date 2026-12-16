@@ -9,6 +9,7 @@ cgMLST exact-hash calling, chewBBACA-style policies, and scheme-free
 
 from __future__ import annotations
 
+import io
 import logging
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ except ImportError:
 _FALLBACK_WINDOW_SIZE = 900
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PredictedGene:
     """One predicted CDS with its sequence and genomic coordinates."""
 
@@ -46,6 +47,30 @@ class PredictedGene:
     def key(self) -> str:
         """Stable identity key combining sample and gene ID."""
         return f"{self.sample_id}|{self.gene_id}"
+
+
+_MIN_SINGLE_TRAIN_BP = 20_000
+
+
+def train_pyrodigal_bytes(sample_path: Path) -> bytes | None:
+    """Train Pyrodigal once on *sample_path* and return serialized TrainingInfo bytes.
+
+    Returns ``None`` if pyrodigal is unavailable or the sample has fewer than
+    20,000 bp (Prodigal's minimum for single-genome training).
+    """
+    if pyrodigal is None:
+        return None
+    contigs = [
+        record.sequence.encode("ascii") for record in FastaReader(sample_path).records()
+    ]
+    total_bp = sum(len(contig) for contig in contigs)
+    if not contigs or total_bp < _MIN_SINGLE_TRAIN_BP:
+        return None
+    finder = pyrodigal.GeneFinder(meta=False)
+    training_info = finder.train(contigs[0], *contigs[1:])
+    buf = io.BytesIO()
+    training_info.dump(buf)
+    return buf.getvalue()
 
 
 def create_pyrodigal_training_file(sample_path: Path, output_path: Path) -> Path:
@@ -85,6 +110,7 @@ class ProdigalPredictor:
         min_gene_len: int = 100,
         max_gene_len: int = 5000,
         training_file: Path | str | None = None,
+        training_info_bytes: bytes | None = None,
         closed_ends: bool = False,
         prodigal_bin: str = "prodigal",
         enable_fallback: bool = True,
@@ -95,10 +121,12 @@ class ProdigalPredictor:
         self.min_gene_len = min_gene_len
         self.max_gene_len = max_gene_len
         self.training_file = Path(training_file) if training_file is not None else None
+        self.training_info_bytes = training_info_bytes
         self.closed_ends = closed_ends
         self.prodigal_bin = prodigal_bin
         self.enable_fallback = enable_fallback
         self.timeout_sec = timeout_sec
+        self._cached_training_info: object | None = None
 
     def predict(self, sample_path: Path, sample_id: str) -> list[PredictedGene]:
         """Predict genes for a sample, applying enabled fallbacks on failure.
@@ -112,7 +140,10 @@ class ProdigalPredictor:
             try:
                 return self._predict_with_pyrodigal(sample_path, sample_id)
             except (RuntimeError, ValueError, OSError) as exc:
-                if self.enable_fallback and self.mode.strip().lower() == "single":
+                if self.enable_fallback and self.mode.strip().lower() in {
+                    "single",
+                    "auto",
+                }:
                     message = str(exc).lower()
                     if (
                         "at least 20000" in message
@@ -160,7 +191,7 @@ class ProdigalPredictor:
                     "-f",
                     "gff",
                     "-p",
-                    self.mode,
+                    "single" if self.mode.strip().lower() == "auto" else self.mode,
                     "-q",
                 ],
                 check=True,
@@ -169,6 +200,20 @@ class ProdigalPredictor:
                 timeout=self.timeout_sec,
             )
             return self._parse_predicted_genes(genes_fna, sample_id)
+
+    def _load_training_info(self) -> object | None:
+        if self._cached_training_info is not None:
+            return self._cached_training_info
+        if self.training_info_bytes is not None:
+            info = pyrodigal.TrainingInfo.load(io.BytesIO(self.training_info_bytes))
+            self._cached_training_info = info
+            return info
+        if self.training_file is not None:
+            with self.training_file.open("rb") as handle:
+                info = pyrodigal.TrainingInfo.load(handle)
+            self._cached_training_info = info
+            return info
+        return None
 
     def _predict_with_pyrodigal(
         self,
@@ -180,11 +225,21 @@ class ProdigalPredictor:
             raise ImportError("pyrodigal is required for pyrodigal gene prediction")
 
         mode = self.mode.strip().lower() if mode_override is None else mode_override
-        meta_mode = mode == "meta"
+        records = list(FastaReader(sample_path).records())
+        encoded_contigs = [record.sequence.encode("ascii") for record in records]
+
         training_info = None
-        if not meta_mode and self.training_file is not None:
-            with self.training_file.open("rb") as handle:
-                training_info = pyrodigal.TrainingInfo.load(handle)
+        if mode == "meta":
+            meta_mode = True
+        else:
+            training_info = self._load_training_info()
+            if training_info is not None:
+                meta_mode = False
+            elif mode == "auto":
+                total_bp = sum(len(contig) for contig in encoded_contigs)
+                meta_mode = total_bp < _MIN_SINGLE_TRAIN_BP
+            else:
+                meta_mode = False
 
         finder = pyrodigal.GeneFinder(
             training_info=training_info,
@@ -193,28 +248,27 @@ class ProdigalPredictor:
             min_gene=self.min_gene_len,
         )
 
-        records = list(FastaReader(sample_path).records())
-        if not meta_mode and training_info is None and records:
-            contigs = [record.sequence.encode("ascii") for record in records]
-            finder.train(contigs[0], *contigs[1:])
+        if not meta_mode and training_info is None and encoded_contigs:
+            finder.train(encoded_contigs[0], *encoded_contigs[1:])
 
         genes: list[PredictedGene] = []
         gene_index = 1
-        for record in records:
-            predicted_genes = finder.find_genes(record.sequence.encode("ascii"))
+        min_len = self.min_gene_len
+        max_len = self.max_gene_len
+        for record, contig_bytes in zip(records, encoded_contigs, strict=True):
+            predicted_genes = finder.find_genes(contig_bytes)
+            seq_id = record.seq_id
             for gene in predicted_genes:
                 sequence = gene.sequence().upper()
-                if (
-                    len(sequence) < self.min_gene_len
-                    or len(sequence) > self.max_gene_len
-                ):
+                seq_len = len(sequence)
+                if seq_len < min_len or seq_len > max_len:
                     continue
                 genes.append(
                     PredictedGene(
                         sample_id=sample_id,
                         gene_id=f"gene_{gene_index}",
                         sequence=sequence,
-                        contig_id=record.seq_id,
+                        contig_id=seq_id,
                         start=int(gene.begin),
                         end=int(gene.end),
                         strand="+" if int(gene.strand) >= 0 else "-",

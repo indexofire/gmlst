@@ -77,12 +77,12 @@ class HashStrategy(ABC):
 
     def _format_locus_allele(self, locus_id: str, sequence_key: str | int) -> str:
         locus_map = self._locus_allele_numbers.setdefault(locus_id, {})
-        if sequence_key not in locus_map:
-            next_num = (
-                max([*locus_map.values(), self._locus_highest.get(locus_id, 0)]) + 1
-            )
-            locus_map[sequence_key] = next_num
-        return f"{locus_id}_{locus_map[sequence_key]}"
+        allele_num = locus_map.get(sequence_key)
+        if allele_num is None:
+            allele_num = self._locus_highest.get(locus_id, 0) + 1
+            self._locus_highest[locus_id] = allele_num
+            locus_map[sequence_key] = allele_num
+        return f"{locus_id}_{allele_num}"
 
 
 class SafeHashStrategy(HashStrategy):
@@ -186,20 +186,23 @@ class FastHashStrategy(HashStrategy):
         # Compute hash
         seq_hash = self._hasher(clean_seq.encode()).hexdigest()
 
-        # Length index check
-        if self.use_length_index and seq_len in self.length_index:
-            for candidate_hash in self.length_index[seq_len]:
-                if candidate_hash == seq_hash:
-                    existing = self.allele_db[candidate_hash]
-                    # Prefix check
-                    if self.use_prefix_check:
-                        prefix = clean_seq[: self.prefix_length]
-                        if prefix == existing["prefix"]:
-                            existing["count"] += 1
-                            return self._format_locus_allele(locus_id, candidate_hash)
-                    else:
-                        existing["count"] += 1
-                        return self._format_locus_allele(locus_id, candidate_hash)
+        # Length index check (O(1) set lookup)
+        if self.use_length_index:
+            bucket = self.length_index.get(seq_len)
+            if bucket is not None and seq_hash in bucket:
+                existing = self.allele_db[seq_hash]
+                if not self.use_prefix_check or (
+                    clean_seq[: self.prefix_length] == existing["prefix"]
+                ):
+                    existing["count"] += 1
+                    return self._format_locus_allele(locus_id, seq_hash)
+        elif seq_hash in self.allele_db:
+            existing = self.allele_db[seq_hash]
+            if not self.use_prefix_check or (
+                clean_seq[: self.prefix_length] == existing["prefix"]
+            ):
+                existing["count"] += 1
+                return self._format_locus_allele(locus_id, seq_hash)
 
         # New allele
         return self._create_allele(seq_hash, clean_seq, seq_len, locus_id)

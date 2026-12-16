@@ -7,15 +7,27 @@ from pathlib import Path
 from typing import Any
 
 
-def _normalize_allele_call(locus: str, call: Any) -> str:
+def _trailing_int(identifier: str) -> int:
+    try:
+        return int(identifier.rsplit("_", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _locus_sort_key(locus_id: str) -> tuple[int, str]:
+    """Natural numeric locus order (locus_1, locus_2, ..., locus_10)."""
+    return (_trailing_int(locus_id), locus_id)
+
+
+def _normalize_allele_call(locus: str, call: Any, *, missing: str = "0") -> str:
     if call is None:
-        return "0"
+        return missing
     if isinstance(call, int):
         return str(call)
 
     call_str = str(call).strip()
     if call_str in {"", "-"}:
-        return "0"
+        return missing
     if call_str.isdigit():
         return call_str
 
@@ -46,16 +58,26 @@ def profiles_to_json(profiles: list[dict[str, Any]]) -> str:
     return json.dumps(normalized, indent=2)
 
 
-def profiles_to_tsv(profiles: list[dict[str, Any]], include_header: bool = True) -> str:
-    """Render profiles as sample-by-locus TSV over the union of loci.
+def profiles_to_tsv(
+    profiles: list[dict[str, Any]],
+    include_header: bool = True,
+    *,
+    scheme_name: str = "tgmlst",
+) -> str:
+    """Render profiles as an mlst/cgmlst-compatible TSV over the union of loci.
 
+    Columns: ``FILE  SCHEME  ST  <loci in natural numeric order>``.
     Allele calls are normalized to bare numbers where possible; missing
-    calls become "0".
+    calls become ``"-"``.
     """
-    all_loci = sorted({locus for p in profiles for locus in p.get("profile", {})})
+    all_loci = sorted(
+        {locus for p in profiles for locus in p.get("profile", {})},
+        key=_locus_sort_key,
+    )
     lines: list[str] = []
     if include_header:
-        lines.append("sample\t" + "\t".join(all_loci))
+        header_cols = ["FILE", "SCHEME", "ST", *all_loci]
+        lines.append("\t".join(header_cols))
 
     for profile in profiles:
         sample_id = str(profile.get("sample_id", ""))
@@ -63,9 +85,11 @@ def profiles_to_tsv(profiles: list[dict[str, Any]], include_header: bool = True)
         if not isinstance(calls_map, dict):
             calls_map = {}
         calls = [
-            _normalize_allele_call(locus, calls_map.get(locus)) for locus in all_loci
+            _normalize_allele_call(locus, calls_map.get(locus), missing="-")
+            for locus in all_loci
         ]
-        lines.append(sample_id + "\t" + "\t".join(calls))
+        row_cols = [sample_id, scheme_name, "-", *calls]
+        lines.append("\t".join(row_cols))
 
     return "\n".join(lines)
 

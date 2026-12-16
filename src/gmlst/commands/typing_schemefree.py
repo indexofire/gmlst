@@ -4,9 +4,21 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import click
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 
 from gmlst.commands.common import (
     HELP_SETTINGS,
@@ -14,11 +26,13 @@ from gmlst.commands.common import (
     err_console,
     status_console,
 )
+from gmlst.commands.typing_fastq import prepare_sample_paths_for_pairing
 from gmlst.commands.typing_schemefree_exit import (
     count_errors_by_stage,
     schemefree_exit_decision,
 )
 from gmlst.genbank_io import ensure_fasta_samples
+from gmlst.readers.sample import SampleInput
 from gmlst.schema_versions import TGMLST_PROFILES_V1, TGMLST_STATS_V1
 from gmlst.schemefree import (
     SchemaFreeConfig,
@@ -77,8 +91,37 @@ def _normalize_profile_dicts(
     return normalized
 
 
+def _make_tgmlst_progress(quiet: bool) -> Progress | None:
+    if quiet:
+        return None
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        transient=False,
+        console=status_console,
+    )
+
+
+def _format_pretty_profiles(profiles: list[Any], total_loci: int) -> str:
+    lines: list[str] = []
+    for p in profiles:
+        if total_loci > 0:
+            pct = 100.0 * p.loci_count / total_loci
+            lines.append(
+                f"{p.sample_id}: scheme=tgmlst loci={p.loci_count}/{total_loci} "
+                f"({pct:.1f}%)"
+            )
+        else:
+            lines.append(f"{p.sample_id}: {p.loci_count} loci")
+    return "\n".join(lines)
+
+
 def _run_schemefree_typing(
-    samples: list[Path],
+    samples: Sequence[Path | SampleInput],
     hash_strategy: str,
     fmt: str,
     output: Path | None,
@@ -92,17 +135,36 @@ def _run_schemefree_typing(
     error_report_path: Path | None,
     fail_on_error: bool,
     summary_report_path: Path | None,
+    *,
+    min_id: float = 95.0,
+    min_cov: float = 0.80,
+    min_presence: float = 0.95,
+    prediction_mode: str = "auto",
+    cluster_mode: str = "fast",
+    quiet: bool = False,
 ) -> int:
     config = SchemaFreeConfig()
     config.hash.strategy = hash_strategy
+    config.clustering.min_seq_id = min_id / 100.0
+    config.clustering.coverage = min_cov
+    config.clustering.min_presence = min_presence
+    config.clustering.method = cluster_mode
+    config.gene_prediction.mode = prediction_mode
+
     if max_workers is None and threads is not None:
         max_workers = threads
     if max_workers is not None:
         config.assembly.max_parallel_samples = max_workers
     if threads is not None:
-        config.clustering.threads = str(threads)
+        effective_threads = threads
+        if max_workers is not None and threads == 1 and max_workers > 1:
+            effective_threads = max_workers
+        config.clustering.threads = str(effective_threads)
+    elif max_workers is not None:
+        config.clustering.threads = str(max_workers)
     if assemble_timeout is not None:
         config.assembly.assemble_timeout_sec = assemble_timeout
+
     typer = SchemeFreeTyper(config)
 
     if load_scheme_path:
@@ -115,13 +177,40 @@ def _run_schemefree_typing(
             )
             sys.exit(1)
 
-    profiles = typer.type_sample_files(samples)
+    prepared: list[Path | SampleInput] = (
+        prepare_sample_paths_for_pairing([p for p in samples if isinstance(p, Path)])
+        if all(isinstance(p, Path) for p in samples)
+        else list(samples)
+    )
+    progress = _make_tgmlst_progress(quiet or len(prepared) <= 1)
+    if progress is not None:
+        stage_tasks: dict[str, TaskID] = {}
+        stage_labels = {
+            "prediction": f"Predicting genes ({config.assembly.max_parallel_samples}w)",
+            "clustering": f"Clustering loci ({cluster_mode})",
+            "typing": "Hashing alleles",
+        }
+
+        def _on_progress(stage: str, completed: int, total: int) -> None:
+            task_id = stage_tasks.get(stage)
+            if task_id is None:
+                task_id = progress.add_task(
+                    stage_labels.get(stage, stage), total=max(1, total)
+                )
+                stage_tasks[stage] = task_id
+            progress.update(task_id, completed=completed, total=max(1, total))
+
+        with progress:
+            profiles = typer.type_sample_files(prepared, on_progress=_on_progress)
+    else:
+        profiles = typer.type_sample_files(prepared)
 
     if save_scheme_path:
         typer.export_scheme(save_scheme_path)
 
+    total_loci = int(typer.last_run_stats.get("loci_discovered", 0))
     if fmt == "pretty":
-        output_text = "\n".join(f"{p.sample_id}: {p.loci_count} loci" for p in profiles)
+        output_text = _format_pretty_profiles(profiles, total_loci)
     else:
         profile_dicts = [p.to_dict() for p in profiles]
         if fmt == "json":
@@ -191,6 +280,44 @@ def _run_schemefree_typing(
     required=True,
 )
 @click.option(
+    "--min-id",
+    default=95.0,
+    show_default=True,
+    type=click.FloatRange(min=50.0, max=100.0),
+    help="Minimum percent identity for locus clustering.",
+)
+@click.option(
+    "--min-cov",
+    default=0.80,
+    show_default=True,
+    type=click.FloatRange(min=0.1, max=1.0),
+    help="Minimum sequence coverage (0-1) for locus clustering.",
+)
+@click.option(
+    "--min-presence",
+    default=0.95,
+    show_default=True,
+    type=click.FloatRange(min=0.0, max=1.0),
+    help=(
+        "Minimum fraction of samples carrying a locus to retain it when >=3 "
+        "samples are typed (0 keeps all pan-genome loci)."
+    ),
+)
+@click.option(
+    "--prediction-mode",
+    default="auto",
+    show_default=True,
+    type=click.Choice(["auto", "single", "meta"], case_sensitive=False),
+    help="Pyrodigal gene prediction mode (auto uses shared single-genome model).",
+)
+@click.option(
+    "--cluster-mode",
+    default="fast",
+    show_default=True,
+    type=click.Choice(["fast", "sensitive"], case_sensitive=False),
+    help="MMseqs2 clustering mode (fast=linclust, sensitive=cluster).",
+)
+@click.option(
     "--format",
     "fmt",
     default="tsv",
@@ -247,8 +374,9 @@ def _run_schemefree_typing(
     "-j",
     "--jobs",
     "max_workers",
-    type=int,
-    help="Override schemefree max parallel samples.",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Number of samples to process in parallel (default: 1, or -t if set).",
 )
 @click.option("--max-workers", "max_workers", type=int, hidden=True)
 @click.option("--schemefree-max-workers", "max_workers", type=int, hidden=True)
@@ -257,7 +385,9 @@ def _run_schemefree_typing(
     "threads",
     "-t",
     type=click.IntRange(min=1),
-    help="MMseqs clustering threads for tgMLST.",
+    default=1,
+    show_default=True,
+    help="Threads for MMseqs clustering / FASTQ assembly.",
 )
 @click.option(
     "--assemble-timeout",
@@ -304,6 +434,11 @@ def _run_schemefree_typing(
 )
 def cmd_typing_tgmlst(
     samples: tuple[Path, ...],
+    min_id: float,
+    min_cov: float,
+    min_presence: float,
+    prediction_mode: str,
+    cluster_mode: str,
     fmt: str,
     output: Path | None,
     no_header: bool,
@@ -313,7 +448,7 @@ def cmd_typing_tgmlst(
     load_scheme: Path | None,
     show_stats: bool,
     max_workers: int | None,
-    threads: int | None,
+    threads: int,
     assemble_timeout: float | None,
     error_report: Path | None,
     fail_on_error: bool,
@@ -339,6 +474,12 @@ def cmd_typing_tgmlst(
             error_report_path=error_report,
             fail_on_error=fail_on_error,
             summary_report_path=summary_report,
+            min_id=min_id,
+            min_cov=min_cov,
+            min_presence=min_presence,
+            prediction_mode=prediction_mode.lower(),
+            cluster_mode=cluster_mode.lower(),
+            quiet=quiet,
         )
     if exit_code != 0:
         sys.exit(exit_code)
