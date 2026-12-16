@@ -60,8 +60,9 @@ def test_typing_subcommand_specific_options() -> None:
     assert "--threads" in tgmlst_help.output
     assert "--provider" not in mlst_help.output
     assert "--provider" not in cgmlst_help.output
-    assert "--max-workers" in mlst_help.output
-    assert "--max-workers" in cgmlst_help.output
+    assert "-j, --jobs" in mlst_help.output
+    assert "-j, --jobs" in cgmlst_help.output
+    assert "-j, --jobs" in tgmlst_help.output
     assert "--prefilter-k" in cgmlst_help.output
     assert "--prefilter-top-n" in cgmlst_help.output
     assert "--prefilter-min-loci-fraction" in cgmlst_help.output
@@ -361,21 +362,23 @@ def test_typing_cgmlst_max_workers_option_forwarded(
     )
 
     runner = CliRunner()
-    result = runner.invoke(
-        main,
-        [
-            "typing",
-            "cgmlst",
-            "-s",
-            "vparahaemolyticus_3",
-            "--max-workers",
-            "4",
-            str(sample),
-        ],
-    )
+    for flag in ("-j", "--jobs", "--max-workers"):
+        captured.clear()
+        result = runner.invoke(
+            main,
+            [
+                "typing",
+                "cgmlst",
+                "-s",
+                "vparahaemolyticus_3",
+                flag,
+                "4",
+                str(sample),
+            ],
+        )
 
-    assert result.exit_code == 0
-    assert captured["max_workers"] == 4
+        assert result.exit_code == 0
+        assert captured["max_workers"] == 4
 
 
 def test_typing_cgmlst_mode_option_forwarded(monkeypatch, tmp_path: Path) -> None:

@@ -279,7 +279,7 @@ Use these rules as a starting point:
 - small to medium FASTA schemes, start with `fast` or `balanced`
 - large FASTA schemes, start with `ultrafast`
 - FASTQ, use `-b kma` and set `-t 8` to `-t 16` when CPU is available
-- many samples, add `--max-workers` for sample-level parallelism
+- many samples, add `--jobs` for sample-level parallelism
 
 Examples:
 
@@ -287,7 +287,7 @@ Examples:
 # Large scheme, fast assembly path
 gmlst typing cgmlst -s vparahaemolyticus_3 \
   --cgmlst-mode ultrafast \
-  --max-workers 4 \
+  --jobs 4 \
   samples/*.fna
 
 # FASTQ run with tuned threads
@@ -297,7 +297,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 \
 
 Operational caveats:
 
-- `--max-workers > 1` switches to sample-level parallelism, which means per-sample backend threads are reduced to `1`
+- `--jobs > 1` switches to sample-level parallelism, which means per-sample backend threads are reduced to `1`
 - `--cds-coordinates-out` is intended for single-worker runs
 - `nucmer` ignores thread settings
 
@@ -308,7 +308,7 @@ For schemes with 1000 or more loci:
 - prefer `ultrafast` for FASTA assemblies
 - expect the prefilter to matter more when the candidate space is still manageable
 - remember that prefilter auto-skip can trigger above the configured threshold
-- use `--max-workers` carefully, because each sample can still be expensive on its own
+- use `--jobs` carefully, because each sample can still be expensive on its own
 
 For very large schemes, the fastest run is not always the one with the most workers. You usually get better throughput by balancing sample-level parallelism with enough threads for the active backend.
 

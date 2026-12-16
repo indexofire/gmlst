@@ -79,7 +79,7 @@ gmlst typing -s schemefree sample.fna
 - `--cache-dir PATH` — 覆盖缓存目录
 - `--force-reindex` — 重建比对器索引
 - `-t, --threads INTEGER`
-- `--max-workers INTEGER`（样本级并行数）
+- `-j, --jobs INTEGER`（样本级并行数）
 - `--max-depth FLOAT` — FASTQ 重采样到此深度（默认 100，`0` = 禁用，仅 FASTQ）
 - `--count-same-copy` — 将同等位基因多拷贝（`23*`）展开为逗号记法
 - `--detail` — 在 TSV 输出中显示 contig 位置信息（仅 FASTA）
@@ -161,7 +161,7 @@ tgmlst 选项（无方案分型）：
 - `--save-scheme PATH`
 - `--load-scheme PATH`
 - `--stats`
-- `--max-workers INTEGER`
+- `-j, --jobs INTEGER`
 - `--assemble-timeout FLOAT`
 - `--error-report PATH`
 - `--fail-on-error`

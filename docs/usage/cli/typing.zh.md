@@ -30,7 +30,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | `--force-reindex` | 重建后端索引。 | 关闭 |
 | `--no-header` | 不输出 TSV 表头。 | 关闭 |
 | `-t, --threads INTEGER` | 后端使用的线程数。 | `1` |
-| `--max-workers INTEGER` | 样本级并行 worker 数。 | `1` |
+| `-j, --jobs INTEGER` | 样本级并行 worker 数。 | `1` |
 | `--count-same-copy` | 统计同 allele 的 multicopy 命中，目前主要用于 `blastn`，并显示 `1,1` 这类记法。 | 关闭 |
 | `-q, --quiet` | 仅保留错误输出。 | 关闭 |
 | `--novel-allele` | 把 novel allele 序列写入 `{locus}_novel.fasta`。 | 关闭 |
@@ -77,7 +77,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | `--force-reindex` | 重建后端索引。 | 关闭 |
 | `--no-header` | 不输出 TSV 表头。 | 关闭 |
 | `-t, --threads INTEGER` | 后端使用的线程数。 | `1` |
-| `--max-workers INTEGER` | 样本级并行 worker 数。 | `1` |
+| `-j, --jobs INTEGER` | 样本级并行 worker 数。 | `1` |
 | `--count-same-copy` | 统计同 allele 的 multicopy 命中，目前主要用于 `blastn`。 | 关闭 |
 | `-q, --quiet` | 仅保留错误输出。 | 关闭 |
 | `--prefilter-k INTEGER` | cgMLST 组装预过滤使用的 k-mer 长度。 | `31` |
@@ -157,7 +157,7 @@ gmlst typing tgmlst [OPTIONS] SAMPLES...
 | `--save-scheme PATH` | 把发现到的 scheme-free 方案写成 JSON。 | 无 |
 | `--load-scheme PATH` | 在分型前加载已有的 scheme-free 方案 JSON。 | 无 |
 | `--stats` | 把流程运行统计输出到标准错误（stderr）。 | 关闭 |
-| `--max-workers INTEGER` | 覆盖 scheme-free 流程的样本级并行数。 | 无 |
+| `-j, --jobs INTEGER` | 覆盖 scheme-free 流程的样本级并行数。 | 无 |
 | `-t, --threads INTEGER` | 控制 tgMLST 中 MMseqs 聚类线程数。 | 无 |
 | `--assemble-timeout FLOAT` | 覆盖 scheme-free 组装阶段超时时间，单位为秒。 | 无 |
 | `--error-report PATH` | 把每个样本的 scheme-free 错误写入 JSON。 | 无 |

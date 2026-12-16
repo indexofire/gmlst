@@ -17,7 +17,7 @@ docker run --rm -v "$PWD:/data" indexofire/gmlst:latest \
 # 批量：16 并行样本 + 持久化 scheme 缓存
 docker run --rm -v "$PWD:/data" -v "$PWD/.gmlst-cache:/home/mambauser/.cache/gmlst" \
     indexofire/gmlst:latest \
-    typing mlst -s saureus_1 -t 1 --max-workers 16 /data/assemblies/*.fna -o /data/batch.tsv
+    typing mlst -s saureus_1 -t 1 --jobs 16 /data/assemblies/*.fna -o /data/batch.tsv
 ```
 
 每个发布版本均有对应标签（`indexofire/gmlst:0.5.2`、`0.5` 等）。镜像构建内置冒烟测试（`gmlst --version`、`blastn`、`minimap2`、`kma`）——见 `.github/workflows/docker.yml`。
@@ -42,7 +42,7 @@ nextflow run gmlst_mlst.nf \
     -resume
 ```
 
-该 process 输出每样本的 TSV + JSON 及用于溯源的 `versions.yml`。附加 CLI 参数通过 `--args "--minscore 50"` 传入。云端执行器上让 Nextflow 按样本扇出；每个任务内 gmlst 保持单样本运行（无需 `--max-workers`）。
+该 process 输出每样本的 TSV + JSON 及用于溯源的 `versions.yml`。附加 CLI 参数通过 `--args "--minscore 50"` 传入。云端执行器上让 Nextflow 按样本扇出；每个任务内 gmlst 保持单样本运行（无需 `--jobs`）。
 
 ## Snakemake
 
@@ -54,7 +54,7 @@ snakemake -j 16 --use-singularity --config scheme=saureus_1 sample_dir=data/asse
 
 ## 并行策略建议
 
-- 单机批量运行以 `--max-workers N` 为主要加速手段（实测数据见 README）。
+- 单机批量运行以 `--jobs N` 为主要加速手段（实测数据见 README）。
 - 工作流引擎中优先做任务级扇出（每任务一个样本）——每个任务内 gmlst 单样本、默认线程，资源申请可预测。
 - 挂载持久缓存（`GMLST_CACHE_DIR` 或默认 `~/.cache/gmlst`），使 scheme 只在每个流水线实例中下载一次，而非每个任务一次。
 

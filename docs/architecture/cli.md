@@ -26,7 +26,7 @@ Typing commands are implemented in `src/gmlst/commands/typing.py`. This module h
 - streaming versus final output
 - optional novel allele/profile extraction
 
-`src/gmlst/commands/typing_runner.py` adds sample-level parallel execution. When `--max-workers` is used, it forces per-sample backend threads to `1` and fans work out across samples.
+`src/gmlst/commands/typing_runner.py` adds sample-level parallel execution. When `--jobs` is used, it forces per-sample backend threads to `1` and fans work out across samples.
 
 ### Scheme command responsibilities
 

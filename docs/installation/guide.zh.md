@@ -201,7 +201,7 @@ docker run --rm -v $(pwd):/data indexofire/gmlst:latest \
 
 # 批量处理
 docker run --rm -v $(pwd):/data indexofire/gmlst:latest \
-  typing mlst -s saureus_1 --max-workers 4 /data/samples/*.fasta -o results.tsv
+  typing mlst -s saureus_1 --jobs 4 /data/samples/*.fasta -o results.tsv
 ```
 
 #### 运行 Web 可视化

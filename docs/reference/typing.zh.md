@@ -70,7 +70,7 @@ gmlst scheme list -n aureus
 可以先试这些命令：
 
 ```bash
-gmlst typing mlst -s saureus_1 --max-workers 4 samples/*.fasta -o results.tsv
+gmlst typing mlst -s saureus_1 --jobs 4 samples/*.fasta -o results.tsv
 gmlst typing cgmlst -s vparahaemolyticus_3 -t 8 sample.fasta
 ```
 
@@ -166,7 +166,7 @@ sample2.fna saureus_1   -   1     ~2    3?    -    1    1    1
 | 断裂组装上的 MLST 出现部分调用 | 对原始 reads 用 `-b kma` |
 | cgMLST FASTA 出现大量 `~` | `--cgmlst-mode balanced` 或 `-b blastn` |
 | 疑似旁系同源/多拷贝 | `-b blastn --count-same-copy` |
-| 方案很大、时间有限 | 跨样本使用 `--max-workers` |
+| 方案很大、时间有限 | 跨样本使用 `--jobs` |
 
 ## 区分“方案选错”和“组装质量差”
 

@@ -18,7 +18,7 @@ gmlst typing mlst -s saureus_1 -b blastn -t 8 sample.fasta
 gmlst scheme list --cache-dir /data/gmlst-cache
 
 # Increase sample-level parallelism
-gmlst typing cgmlst -s vparahaemolyticus_3 --max-workers 4 samples/*.fasta
+gmlst typing cgmlst -s vparahaemolyticus_3 --jobs 4 samples/*.fasta
 ```
 
 ### Environment variables

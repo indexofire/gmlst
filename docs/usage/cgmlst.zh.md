@@ -275,7 +275,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 sample.fna
 - 小到中等规模 FASTA scheme：先试 `fast` 或 `balanced`
 - 大型 FASTA scheme：优先试 `ultrafast`
 - FASTQ：优先使用 `-b kma`，线程数通常设为 `8` 到 `16`
-- 批量样本：使用 `--max-workers` 进行样本级并行
+- 批量样本：使用 `--jobs` 进行样本级并行
 
 示例：
 
@@ -283,7 +283,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 sample.fna
 # 大 scheme，偏向快速的 assembly 路径
 gmlst typing cgmlst -s vparahaemolyticus_3 \
   --cgmlst-mode ultrafast \
-  --max-workers 4 \
+  --jobs 4 \
   samples/*.fna
 
 # FASTQ + 线程调优
@@ -293,7 +293,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 \
 
 运行层面的注意点：
 
-- `--max-workers > 1` 表示启用样本级并行，此时每个样本的后端线程会降为 `1`
+- `--jobs > 1` 表示启用样本级并行，此时每个样本的后端线程会降为 `1`
 - `--cds-coordinates-out` 更适合单 worker 运行
 - `nucmer` 不会使用线程设置
 
@@ -304,7 +304,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 \
 - FASTA 组装优先考虑 `ultrafast`
 - 规模越大，prefilter 的意义通常越明显
 - 但也要注意超过阈值后可能自动跳过 prefilter
-- `--max-workers` 不一定越大越快，要结合后端线程一起平衡
+- `--jobs` 不一定越大越快，要结合后端线程一起平衡
 
 对于非常大的 scheme，最快的配置通常不是“worker 越多越好”，而是让样本级并行和每样本线程数达到合理平衡。
 

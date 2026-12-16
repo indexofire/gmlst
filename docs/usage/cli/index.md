@@ -79,7 +79,7 @@ gmlst typing -s schemefree sample.fna
 - `--cache-dir PATH` — override cache directory
 - `--force-reindex` — rebuild the aligner index
 - `-t, --threads INTEGER`
-- `--max-workers INTEGER` (sample-level parallel workers)
+- `-j, --jobs INTEGER` (sample-level parallel workers)
 - `--max-depth FLOAT` — subsample FASTQ to this depth (default 100, `0` disables)
 - `--count-same-copy` — expand same-allele multicopy (`23*`) into comma notation
 - `--detail` — show contig position info in TSV output (FASTA only)
@@ -166,7 +166,7 @@ Additional tuning:
 - `--save-scheme PATH`
 - `--load-scheme PATH`
 - `--stats`
-- `--max-workers INTEGER`
+- `-j, --jobs INTEGER`
 - `--assemble-timeout FLOAT`
 - `--error-report PATH`
 - `--fail-on-error`

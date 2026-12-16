@@ -17,7 +17,7 @@ docker run --rm -v "$PWD:/data" indexofire/gmlst:latest \
 # Batch with 16 parallel samples and reuse a persistent scheme cache
 docker run --rm -v "$PWD:/data" -v "$PWD/.gmlst-cache:/home/mambauser/.local/share/gmlst" \
     indexofire/gmlst:latest \
-    typing mlst -s saureus_1 -t 1 --max-workers 16 /data/assemblies/*.fna -o /data/batch.tsv
+    typing mlst -s saureus_1 -t 1 --jobs 16 /data/assemblies/*.fna -o /data/batch.tsv
 ```
 
 Version-pinned images are tagged per release (`indexofire/gmlst:0.5.2`, `0.5`, …). The image build is smoke-tested (`gmlst --version`, `blastn`, `minimap2`, `kma`) before push — see `.github/workflows/docker.yml`.
@@ -42,7 +42,7 @@ nextflow run gmlst_mlst.nf \
     -resume
 ```
 
-The process emits per-sample TSV + JSON and a `versions.yml` for provenance. Pass extra CLI flags via `--args "--minscore 50"`. On cloud executors let Nextflow fan out per sample; inside each task gmlst stays single-sample (no `--max-workers` needed).
+The process emits per-sample TSV + JSON and a `versions.yml` for provenance. Pass extra CLI flags via `--args "--minscore 50"`. On cloud executors let Nextflow fan out per sample; inside each task gmlst stays single-sample (no `--jobs` needed).
 
 ## Snakemake
 
@@ -54,7 +54,7 @@ snakemake -j 16 --use-singularity --config scheme=saureus_1 sample_dir=data/asse
 
 ## Parallelism guidance
 
-- `--max-workers N` is the main speed lever for **single-host batch runs** (see the measured table in the README).
+- `--jobs N` is the main speed lever for **single-host batch runs** (see the measured table in the README).
 - In workflow engines, prefer **task-level fan-out** (one sample per task) — each task then runs gmlst with a single sample and default threading, which keeps resource requests predictable.
 - Mount a persistent cache (`GMLST_CACHE_DIR` or the default `~/.local/share/gmlst`) so schemes download once per pipeline instance, not once per task.
 

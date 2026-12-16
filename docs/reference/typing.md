@@ -74,7 +74,7 @@ Then try a backend that fits the input type:
 Try these checks:
 
 ```bash
-gmlst typing mlst -s saureus_1 --max-workers 4 samples/*.fasta -o results.tsv
+gmlst typing mlst -s saureus_1 --jobs 4 samples/*.fasta -o results.tsv
 gmlst typing cgmlst -s vparahaemolyticus_3 -t 8 sample.fasta
 ```
 
@@ -170,7 +170,7 @@ sample2.fna saureus_1   -   1     ~2    3?    -    1    1    1
 | MLST gives partial calls on a fragmented assembly | `-b kma` on the original reads |
 | cgMLST FASTA run has many `~` calls | `--cgmlst-mode balanced` or `-b blastn` |
 | Suspected paralogs / multicopy | `-b blastn --count-same-copy` |
-| Very large scheme, time-limited | `--max-workers` across samples |
+| Very large scheme, time-limited | `--jobs` across samples |
 
 ## Distinguish "wrong scheme" from "bad assembly"
 

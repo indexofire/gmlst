@@ -26,7 +26,7 @@ typing 相关命令实现位于 `src/gmlst/commands/typing.py`，主要负责：
 - 流式输出与最终输出
 - 可选的 novel allele 与 novel profile 提取
 
-`src/gmlst/commands/typing_runner.py` 则提供样本级并行执行。启用 `--max-workers` 时，它会把每个样本的后端线程数强制为 `1`，再按样本进行并行。
+`src/gmlst/commands/typing_runner.py` 则提供样本级并行执行。启用 `--jobs` 时，它会把每个样本的后端线程数强制为 `1`，再按样本进行并行。
 
 ### Scheme 命令职责
 

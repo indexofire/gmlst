@@ -244,11 +244,13 @@ def _run_schemefree_typing(
 )
 @click.option("--schemefree-stats", "show_stats", is_flag=True, hidden=True)
 @click.option(
-    "--max-workers",
+    "-j",
+    "--jobs",
     "max_workers",
     type=int,
     help="Override schemefree max parallel samples.",
 )
+@click.option("--max-workers", "max_workers", type=int, hidden=True)
 @click.option("--schemefree-max-workers", "max_workers", type=int, hidden=True)
 @click.option(
     "--threads",

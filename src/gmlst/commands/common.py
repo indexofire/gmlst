@@ -236,10 +236,27 @@ def typing_output_options(f):
     return f
 
 
+def _legacy_max_workers_callback(
+    ctx: click.Context, _param: click.Parameter, value: int | None
+) -> None:
+    if value is not None:
+        ctx.params["max_workers"] = value
+
+
 def typing_parallel_options(f):
     """Click decorator factory adding the shared typing parallelism options."""
     f = click.option(
         "--max-workers",
+        type=click.IntRange(min=1),
+        default=None,
+        hidden=True,
+        expose_value=False,
+        callback=_legacy_max_workers_callback,
+    )(f)
+    f = click.option(
+        "-j",
+        "--jobs",
+        "max_workers",
         type=click.IntRange(min=1),
         default=1,
         show_default=True,

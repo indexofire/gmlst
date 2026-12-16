@@ -694,8 +694,7 @@ def _run_mlst_like_typing(
 
     if cds_coordinates_out is not None and max_workers > 1:
         err_console.print(
-            "[red]Error:[/red] --cds-coordinates-out does not support "
-            "--max-workers > 1."
+            "[red]Error:[/red] --cds-coordinates-out does not support -j/--jobs > 1."
         )
         sys.exit(1)
 

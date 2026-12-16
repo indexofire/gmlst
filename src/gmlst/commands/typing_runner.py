@@ -177,8 +177,8 @@ def execute_typing_run(
             and effective_workers * worker_threads > cpu_count
         ):
             status_console.print(
-                f"[yellow]Warning:[/yellow] --max-workers {effective_workers} x "
-                f"--threads {worker_threads} ({effective_workers * worker_threads}) "
+                f"[yellow]Warning:[/yellow] -j/--jobs {effective_workers} x "
+                f"-t/--threads {worker_threads} ({effective_workers * worker_threads}) "
                 f"exceeds detected CPU cores ({cpu_count}); consider lowering "
                 "one of them to avoid CPU oversubscription."
             )

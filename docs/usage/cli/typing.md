@@ -30,7 +30,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | `--force-reindex` | Rebuild cached indexes before typing. | `False` |
 | `--no-header` | Omit the header row in TSV output. | `False` |
 | `-t, --threads INTEGER` | Backend thread count. | `1` |
-| `--max-workers INTEGER` | Number of samples to process in parallel. | `1` |
+| `-j, --jobs INTEGER` | Number of samples to process in parallel. | `1` |
 | `--count-same-copy` | Report same-allele multicopy events such as `1,1` when supported. | `False` |
 | `-q, --quiet` | Reduce console output. | `False` |
 | `--novel-allele` | Save novel allele candidates during typing. | `False` |
@@ -80,7 +80,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | `--force-reindex` | Rebuild cached indexes before typing. | `False` |
 | `--no-header` | Omit the header row in TSV output. | `False` |
 | `-t, --threads INTEGER` | Backend thread count. | `1` |
-| `--max-workers INTEGER` | Number of samples to process in parallel. | `1` |
+| `-j, --jobs INTEGER` | Number of samples to process in parallel. | `1` |
 | `--count-same-copy` | Report same-allele multicopy events such as `1,1` when supported. | `False` |
 | `-q, --quiet` | Reduce console output. | `False` |
 | `--prefilter-k INTEGER` | K-mer size used by the prefilter. | `31` |
@@ -162,7 +162,7 @@ gmlst typing tgmlst [OPTIONS] SAMPLES...
 | `--save-scheme PATH` | Save the discovered scheme for reuse. | - |
 | `--load-scheme PATH` | Reuse a previously saved tgMLST scheme. | - |
 | `--stats` | Print pipeline run stats to stderr. | `False` |
-| `--max-workers INTEGER` | Number of samples to process in parallel. | - |
+| `-j, --jobs INTEGER` | Number of samples to process in parallel. | - |
 | `-t, --threads INTEGER` | Backend thread count. | - |
 | `--assemble-timeout FLOAT` | Timeout for assembly-related steps. | - |
 | `--error-report PATH` | Write per-sample errors to a report file. | - |
