@@ -116,14 +116,14 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode fast sample.fasta
 
 ### 3. 批量处理
 
-`--max-workers N` 让 N 个样本并行分型，是批量运行的主要提速手段。它与 `-t/--threads` 不同：`-t` 并行化单次后端调用，`--max-workers` 在样本间展开（此时每样本的后端线程强制为 1）。`kma` 和 `nucmer` 后端无法有效利用 `-t`，因此 `--max-workers` 是它们唯一的提速方式。
+`-j/--jobs N` 让 N 个样本并行分型，是批量运行的主要提速手段。它与 `-t/--threads` 不同：`-t` 并行化单次后端调用，`-j/--jobs` 在样本间展开（可按需组合，如 `-j 4 -t 4` 或 `-j 16 -t 1`）。`kma` 和 `nucmer` 后端无法有效利用 `-t`，因此 `-j/--jobs` 是它们唯一的提速方式。
 
 ```bash
 # 16 个样本并行批量分型
-gmlst typing mlst -s saureus_1 -t 1 --max-workers 16 -o results.tsv samples/*.fasta
+gmlst typing mlst -s saureus_1 -j 16 -t 1 -o results.tsv samples/*.fasta
 
 # FASTQ 批量：配合 kma 后端
-gmlst typing mlst -s saureus_1 -b kma -t 1 --max-workers 16 -o results.tsv samples/*_R1.fastq.gz
+gmlst typing mlst -s saureus_1 -b kma -j 16 -t 1 -o results.tsv samples/*_R1.fastq.gz
 
 # 保存成 JSON 格式，便于后续 novel 提取，或者投喂数据给AI
 gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
@@ -131,7 +131,7 @@ gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
 
 在 639 个百日咳杆菌组装上实测（16 workers，结果与串行完全一致）：
 
-| 后端 | 串行（`-t 16`） | `--max-workers 16` |
+| 后端 | 串行（`-t 16`） | `-j 16` |
 | --- | --- | --- |
 | minimap2 | 55 s | **9 s** |
 | blastn | 97 s | **31 s** |

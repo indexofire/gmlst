@@ -127,14 +127,14 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode fast sample.fna
 
 ### 3. Batch processing
 
-`--max-workers N` types N samples in parallel and is the main speed lever for batch runs. It is distinct from `-t/--threads`: `-t` parallelizes a single backend invocation, while `--max-workers` fans out across samples (per-sample backend threads are forced to 1). The `kma` and `nucmer` backends cannot use `-t` effectively, so `--max-workers` is the only way to speed them up.
+`-j/--jobs N` types N samples in parallel and is the main speed lever for batch runs. It is distinct from `-t/--threads`: `-t` parallelizes a single backend invocation, while `-j/--jobs` fans out across samples (combinable, e.g. `-j 4 -t 4` or `-j 16 -t 1`). The `kma` and `nucmer` backends cannot use `-t` effectively, so `-j/--jobs` is the only way to speed them up.
 
 ```bash
 # Batch typing with 16 samples in parallel
-gmlst typing mlst -s saureus_1 -t 1 --max-workers 16 samples/*.fasta -o results.tsv
+gmlst typing mlst -s saureus_1 -j 16 -t 1 samples/*.fasta -o results.tsv
 
 # FASTQ batches: combine with the kma backend
-gmlst typing mlst -s saureus_1 -b kma -t 1 --max-workers 16 samples/*_R1.fastq.gz -o results.tsv
+gmlst typing mlst -s saureus_1 -b kma -j 16 -t 1 samples/*_R1.fastq.gz -o results.tsv
 
 # Save machine-readable JSON for downstream novel extraction
 gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
@@ -142,7 +142,7 @@ gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
 
 Measured on 639 *B. pertussis* assemblies (16 workers, results identical to serial runs):
 
-| Backend | Serial (`-t 16`) | `--max-workers 16` |
+| Backend | Serial (`-t 16`) | `-j 16` |
 | --- | --- | --- |
 | minimap2 | 55 s | **9 s** |
 | blastn | 97 s | **31 s** |
