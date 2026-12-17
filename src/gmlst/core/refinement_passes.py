@@ -34,7 +34,11 @@ def refine_minimap2_hash_prefilter(
     logger: Logger,
     min_join_overlap: int = 10,
 ) -> dict[str, LocusCall]:
-    if use_minimap2_hash_prefilter and backend == "minimap2":
+    if (
+        use_minimap2_hash_prefilter
+        and backend == "minimap2"
+        and sample.input_type == "fasta"
+    ):
         unresolved_loci = [
             locus for locus, call in locus_calls.items() if call.call_type == "missing"
         ]
@@ -429,8 +433,8 @@ def refine_evidence_fallback(
                 threads=threads,
                 count_same_copy=count_same_copy,
             )
-            fallback_aligner.check_dependencies()
             if fallback_aligner.supports_fastq or sample.input_type == "fasta":
+                fallback_aligner.check_dependencies()
                 sorted_loci = sorted(low_conf_loci)
                 fallback_result = None
                 if (
@@ -504,7 +508,7 @@ def refine_capped_non_exact_loci(
 ) -> None:
     """Re-align non-exact loci with FULL alleles when candidate cap is enabled."""
     candidate_max = candidate_max_alleles_per_locus()
-    if candidate_max <= 0 or backend != "minimap2":
+    if candidate_max <= 0 or backend != "minimap2" or sample.input_type != "fasta":
         return
 
     non_exact_loci = sorted(

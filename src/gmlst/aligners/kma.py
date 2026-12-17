@@ -154,6 +154,14 @@ class KmaAligner:
         """Map reads or an assembly against the KMA template database."""
         sample_path = sample[0] if isinstance(sample, tuple) else sample
         sample_id = SampleInput.from_path(sample_path).sample_id
+        if not loci:
+            return AlignmentResult(
+                sample_id=sample_id,
+                matches=[],
+                failed_loci=[],
+                backend=self.name,
+                runtime_seconds=0.0,
+            )
         base_params: dict[str, Any] = (
             {"mem_mode": True} if input_type == "fastq" and self.fastq_mem_mode else {}
         )

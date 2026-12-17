@@ -27,10 +27,23 @@ for _b_ch, _b_val in (
     (b"t", 3),
 ):
     _BASE_LUT[_b_ch[0]] = _b_val
-_BASES = "ACGT"
+_BASE_BYTES = np.frombuffer(b"ACGT", dtype=np.uint8)
 _MIN_BASE_QUAL_ORD = 48  # Phred Q15 (ASCII 33 + 15)
 _HET_MIN_READS = 5
 _HET_MIN_FRAC = 0.25
+_CLOSEST_ALLELE_CHUNK = 4096
+_BUCKET_MAX_POS = 100_000  # 500k int32 slots = 2 MB/bucket (<= 4 MB bincount temp)
+_BUCKET_FLUSH_BASES = 262_144
+_GLOBAL_FLUSH_BASES = 2_000_000  # <= ~4 MB span buffer across all buckets
+_CIGAR_CACHE_MAX = 4096
+
+# ASCII byte codes for SAM CIGAR operations
+_OP_M = 77  # 'M'
+_OP_EQ = 61  # '='
+_OP_X = 88  # 'X'
+_OP_I = 73  # 'I'
+_OP_D = 68  # 'D'
+_OP_S = 83  # 'S'
 
 
 def find_closest_allele(
@@ -45,14 +58,58 @@ def find_closest_allele(
 
     same_len = [(aid, seq) for aid, seq in aid_map.items() if len(seq) == cons_len]
     if same_len:
-        for aid, seq in same_len:
-            matches = sum(a == b for a, b in zip(consensus, seq, strict=True))
-            ident = matches * 100.0 / cons_len
-            if ident > best_id:
-                best_id = ident
-                best_aid = aid
-        if best_aid is not None:
-            return best_aid, best_id
+        if consensus.isascii():
+            cons_arr = np.frombuffer(consensus.encode("ascii"), dtype=np.uint8)
+            best_matches = -1
+            for start in range(0, len(same_len), _CLOSEST_ALLELE_CHUNK):
+                chunk = same_len[start : start + _CLOSEST_ALLELE_CHUNK]
+                if len(chunk) == 1:
+                    aid, seq = chunk[0]
+                    if seq == consensus:
+                        return aid, 100.0
+                    if seq.isascii():
+                        seq_arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+                        matches = int(np.count_nonzero(cons_arr == seq_arr))
+                    else:
+                        matches = sum(
+                            a == b for a, b in zip(consensus, seq, strict=True)
+                        )
+                    if matches > best_matches:
+                        best_matches = matches
+                        best_aid = aid
+                    continue
+                if all(seq.isascii() for _, seq in chunk):
+                    joined = "".join(seq for _, seq in chunk).encode("ascii")
+                    mat = np.frombuffer(joined, dtype=np.uint8).reshape(
+                        len(chunk), cons_len
+                    )
+                    match_counts = np.count_nonzero(mat == cons_arr, axis=1)
+                    idx = int(np.argmax(match_counts))
+                    top_m = int(match_counts[idx])
+                    if top_m > best_matches:
+                        best_matches = top_m
+                        best_aid = chunk[idx][0]
+                        if best_matches == cons_len:
+                            return best_aid, 100.0
+                else:
+                    for aid, seq in chunk:
+                        matches = sum(
+                            a == b for a, b in zip(consensus, seq, strict=True)
+                        )
+                        if matches > best_matches:
+                            best_matches = matches
+                            best_aid = aid
+            if best_aid is not None:
+                return best_aid, best_matches * 100.0 / cons_len
+        else:
+            best_matches = -1
+            for aid, seq in same_len:
+                matches = sum(a == b for a, b in zip(consensus, seq, strict=True))
+                if matches > best_matches:
+                    best_matches = matches
+                    best_aid = aid
+            if best_aid is not None:
+                return best_aid, best_matches * 100.0 / cons_len
 
     length_sorted = sorted(
         aid_map.items(), key=lambda item: abs(len(item[1]) - cons_len)
@@ -67,6 +124,37 @@ def find_closest_allele(
     return best_aid, best_id
 
 
+def _materialize_consensus(
+    base_bytes: np.ndarray,
+    keep: np.ndarray | None,
+    ins_events: list[tuple[int, str]],
+) -> str:
+    """Convert uint8 consensus bytes plus optional deletions/insertions to str."""
+    if not ins_events:
+        if keep is None:
+            return base_bytes.tobytes().decode("ascii")
+        return base_bytes[keep].tobytes().decode("ascii")
+
+    parts: list[str] = []
+    prev = 0
+    for pos, ins_str in ins_events:
+        if pos > prev:
+            seg = base_bytes[prev:pos]
+            if keep is not None:
+                seg = seg[keep[prev:pos]]
+            if seg.size:
+                parts.append(seg.tobytes().decode("ascii"))
+        parts.append(ins_str)
+        prev = pos
+    if prev < base_bytes.size:
+        seg = base_bytes[prev:]
+        if keep is not None:
+            seg = seg[keep[prev:]]
+        if seg.size:
+            parts.append(seg.tobytes().decode("ascii"))
+    return "".join(parts)
+
+
 def build_locus_matches(
     *,
     locus: str,
@@ -76,61 +164,75 @@ def build_locus_matches(
     id_to_seq: dict[str, str],
 ) -> list[AlleleMatch]:
     """Convert per-position pileup counts for *locus* into :class:`AlleleMatch` rows."""
-    rows: list[list[int]] = (
-        loc_counts.tolist() if isinstance(loc_counts, np.ndarray) else loc_counts
+    arr = (
+        loc_counts
+        if isinstance(loc_counts, np.ndarray)
+        else np.asarray(loc_counts, dtype=np.int32)
     )
-    loc_len = len(rows)
+    loc_len = int(arr.shape[0]) if arr.ndim >= 1 else 0
     if loc_len == 0:
         return []
 
-    major_parts: list[str] = []
-    minor_parts: list[str] = []
-    total_depth = 0
-    covered = 0
-    het_sites = 0
-
-    for pos, counts in enumerate(rows):
-        if pos in loc_ins:
-            top_ins, top_cnt = loc_ins[pos].most_common(1)[0]
-            pos_cov = sum(counts)
-            if pos_cov > 0 and top_cnt > pos_cov * 0.5:
-                major_parts.append(top_ins)
-                minor_parts.append(top_ins)
-
-        tot = counts[0] + counts[1] + counts[2] + counts[3] + counts[4]
-        total_depth += tot
-        if tot == 0:
-            major_parts.append("N")
-            minor_parts.append("N")
-            continue
-        covered += 1
-
-        acgt = sorted(
-            ((counts[i], i) for i in range(4)),
-            key=lambda item: item[0],
-            reverse=True,
-        )
-        best_idx = max(range(5), key=lambda k: counts[k])
-        if best_idx < 4:
-            major_base = _BASES[best_idx]
-            major_parts.append(major_base)
-            second_cnt, second_idx = acgt[1]
-            if second_cnt >= _HET_MIN_READS and second_cnt / tot >= _HET_MIN_FRAC:
-                het_sites += 1
-                minor_parts.append(_BASES[second_idx])
-            else:
-                minor_parts.append(major_base)
-
+    tot = arr.sum(axis=1, dtype=np.int64)
+    covered = int(np.count_nonzero(tot))
     if covered == 0:
         return []
 
+    total_depth = int(tot.sum())
     mean_depth = total_depth / loc_len
     cov_frac = covered / loc_len
-    major_seq = "".join(major_parts)
+
+    best_idx = np.argmax(arr, axis=1)
+    nonzero = tot > 0
+    is_base = nonzero & (best_idx < 4)
+
+    major_bytes = np.full(loc_len, 78, dtype=np.uint8)  # 78 == ord("N")
+    major_bytes[is_base] = _BASE_BYTES[best_idx[is_base]]
+
+    has_del = bool(np.any(nonzero & (best_idx == 4)))
+    keep = ((~nonzero) | (best_idx < 4)) if has_del else None
+
+    ins_events: list[tuple[int, str]] = []
+    if loc_ins:
+        for pos in sorted(loc_ins):
+            if 0 <= pos < loc_len:
+                pos_cov = int(tot[pos])
+                if pos_cov > 0 and loc_ins[pos]:
+                    top_ins, top_cnt = loc_ins[pos].most_common(1)[0]
+                    if top_cnt > pos_cov * 0.5:
+                        ins_events.append((pos, top_ins))
+
+    major_seq = _materialize_consensus(major_bytes, keep, ins_events)
     major_aid = seq_to_id.get(major_seq)
 
-    if het_sites > 0:
-        minor_seq = "".join(minor_parts)
+    # Identify heterozygous positions using a vectorized necessary condition:
+    # sum of the 3 non-major ACGT bases >= _HET_MIN_READS and >= 25% of tot.
+    best_cnt = arr[np.arange(loc_len), best_idx]
+    rem = (tot - arr[:, 4]) - best_cnt
+    het_cand_mask = is_base & (rem >= _HET_MIN_READS) & (rem >= tot * _HET_MIN_FRAC)
+    het_updates: list[tuple[int, int]] = []
+    if het_cand_mask.any():
+        for pos_i in np.flatnonzero(het_cand_mask):
+            p = int(pos_i)
+            b = int(best_idx[p])
+            t = int(tot[p])
+            second_cnt = -1
+            second_idx = 0
+            for j in range(4):
+                if j == b:
+                    continue
+                cnt_j = int(arr[p, j])
+                if cnt_j > second_cnt:
+                    second_cnt = cnt_j
+                    second_idx = j
+            if second_cnt >= _HET_MIN_READS and second_cnt / t >= _HET_MIN_FRAC:
+                het_updates.append((p, int(_BASE_BYTES[second_idx])))
+
+    if het_updates:
+        minor_bytes = major_bytes.copy()
+        for p, mb in het_updates:
+            minor_bytes[p] = mb
+        minor_seq = _materialize_consensus(minor_bytes, keep, ins_events)
         minor_aid = seq_to_id.get(minor_seq)
         if major_aid is not None and minor_aid is not None and major_aid != minor_aid:
             return [
@@ -219,6 +321,75 @@ def _accumulate_span(
     loc_cnt[rp0 + idx, bi[idx]] += 1
 
 
+def _pack_locus_buckets(
+    rep_seqs: dict[str, str],
+) -> tuple[
+    list[np.ndarray],
+    dict[str, np.ndarray],
+    dict[bytes, tuple[str, int, int, int, np.ndarray]],
+]:
+    """Pack per-locus count arrays into contiguous fixed-budget bucket buffers."""
+    bucket_specs: list[list[tuple[str, int]]] = []
+    cur_spec: list[tuple[str, int]] = []
+    cur_pos = 0
+    for locus, seq in rep_seqs.items():
+        loc_len = len(seq)
+        if cur_spec and cur_pos + loc_len > _BUCKET_MAX_POS:
+            bucket_specs.append(cur_spec)
+            cur_spec = [(locus, loc_len)]
+            cur_pos = loc_len
+        else:
+            cur_spec.append((locus, loc_len))
+            cur_pos += loc_len
+    if cur_spec:
+        bucket_specs.append(cur_spec)
+
+    bucket_flats: list[np.ndarray] = []
+    counts: dict[str, np.ndarray] = {}
+    locus_info: dict[bytes, tuple[str, int, int, int, np.ndarray]] = {}
+    for bid, spec in enumerate(bucket_specs):
+        total_pos = sum(loc_len for _, loc_len in spec)
+        flat = np.zeros(total_pos * 5, dtype=np.int32)
+        bucket_flats.append(flat)
+        rel_pos = 0
+        for locus, loc_len in spec:
+            view = flat[rel_pos * 5 : (rel_pos + loc_len) * 5].reshape(loc_len, 5)
+            counts[locus] = view
+            locus_info[locus.encode("utf-8")] = (locus, bid, rel_pos, loc_len, view)
+            rel_pos += loc_len
+    return bucket_flats, counts, locus_info
+
+
+def _flush_bucket(
+    flat: np.ndarray,
+    seq_chunks: list[bytes],
+    qual_chunks: list[bytes],
+    starts: list[int],
+    lengths: list[int],
+    tot_bases: int,
+) -> None:
+    """Vectorized bincount flush of buffered quality-checked read spans."""
+    if not starts:
+        return
+    sb = np.frombuffer(b"".join(seq_chunks), dtype=np.uint8)
+    qb = np.frombuffer(b"".join(qual_chunks), dtype=np.uint8)
+    bi = _BASE_LUT[sb]
+    valid = (bi >= 0) & (qb >= _MIN_BASE_QUAL_ORD)
+    if valid.any():
+        lens = np.array(lengths, dtype=np.int32)
+        ends = np.cumsum(lens)
+        rpos = np.arange(tot_bases, dtype=np.int32) + np.repeat(
+            np.array(starts, dtype=np.int32) - (ends - lens), lens
+        )
+        fidx = rpos[valid] * 5 + bi[valid]
+        bc = np.bincount(fidx)
+        flat[: bc.size] += bc
+    seq_chunks.clear()
+    qual_chunks.clear()
+    starts.clear()
+    lengths.clear()
+
+
 def stream_minimap2_pileup(
     *,
     sample: Path | tuple[Path, Path],
@@ -229,14 +400,78 @@ def stream_minimap2_pileup(
     popen_fn: Callable[..., Any] = subprocess.Popen,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[int, Counter[str]]]]:
     """Run ``minimap2 -ax sr`` against *rep_fasta* and accumulate per-locus pileups."""
-    counts: dict[str, np.ndarray] = {
-        locus: np.zeros((len(seq), 5), dtype=np.int32)
-        for locus, seq in rep_seqs.items()
-    }
-    counts_by_bytes: dict[bytes, tuple[str, np.ndarray]] = {
-        locus.encode("utf-8"): (locus, arr) for locus, arr in counts.items()
-    }
-    ins_counts: dict[str, dict[int, Counter[str]]] = {locus: {} for locus in rep_seqs}
+    bucket_flats, counts, locus_info = _pack_locus_buckets(rep_seqs)
+    n_buckets = len(bucket_flats)
+    b_seq: list[list[bytes]] = [[] for _ in range(n_buckets)]
+    b_qual: list[list[bytes]] = [[] for _ in range(n_buckets)]
+    b_starts: list[list[int]] = [[] for _ in range(n_buckets)]
+    b_lens: list[list[int]] = [[] for _ in range(n_buckets)]
+    b_tot = [0] * n_buckets
+    buffered_bases = 0
+    ins_counts: dict[str, dict[int, Counter[str]]] = {}
+
+    def _queue_span(
+        bid: int,
+        rel_pos: int,
+        loc_len: int,
+        loc_cnt: np.ndarray,
+        rstart: int,
+        seq_bytes: bytes,
+        qual_bytes: bytes,
+        qstart: int,
+        length: int,
+        has_qual: bool,
+    ) -> None:
+        nonlocal buffered_bases
+        lo = 0 if rstart >= 0 else -rstart
+        hi = min(length, loc_len - rstart)
+        n = hi - lo
+        if n <= 0:
+            return
+        if not has_qual:
+            _accumulate_span(
+                loc_cnt, rstart, seq_bytes, qual_bytes, qstart, length, False
+            )
+            return
+        qp0 = qstart + lo
+        if qp0 == 0 and n == len(seq_bytes):
+            b_seq[bid].append(seq_bytes)
+            b_qual[bid].append(qual_bytes)
+        else:
+            qp1 = qp0 + n
+            b_seq[bid].append(seq_bytes[qp0:qp1])
+            b_qual[bid].append(qual_bytes[qp0:qp1])
+        b_starts[bid].append(rel_pos + rstart + lo)
+        b_lens[bid].append(n)
+        b_tot[bid] += n
+        buffered_bases += n
+        if b_tot[bid] >= _BUCKET_FLUSH_BASES:
+            flushed = b_tot[bid]
+            _flush_bucket(
+                bucket_flats[bid],
+                b_seq[bid],
+                b_qual[bid],
+                b_starts[bid],
+                b_lens[bid],
+                flushed,
+            )
+            b_tot[bid] = 0
+            buffered_bases -= flushed
+        elif buffered_bases >= _GLOBAL_FLUSH_BASES:
+            # Flush the largest bucket so total span buffer stays bounded.
+            max_bid = max(range(n_buckets), key=b_tot.__getitem__)
+            flushed = b_tot[max_bid]
+            if flushed > 0:
+                _flush_bucket(
+                    bucket_flats[max_bid],
+                    b_seq[max_bid],
+                    b_qual[max_bid],
+                    b_starts[max_bid],
+                    b_lens[max_bid],
+                    flushed,
+                )
+                b_tot[max_bid] = 0
+                buffered_bases -= flushed
 
     cmd = [
         minimap2_bin,
@@ -267,6 +502,8 @@ def stream_minimap2_pileup(
     )
     assert proc.stdout is not None
     cigar_findall = _CIGAR_BYTES_RE.findall
+    cigar_cache: dict[bytes, tuple[tuple[int, int], ...]] = {}
+    info_get = locus_info.get
     try:
         for raw_line in proc.stdout:
             line = raw_line.encode("utf-8") if isinstance(raw_line, str) else raw_line
@@ -275,48 +512,87 @@ def stream_minimap2_pileup(
             cols = line.split(b"\t", 11)
             if len(cols) < 11:
                 continue
-            flag = int(cols[1])
-            if flag & 0x904:  # unmapped | secondary | supplementary
+            if int(cols[1]) & 0x904:  # unmapped | secondary | supplementary
                 continue
-            entry = counts_by_bytes.get(cols[2])
+            entry = info_get(cols[2])
             if entry is None:
                 continue
-            rname, loc_cnt = entry
+            rname, bid, rel_pos, loc_len, loc_cnt = entry
             pos = int(cols[3]) - 1
             cigar = cols[5]
             seq_bytes = cols[9]
             qual_bytes = cols[10]
+            if len(cols) == 11:
+                qual_bytes = qual_bytes.rstrip(b"\r\n")
             has_qual = qual_bytes != b"*" and len(qual_bytes) == len(seq_bytes)
-            loc_len = loc_cnt.shape[0]
-            ops = [(int(length_b), op_b) for length_b, op_b in cigar_findall(cigar)]
+
+            ops = cigar_cache.get(cigar)
+            if ops is None:
+                ops = tuple(
+                    (int(length_b), op_b[0]) for length_b, op_b in cigar_findall(cigar)
+                )
+                if len(cigar_cache) >= _CIGAR_CACHE_MAX:
+                    cigar_cache.clear()
+                cigar_cache[cigar] = ops
+
+            if len(ops) == 1:
+                length, op = ops[0]
+                if op in (_OP_M, _OP_EQ, _OP_X):
+                    _queue_span(
+                        bid,
+                        rel_pos,
+                        loc_len,
+                        loc_cnt,
+                        pos,
+                        seq_bytes,
+                        qual_bytes,
+                        0,
+                        length,
+                        has_qual,
+                    )
+                    continue
+
             rpos = pos
             qpos = 0
             last_idx = len(ops) - 1
-
             for op_idx, (length, op) in enumerate(ops):
-                if op in (b"M", b"=", b"X"):
-                    _accumulate_span(
-                        loc_cnt, rpos, seq_bytes, qual_bytes, qpos, length, has_qual
+                if op in (_OP_M, _OP_EQ, _OP_X):
+                    _queue_span(
+                        bid,
+                        rel_pos,
+                        loc_len,
+                        loc_cnt,
+                        rpos,
+                        seq_bytes,
+                        qual_bytes,
+                        qpos,
+                        length,
+                        has_qual,
                     )
                     rpos += length
                     qpos += length
-                elif op == b"I":
+                elif op == _OP_I:
                     if 0 < rpos < loc_len:
                         ins_seq = (
                             seq_bytes[qpos : qpos + length].decode("ascii").upper()
                         )
-                        ins_counts[rname].setdefault(rpos, Counter())[ins_seq] += 1
+                        ins_counts.setdefault(rname, {}).setdefault(rpos, Counter())[
+                            ins_seq
+                        ] += 1
                     qpos += length
-                elif op == b"D":
+                elif op == _OP_D:
                     lo = max(0, rpos)
                     hi = min(loc_len, rpos + length)
                     if hi > lo:
                         loc_cnt[lo:hi, 4] += 1
                     rpos += length
-                elif op == b"S":
+                elif op == _OP_S:
                     if op_idx == 0 and rpos > 0:
                         back = min(length, rpos)
-                        _accumulate_span(
+                        _queue_span(
+                            bid,
+                            rel_pos,
+                            loc_len,
                             loc_cnt,
                             rpos - back,
                             seq_bytes,
@@ -327,8 +603,17 @@ def stream_minimap2_pileup(
                         )
                     elif op_idx == last_idx and rpos < loc_len:
                         fwd = min(length, loc_len - rpos)
-                        _accumulate_span(
-                            loc_cnt, rpos, seq_bytes, qual_bytes, qpos, fwd, has_qual
+                        _queue_span(
+                            bid,
+                            rel_pos,
+                            loc_len,
+                            loc_cnt,
+                            rpos,
+                            seq_bytes,
+                            qual_bytes,
+                            qpos,
+                            fwd,
+                            has_qual,
                         )
                     qpos += length
     finally:
@@ -347,4 +632,16 @@ def stream_minimap2_pileup(
         raise RuntimeError(
             f"minimap2 FASTQ alignment failed (exit {rc}): {stderr_text.strip()}"
         )
+
+    for bid in range(n_buckets):
+        if b_tot[bid] > 0:
+            _flush_bucket(
+                bucket_flats[bid],
+                b_seq[bid],
+                b_qual[bid],
+                b_starts[bid],
+                b_lens[bid],
+                b_tot[bid],
+            )
+            b_tot[bid] = 0
     return counts, ins_counts

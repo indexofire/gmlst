@@ -60,6 +60,15 @@ def align_fastq_minimap2(
     """
     sample_path = sample[0] if isinstance(sample, tuple) else sample
     sample_id = SampleInput.from_path(sample_path).sample_id
+    if not loci:
+        return build_alignment_result(
+            sample_id=sample_id,
+            backend="minimap2",
+            matches=[],
+            fragments=[],
+            loci=[],
+            runtime_seconds=0.0,
+        )
     t0 = time.perf_counter()
 
     alleles_fasta = index_path / "alleles.fasta"
@@ -90,22 +99,27 @@ def align_fastq_minimap2(
         )
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA mmap_size = 67108864")
             matches: list[AlleleMatch] = []
             for locus in loci:
-                loc_cnt = counts.get(locus)
+                loc_cnt = counts.pop(locus, None)
                 if loc_cnt is None:
                     continue
+                loc_ins = ins_counts.pop(locus, None) or {}
                 rep_aid = rep_ids.get(locus, "1")
                 loc_matches = build_locus_matches(
                     locus=locus,
                     loc_counts=loc_cnt,
-                    loc_ins=ins_counts[locus],
+                    loc_ins=loc_ins,
                     seq_to_id=SqliteLocusLookup(conn, locus),
                     id_to_seq={rep_aid: rep_seqs[locus]},
                 )
                 matches.extend(loc_matches)
         finally:
             conn.close()
+        counts.clear()
+        ins_counts.clear()
 
         return build_alignment_result(
             sample_id=sample_id,
@@ -133,13 +147,14 @@ def align_fastq_minimap2(
     matches_by_locus: dict[str, list[AlleleMatch]] = {}
     retry_reps: dict[str, str] = {}
     for locus in loci:
-        loc_cnt = counts.get(locus)
+        loc_cnt = counts.pop(locus, None)
         if loc_cnt is None:
             continue
+        loc_ins = ins_counts.pop(locus, None) or {}
         loc_matches = build_locus_matches(
             locus=locus,
             loc_counts=loc_cnt,
-            loc_ins=ins_counts[locus],
+            loc_ins=loc_ins,
             seq_to_id=seq_to_id.get(locus, {}),
             id_to_seq=id_to_seq.get(locus, {}),
         )
@@ -151,6 +166,11 @@ def align_fastq_minimap2(
             cand_seq = id_to_seq.get(locus, {}).get(best_m.allele_id, "")
             if cand_seq and _seq_diverges(cand_seq, rep_seqs[locus]):
                 retry_reps[locus] = cand_seq
+
+    # Release Pass-1 pileup buffers before starting any Pass-2 re-alignment.
+    counts.clear()
+    ins_counts.clear()
+    del counts, ins_counts
 
     if retry_reps:
         with tempfile.TemporaryDirectory(prefix="gmlst_mm2_fq_p2_") as tmp_dir:
@@ -167,10 +187,13 @@ def align_fastq_minimap2(
                 popen_fn=subprocess.Popen,
             )
         for locus in retry_reps:
+            loc_cnt = p2_counts.pop(locus, None)
+            if loc_cnt is None:
+                continue
             p2_matches = build_locus_matches(
                 locus=locus,
-                loc_counts=p2_counts[locus],
-                loc_ins=p2_ins[locus],
+                loc_counts=loc_cnt,
+                loc_ins=p2_ins.pop(locus, None) or {},
                 seq_to_id=seq_to_id.get(locus, {}),
                 id_to_seq=id_to_seq.get(locus, {}),
             )

@@ -1,0 +1,384 @@
+"""External CLI download backends (aria2c, curl, wget) and httpx async streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from gmlst.database._download_policy import (
+    _CHUNK_SIZE,
+    DownloadTool,
+    _cleanup_partial_download,
+    _short_host,
+)
+from gmlst.database._rate_limit import (
+    _RateLimitDetectedError,
+    get_host_gate,
+    host_was_rate_limited,
+    parse_retry_after,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _try_aria2c(
+    url: str,
+    dest: Path,
+    *,
+    silent: bool = True,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    if not shutil.which("aria2c"):
+        return False
+    # Single connection per server: allele FASTA/profile files are small, so
+    # extra parallel connections only multiply the request rate and trip
+    # provider rate limiters (PubMLST bans bursty IPs).
+    per_server = 1
+    cmd = [
+        "aria2c",
+        "--continue=true",
+        f"--max-connection-per-server={per_server}",
+        f"--split={per_server}",
+        "--out",
+        dest.name,
+        "--dir",
+        str(dest.parent),
+    ]
+    if headers:
+        for key, value in headers.items():
+            cmd.append(f"--header={key}: {value}")
+    cmd.append(url)
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL if silent else None,
+        stderr=subprocess.DEVNULL if silent else None,
+    )
+    return result.returncode == 0 and dest.exists()
+
+
+def _try_curl(
+    url: str,
+    dest: Path,
+    *,
+    silent: bool = True,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    if not shutil.which("curl"):
+        return False
+    cmd = [
+        "curl",
+        "--fail",
+        "--location",
+        "--continue-at",
+        "-",
+        "--progress-bar",
+        "--output",
+        str(dest),
+    ]
+    if headers:
+        for key, value in headers.items():
+            cmd.extend(["-H", f"{key}: {value}"])
+    if silent:
+        cmd.extend(["-w", "%{http_code}"])
+    cmd.append(url)
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE if silent else None,
+        stderr=subprocess.DEVNULL if silent else None,
+    )
+    if silent and result.returncode != 0:
+        status_out = (result.stdout or b"").strip()
+        if status_out.endswith(b"429"):
+            raise _RateLimitDetectedError(30.0)
+    return result.returncode == 0 and dest.exists()
+
+
+def _try_wget(
+    url: str,
+    dest: Path,
+    *,
+    silent: bool = True,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    if not shutil.which("wget"):
+        return False
+    cmd = [
+        "wget",
+        "--continue",
+        "--show-progress",
+        "--progress=bar:force",
+        "--output-document",
+        str(dest),
+    ]
+    if headers:
+        for key, value in headers.items():
+            cmd.extend(["--header", f"{key}: {value}"])
+    cmd.append(url)
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL if silent else None,
+        stderr=subprocess.DEVNULL if silent else None,
+    )
+    return result.returncode == 0 and dest.exists()
+
+
+async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
+    """Download with httpx async + Rich progress bar. Returns True on success."""
+    try:
+        import httpx  # type: ignore[import-not-found]  # httpx is an optional dependency, guarded by try/except ImportError
+        from rich.progress import (
+            BarColumn,
+            DownloadColumn,
+            Progress,
+            TextColumn,
+            TimeRemainingColumn,
+            TransferSpeedColumn,
+        )
+    except ImportError:
+        logger.debug("httpx or rich not available")
+        return False
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            progress = Progress(
+                TextColumn("[bold blue]{task.fields[filename]}"),
+                BarColumn(),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeRemainingColumn(),
+            )
+            with progress:
+                task_id = progress.add_task(
+                    "Downloading", total=None, filename=dest.name
+                )
+                async with client.stream("GET", url) as resp:
+                    if resp.status_code == 429:
+                        ra = parse_retry_after(resp.headers.get("Retry-After"))
+                        dest.unlink(missing_ok=True)
+                        raise _RateLimitDetectedError(ra if ra is not None else 30.0)
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("content-length", 0))
+                    if total:
+                        progress.update(task_id, total=total)
+                    with dest.open("wb") as f:
+                        async for chunk in resp.aiter_bytes(_CHUNK_SIZE):
+                            f.write(chunk)
+                            progress.update(task_id, advance=len(chunk))
+        return dest.exists()
+    except _RateLimitDetectedError:
+        dest.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        logger.debug("httpx download failed: %s", exc)
+        dest.unlink(missing_ok=True)
+        return False
+
+
+def download_with_tool_fallback(
+    url: str,
+    dest: Path,
+    *,
+    timeout: float,
+    tool: DownloadTool,
+    headers: dict[str, str] | None,
+    min_interval: float,
+    validate_url: Callable[[str], None],
+    requests_fallback: Callable[..., None],
+    aria2c_fn: Callable[..., bool] = _try_aria2c,
+    curl_fn: Callable[..., bool] = _try_curl,
+    wget_fn: Callable[..., bool] = _try_wget,
+    httpx_async_fn: Callable[[str, Path, float], Awaitable[bool]] = _try_httpx_async,
+    cleanup_fn: Callable[..., None] = _cleanup_partial_download,
+) -> None:
+    """Download *url* to *dest* through the layered tool/httpx/requests strategy."""
+    # SSRF guard: validate the URL *before* handing it to any backend so a
+    # value that came from an external API response can never reach an
+    # internal network. UrlGuardError propagates to the caller unchanged.
+    validate_url(url)
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    req_headers = headers or {}
+    host = _short_host(url)
+
+    # Credential headers must not leak into the process argument list
+    # (visible to other local users via ps on shared machines), so skip
+    # the external-tool backends entirely when headers are present.
+    # Likewise, once a host has returned HTTP 429, go straight to requests so
+    # the shared cooldown gate and Retry-After handling govern all retries.
+    if tool == "auto" and (req_headers or host_was_rate_limited(host)):
+        tool = "requests"
+
+    backends: list[tuple[str, Callable[[], bool]]] = [
+        (
+            "aria2c",
+            lambda: aria2c_fn(
+                url,
+                dest,
+                silent=True,
+                headers=req_headers or None,
+            ),
+        ),
+        (
+            "curl",
+            lambda: curl_fn(url, dest, headers=req_headers or None),
+        ),
+        (
+            "wget",
+            lambda: wget_fn(url, dest, headers=req_headers or None),
+        ),
+        ("httpx", lambda: asyncio.run(httpx_async_fn(url, dest, timeout))),
+    ]
+
+    if tool == "requests":
+        requests_fallback(
+            url,
+            dest,
+            timeout=timeout,
+            headers=req_headers or None,
+            min_interval=min_interval,
+        )
+        return
+
+    if tool != "auto":
+        selected = next((item for item in backends if item[0] == tool), None)
+        if selected is None:
+            raise RuntimeError(f"Unknown download tool: {tool}")
+        name, fn = selected
+        if name != "httpx" and not shutil.which(name):
+            raise RuntimeError(f"Requested download tool not found in PATH: {name}")
+        if name == "aria2c":
+            ok = aria2c_fn(url, dest, silent=False)
+        elif name == "curl":
+            ok = curl_fn(url, dest, silent=False)
+        elif name == "wget":
+            ok = wget_fn(url, dest, silent=False)
+        else:
+            ok = bool(fn())
+        if ok:
+            return
+        cleanup_fn(dest, backend=name)
+        raise RuntimeError(f"Requested download tool failed: {name} ({url})")
+
+    for name, fn in backends:
+        if name != "httpx" and not shutil.which(name):
+            logger.debug("Skipping %s (not found)", name)
+            continue
+        logger.info("Downloading via %s ...", name)
+        try:
+            if fn():
+                return
+            logger.warning("%s failed, trying next ...", name)
+        except _RateLimitDetectedError as exc:
+            gate = get_host_gate(host)
+            wait, pace, should_log = gate.report_rate_limit(exc.wait_seconds)
+            if should_log:
+                logger.warning(
+                    "Rate-limited by %s (HTTP 429 via %s) — switching to "
+                    "requests with %.0fs cooldown (pace %.2fs/req)",
+                    host,
+                    name,
+                    wait,
+                    pace,
+                )
+            cleanup_fn(dest, backend=name)
+            break
+        except Exception as exc:
+            logger.warning("%s error: %s, trying next ...", name, exc)
+        cleanup_fn(dest, backend=name)
+
+    logger.info("Falling back to requests (with retry) ...")
+    requests_fallback(
+        url,
+        dest,
+        timeout=timeout,
+        headers=req_headers or None,
+        min_interval=min_interval,
+    )
+
+
+def _run_aria2c_batch(
+    pending: list[tuple[str, Path]],
+    max_concurrent: int,
+    tool: DownloadTool,
+    headers: dict[str, str] | None,
+) -> tuple[int, int]:
+    """Download *pending* files into a shared directory using ``aria2c -i``."""
+    # All files must go to same directory for aria2c -i
+    dest_dir = pending[0][1].parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build aria2c input file: URL per line, followed by out=filename
+    input_lines: list[str] = []
+    for url, dest in pending:
+        input_lines.append(url)
+        input_lines.append(f"  out={dest.name}")
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+        f.write("\n".join(input_lines))
+        input_file = Path(f.name)
+
+    try:
+        logger.info(
+            "Batch downloading %d files with aria2c (concurrency: %d) ...",
+            len(pending),
+            max_concurrent,
+        )
+        show_progress = tool == "aria2c"
+        aria_cmd = [
+            "aria2c",
+            "--input-file",
+            str(input_file),
+            "--dir",
+            str(dest_dir),
+            "--continue=true",
+            # Single connection per file: the per-request rate matters far
+            # more than per-file parallelism for small allele FASTAs, and
+            # multi-connection splits multiply the request burst that gets
+            # gmlst IPs banned by provider rate limiters.
+            "--max-connection-per-server=1",
+            "--split=1",
+            "--max-concurrent-downloads",
+            str(max_concurrent),
+            "--max-tries=5",
+            "--retry-wait=3",
+            "--connect-timeout=30",
+            "--timeout=120",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=true",
+            "--summary-interval=10",
+        ]
+        if headers:
+            for key, value in headers.items():
+                aria_cmd.append(f"--header={key}: {value}")
+        result = subprocess.run(
+            aria_cmd,
+            stdout=None if show_progress else subprocess.DEVNULL,
+            stderr=None if show_progress else subprocess.DEVNULL,
+        )
+
+        if result.returncode != 0:
+            logger.warning(
+                "aria2c batch download failed with exit code %d", result.returncode
+            )
+            success = sum(1 for _, d in pending if d.exists())
+            return (success, len(pending) - success)
+
+        success, fail = 0, 0
+        for url, dest in pending:
+            if dest.exists():
+                success += 1
+            else:
+                fail += 1
+                logger.warning("Failed to download: %s", url)
+
+        logger.info("Batch download complete: %d success, %d failed", success, fail)
+        return (success, fail)
+
+    finally:
+        input_file.unlink(missing_ok=True)

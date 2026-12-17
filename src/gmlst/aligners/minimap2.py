@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
 
 from gseek.adapter import AlignRequest
+from gseek.errors import ToolNotFoundError
 from gseek.index import IndexPolicy
 
 from gmlst._gseek_adapters import (
@@ -169,9 +171,27 @@ class Minimap2Aligner:
         input_type: Literal["fasta", "fastq"],
     ) -> AlignmentResult:
         """Align an assembly or FASTQ reads against the prebuilt allele index."""
+        if not loci:
+            sample_path = sample[0] if isinstance(sample, tuple) else sample
+            return build_alignment_result(
+                sample_id=SampleInput.from_path(sample_path).sample_id,
+                backend=self.name,
+                matches=[],
+                fragments=[],
+                loci=[],
+                runtime_seconds=0.0,
+            )
+
         if input_type == "fastq":
-            resolved = tool_resolver().resolve("minimap2")
-            mm2_bin = str(resolved) if resolved is not None else "minimap2"
+            mm2_bin = "minimap2"
+            try:
+                resolved = tool_resolver().resolve("minimap2")
+                if resolved is not None:
+                    mm2_bin = str(resolved)
+            except ToolNotFoundError:
+                candidate = Path(sys.executable).parent / "minimap2"
+                if candidate.is_file():
+                    mm2_bin = str(candidate)
             return align_fastq_minimap2(
                 sample,
                 index_path,

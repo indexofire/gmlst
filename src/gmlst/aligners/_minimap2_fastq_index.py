@@ -10,6 +10,7 @@ import threading
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 from gmlst.aligners.base import split_allele_id
 from gmlst.fasta_io import iter_fasta_records
@@ -17,6 +18,7 @@ from gmlst.fasta_io import iter_fasta_records
 _REP_LOCK = threading.Lock()
 MAX_IN_MEMORY_ALLELES_BYTES = 64 * 1024 * 1024  # 64 MB -> use SQLite hash index
 _HASH_DIGEST_BYTES = 12
+_MAX_CACHED_LENGTHS_PER_LOCUS = 32
 
 
 def _seq_hash(seq: str) -> bytes:
@@ -33,15 +35,34 @@ def load_rep_fasta_subset(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Read ``(rep_seqs, rep_ids)`` for *loci* from an existing ``fastq_reps.fasta``."""
     loci_set = set(loci)
+    if not loci_set:
+        return {}, {}
     rep_seqs: dict[str, str] = {}
     rep_ids: dict[str, str] = {}
-    for header, seq in iter_fasta_records(rep_fasta):
-        parts = header.split()
-        name = parts[0]
-        if name in loci_set:
-            rep_seqs[name] = seq.upper()
-            if len(parts) > 1:
-                rep_ids[name] = parts[1]
+    cur_name: str | None = None
+    chunks: list[str] = []
+    with rep_fasta.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line[0] == ">":
+                if cur_name is not None:
+                    rep_seqs[cur_name] = "".join(chunks).upper()
+                parts = line[1:].split(None, 2)
+                name = parts[0] if parts else ""
+                if name in loci_set:
+                    cur_name = name
+                    chunks = []
+                    if len(parts) > 1:
+                        rep_ids[name] = parts[1]
+                else:
+                    cur_name = None
+                continue
+            if cur_name is not None:
+                chunks.append(line)
+    if cur_name is not None:
+        rep_seqs[cur_name] = "".join(chunks).upper()
     return rep_seqs, rep_ids
 
 
@@ -72,30 +93,49 @@ def ensure_fastq_rep_fasta(
         )
         if needs_build:
             len_counts: dict[str, Counter[int]] = {}
+            first_by_len: dict[str, dict[int, tuple[str, str]]] = {}
             for src in sources:
                 for header, seq in iter_fasta_records(src):
-                    locus, allele_id = split_allele_id(header.split()[0])
+                    locus, allele_id = split_allele_id(header)
                     if not allele_id:
                         continue
-                    len_counts.setdefault(locus, Counter())[len(seq)] += 1
+                    seq_len = len(seq)
+                    len_counts.setdefault(locus, Counter())[seq_len] += 1
+                    per_len = first_by_len.setdefault(locus, {})
+                    if (
+                        seq_len not in per_len
+                        and len(per_len) < _MAX_CACHED_LENGTHS_PER_LOCUS
+                    ):
+                        per_len[seq_len] = (allele_id, seq)
 
-            modal_lens = {
-                locus: cnt.most_common(1)[0][0] for locus, cnt in len_counts.items()
-            }
             chosen: dict[str, tuple[str, str]] = {}
-            remaining = len(modal_lens)
-            for src in sources:
-                if remaining <= 0:
-                    break
-                for header, seq in iter_fasta_records(src):
-                    locus, allele_id = split_allele_id(header.split()[0])
-                    if not allele_id or locus in chosen:
-                        continue
-                    if len(seq) == modal_lens.get(locus):
-                        chosen[locus] = (allele_id, seq.upper())
-                        remaining -= 1
-                        if remaining <= 0:
-                            break
+            missing_modal: dict[str, int] = {}
+            for locus, cnt in len_counts.items():
+                modal_len = cnt.most_common(1)[0][0]
+                cached = first_by_len[locus].get(modal_len)
+                if cached is not None:
+                    chosen[locus] = cached
+                else:
+                    missing_modal[locus] = modal_len
+            first_by_len.clear()
+            len_counts.clear()
+
+            remaining = len(missing_modal)
+            if remaining > 0:
+                for src in sources:
+                    if remaining <= 0:
+                        break
+                    for header, seq in iter_fasta_records(src):
+                        locus, allele_id = split_allele_id(header)
+                        if not allele_id:
+                            continue
+                        target_len = missing_modal.get(locus)
+                        if target_len is not None and len(seq) == target_len:
+                            chosen[locus] = (allele_id, seq)
+                            del missing_modal[locus]
+                            remaining -= 1
+                            if remaining <= 0:
+                                break
 
             fd, tmp_name = tempfile.mkstemp(
                 prefix=".fastq_reps_", suffix=".fasta", dir=out_dir
@@ -147,6 +187,7 @@ def ensure_fastq_exact_hash_db(
                     conn.execute("PRAGMA synchronous = OFF")
                     conn.execute("PRAGMA journal_mode = OFF")
                     conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA cache_size = -65536")
                     conn.execute(
                         "CREATE TABLE alleles ("
                         "locus TEXT NOT NULL, "
@@ -158,10 +199,10 @@ def ensure_fastq_exact_hash_db(
                     batch: list[tuple[str, bytes, str]] = []
                     for src in sources:
                         for header, seq in iter_fasta_records(src):
-                            locus, allele_id = split_allele_id(header.split()[0])
+                            locus, allele_id = split_allele_id(header)
                             if not allele_id:
                                 continue
-                            batch.append((locus, _seq_hash(seq.upper()), allele_id))
+                            batch.append((locus, _seq_hash(seq), allele_id))
                             if len(batch) >= 50_000:
                                 conn.executemany(
                                     "INSERT OR IGNORE INTO alleles VALUES (?, ?, ?)",
@@ -198,6 +239,13 @@ class SqliteLocusLookup(Mapping[str, str]):
         if row is None:
             raise KeyError(seq)
         return str(row[0])
+
+    def get(self, key: str, default: Any = None) -> Any:
+        row = self._conn.execute(
+            "SELECT allele_id FROM alleles WHERE locus = ? AND h = ?",
+            (self._locus, _seq_hash(key)),
+        ).fetchone()
+        return str(row[0]) if row is not None else default
 
     def __iter__(self) -> Iterator[str]:
         return iter(())

@@ -510,3 +510,145 @@ def test_kma_index_memory_guard_blocks_oversized_scheme(
     # Explicit override env var permits proceeding
     monkeypatch.setenv("GMLST_KMA_ALLOW_LARGE_INDEX", "1")
     kma_mod._check_kma_index_memory_guard([fake_fa])
+
+
+def test_kma_refine_skips_allele_fasta_load_when_all_hits_exact_uppercase(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gmlst.aligners import _kma_consensus as kc
+    from gmlst.aligners.base import AlleleMatch
+
+    alleles_fa = tmp_path / "alleles.fasta"
+    seq1 = "ACGT" * 20
+    seq2 = "ACGT" * 19 + "ACGG"
+    alleles_fa.write_text(f">abc_1\n{seq1}\n>abc_2\n{seq2}\n", encoding="utf-8")
+
+    res_path = tmp_path / "out.res"
+    res_path.write_text("", encoding="utf-8")
+    res_path.with_suffix(".fsa").write_text(
+        f">abc_1\n{seq1}\n>abc_2\n{seq2}\n>unused_99\n{'AAAA' * 20}\n",
+        encoding="utf-8",
+    )
+
+    def _fail_load(*_a: object, **_k: object) -> object:
+        raise AssertionError("alleles.fasta should not be loaded for all-exact hits")
+
+    monkeypatch.setattr(kc, "load_allele_lookup_for_loci", _fail_load)
+    monkeypatch.setattr(kc, "load_allele_lookup", _fail_load)
+
+    matches = [
+        AlleleMatch(
+            locus="abc",
+            allele_id="1",
+            identity=100.0,
+            coverage=1.0,
+            score=90000.0,
+            depth=200.0,
+            alignment_length=80,
+        ),
+        AlleleMatch(
+            locus="abc",
+            allele_id="2",
+            identity=100.0,
+            coverage=1.0,
+            score=5000.0,
+            depth=10.0,  # < 10.5% of 200x -> ghost secondary hit
+            alignment_length=80,
+        ),
+    ]
+    refined = kc.refine_kma_matches(
+        matches,
+        res_path=res_path,
+        alleles_fasta=alleles_fa,
+        loci=["abc"],
+        input_type="fastq",
+    )
+    assert [m.allele_id for m in refined] == ["1"]
+
+
+def test_kma_streaming_frag_kmer_counter_linear_and_indexed(tmp_path: Path) -> None:
+    import gzip
+
+    from gmlst.aligners import _kma_consensus as kc
+
+    frag_path = tmp_path / "out.frag.gz"
+    kmer_a = b"ACGTACGTACGTACGTACGTACGTACGTACG"  # 31 bp
+    kmer_a_rc = kc._revcomp(kmer_a.decode("ascii")).encode("ascii")
+    kmer_b = b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"  # 31 bp
+    kmer_b_rc = kc._revcomp(kmer_b.decode("ascii")).encode("ascii")
+
+    # Build > 32 unique 31-mers for locMany to exercise the indexed streaming path.
+    bases = "ACGT"
+    many_pairs: list[tuple[bytes, bytes]] = []
+    for i in range(40):
+        prefix = "".join(bases[(i >> (2 * j)) & 3] for j in range(4))
+        km = (prefix + "ACGT" * 6 + "ACG").encode("ascii")
+        assert len(km) == 31
+        many_pairs.append((km, kc._revcomp(km.decode("ascii")).encode("ascii")))
+
+    target_km_many = many_pairs[7][0]
+    with gzip.open(frag_path, "wb") as fh:
+        # Linear locus: 2 fwd reads + 1 RC read (repeated within the same read)
+        fh.write(b"NN" + kmer_a + b"NN\t1\t0\t0\t35\tlocLin_1\n")
+        fh.write(b"NN" + kmer_a + b"NN\t1\t0\t0\t35\tlocLin_1\n")
+        fh.write(kmer_a_rc + b"AA" + kmer_a_rc + b"\t1\t0\t0\t64\tlocLin_2\n")
+        # Unrelated locus read should be ignored
+        fh.write(kmer_b + b"\t1\t0\t0\t31\tother_1\n")
+        # Indexed locus: 3 reads containing many_pairs[7] (including repeated in 1 read)
+        fh.write(b"AA" + target_km_many + b"TT\t1\t0\t0\t35\tlocMany_1\n")
+        fh.write(
+            target_km_many + b"CC" + target_km_many + b"\t1\t0\t0\t64\tlocMany_1\n"
+        )
+        fh.write(b"GG" + many_pairs[7][1] + b"CC\t1\t0\t0\t35\tlocMany_3\n")
+
+    counts = kc._count_frag_kmers_streaming(
+        frag_path,
+        {
+            "locLin": [(kmer_a, kmer_a_rc), (kmer_b, kmer_b_rc)],
+            "locMany": many_pairs,
+        },
+    )
+    assert counts["locLin"] == [3, 0]
+    assert counts["locMany"][7] == 3
+    assert sum(counts["locMany"]) == 3
+
+
+def test_kma_allele_lookup_subset_streaming_and_bounded_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gmlst.aligners import _kma_consensus as kc
+
+    alleles_fa = tmp_path / "scheme.fasta"
+    alleles_fa.write_text(
+        ">locA_1\nACGTACGT\n>locB_1\nTGCATGCA\n>locC_1\nGGGGCCCC\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(kc, "_SUBSET_LOAD_MIN_BYTES", 1)
+    with kc._CACHE_LOCK:
+        kc._ALLELE_LOOKUP_CACHE.clear()
+        kc._ALLELE_LOOKUP_CACHE_BYTES = 0
+
+    seq_to_id, id_to_seq = kc.load_allele_lookup_for_loci(alleles_fa, {"locB"})
+    assert set(seq_to_id.keys()) == {"locB"}
+    assert id_to_seq == {"locB": {"1": "TGCATGCA"}}
+    # Subset load must not pin the uncached file into the global cache
+    assert len(kc._ALLELE_LOOKUP_CACHE) == 0
+
+
+def test_kma_align_empty_loci_short_circuits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sample = tmp_path / "sample.fq"
+    sample.write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    (index_dir / "kma_db.name").write_text("abc_1\n", encoding="utf-8")
+
+    def _fail_plan(*_a: object, **_k: object) -> object:
+        raise AssertionError("KMA should not run when loci is empty")
+
+    monkeypatch.setattr(kma_mod, "run_adapter_plan", _fail_plan)
+    res = KmaAligner(threads=1).align(sample, index_dir, [], "fastq")
+    assert res.matches == []
+    assert res.failed_loci == []
