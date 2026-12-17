@@ -198,7 +198,7 @@ def _setup_standard_state(
     exact_hash_prefilter_enabled: bool,
 ) -> _IndexSetupState:
     """Configure legacy prefilter, exact-hash, or full-index alignment state."""
-    all_fasta_single = all(
+    all_fasta_single = bool(samples) and all(
         sample.input_type == "fasta" and sample.mate_path is None for sample in samples
     )
     use_prefilter = (
@@ -267,42 +267,54 @@ def _setup_standard_state(
             )
 
     use_minimap2_hash_prefilter = (
-        backend == "minimap2" and minimap2_hash_prefilter_enabled
+        use_prefilter and backend == "minimap2" and minimap2_hash_prefilter_enabled
     )
     use_exact_hash_prefilter = (
         scheme_type == "cgmlst" and exact_hash_prefilter_enabled and all_fasta_single
     )
+    candidate_max_alleles = 0
     if use_prefilter and use_minimap2_hash_prefilter and not use_exact_hash_prefilter:
         prefilter_alleles = core._load_representative_allele_sequences(
             scheme.allele_files
         )
         allele_sequence_cache = None
     else:
-        allele_sequence_cache = (
-            core._load_scheme_allele_sequences(
+        if use_prefilter or use_exact_hash_prefilter:
+            candidate_max_alleles = core._candidate_max_alleles_per_locus()
+            allele_sequence_cache = core._load_scheme_allele_sequences(
                 scheme.allele_files,
-                max_per_locus=core._candidate_max_alleles_per_locus(),
+                max_per_locus=candidate_max_alleles,
             )
-            if (use_prefilter or use_exact_hash_prefilter)
-            else None
-        )
+        else:
+            allele_sequence_cache = None
         prefilter_alleles = (
             core._flatten_allele_sequences(allele_sequence_cache)
             if allele_sequence_cache is not None
             else None
         )
 
+    allele_cache_capped = candidate_max_alleles > 0
     minimap2_prefilter_representatives = (
         core._representatives_from_nested_alleles(allele_sequence_cache)
-        if allele_sequence_cache is not None
+        if allele_sequence_cache is not None and not allele_cache_capped
         else core._load_representative_allele_sequences(scheme.allele_files)
     )
     exact_hash_index: dict[str, list[tuple[str, str]]] | None = None
     if use_exact_hash_prefilter and allele_sequence_cache is not None:
-        exact_hash_index = core._load_or_build_exact_hash_indexes(
-            allele_files=scheme.allele_files,
-            allele_sequences=allele_sequence_cache,
-        )
+        if allele_cache_capped:
+            # Never persist a max_per_locus-truncated allele cache under the
+            # full-scheme on-disk fingerprint; keep it strictly in memory.
+            logger.debug(
+                "Building exact-hash index in memory only because allele cache "
+                "is capped at %d alleles per locus",
+                candidate_max_alleles,
+            )
+            exact_hash_index = core._build_allele_hash_index(allele_sequence_cache)
+        else:
+            exact_hash_index = core._load_or_build_exact_hash_indexes(
+                allele_files=scheme.allele_files,
+                allele_sequences=allele_sequence_cache,
+            )
     minimap2_prefilter_index_path: Path | None = None
     if use_prefilter and use_minimap2_hash_prefilter:
         minimap2_prefilter_index_path = (
@@ -346,6 +358,7 @@ def _resolve_cds_setup(
     cluster_index: Any | None,
     cgmlst_mode: str,
     cds_coordinates_out: Path | None,
+    write_cds_coordinates: bool = True,
 ) -> tuple[str, Path | None, bool]:
     """Resolve Pyrodigal CDS prediction settings and optionally dump coordinates."""
     from gmlst.core.cluster_typing import _ULTRAFAST_CDS_MIN_REPS_BYTES
@@ -357,8 +370,15 @@ def _resolve_cds_setup(
         logger.info("chew-exact policy: forcing CDS prediction to single mode")
 
     effective_cds_coordinates_out = (
-        cds_coordinates_out or core._cgmlst_cds_coordinates_out()
+        (cds_coordinates_out or core._cgmlst_cds_coordinates_out())
+        if write_cds_coordinates
+        else None
     )
+    fasta_samples = [
+        sample
+        for sample in samples
+        if sample.input_type == "fasta" and sample.mate_path is None
+    ]
     cluster_needs_cds = (
         use_cluster_index and scheme_type == "cgmlst" and len(scheme.loci) >= 50
     )
@@ -375,15 +395,15 @@ def _resolve_cds_setup(
     cds_training_file = (
         core._resolve_cgmlst_cds_training_file(
             allele_files=scheme.allele_files,
-            sample_paths=[sample.path for sample in samples],
+            sample_paths=[sample.path for sample in fasta_samples],
             mode=cds_prediction_mode,
         )
-        if needs_cds
+        if needs_cds and fasta_samples
         else None
     )
     if effective_cds_coordinates_out is not None:
         core._write_cds_coordinates(
-            samples=samples,
+            samples=fasta_samples,
             output_path=effective_cds_coordinates_out,
             prediction_mode=cds_prediction_mode,
             training_file=cds_training_file,
@@ -416,6 +436,7 @@ def _setup_typing_config(
     cds_coordinates_out: Path | None,
     call_policy: str,
     chew_cds_gate: bool,
+    write_cds_coordinates: bool = True,
 ) -> tuple[TypingContext, list[SampleInput]]:
     """Build the immutable shared :class:`TypingContext` and detected samples."""
     cache = core.DatabaseCache(cache_root)
@@ -493,7 +514,6 @@ def _setup_typing_config(
     effective_prefilter_stride = 1
 
     if use_cluster_index:
-        minimap2_representative_main_alignment = False
         idx_state = _setup_clustered_state(
             core,
             scheme=scheme,
@@ -525,6 +545,8 @@ def _setup_typing_config(
             minimap2_hash_prefilter_enabled=minimap2_hash_prefilter_enabled,
             exact_hash_prefilter_enabled=exact_hash_prefilter_enabled,
         )
+    if not idx_state.use_minimap2_hash_prefilter:
+        minimap2_representative_main_alignment = False
 
     normalized_cgmlst_mode = cgmlst_mode.strip().lower()
     cds_prediction_mode, cds_training_file, cds_closed_ends = _resolve_cds_setup(
@@ -541,6 +563,7 @@ def _setup_typing_config(
         cluster_index=idx_state.cluster_index,
         cgmlst_mode=normalized_cgmlst_mode,
         cds_coordinates_out=cds_coordinates_out,
+        write_cds_coordinates=write_cds_coordinates,
     )
 
     base_ctx = TypingContext(

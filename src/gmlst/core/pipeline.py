@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.calling.chew_inferred import ChewInferredAssigner, hash_inferred_sequence
@@ -25,6 +25,12 @@ from gmlst.core.types import TypingContext
 from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _HasAlleleFiles(Protocol):
+    allele_files: dict[str, Path]
+
 
 __all__ = [
     "_finalize_sample_result",
@@ -113,13 +119,14 @@ def _finalize_sample_result(
         and sample.input_type == "fasta"
         and sample.mate_path is None
     ):
-        chew_cds_genes = core_mod._predict_cds_genes(
+        predicted_genes: list[Any] = core_mod._predict_cds_genes(
             sample.path,
             cds_prediction_mode=ctx.cds_prediction_mode,
             cds_training_file=ctx.cds_training_file,
             cds_closed_ends=ctx.cds_closed_ends,
         )
-        chew_cds_sequences = [gene.sequence.upper() for gene in chew_cds_genes]
+        chew_cds_genes = predicted_genes
+        chew_cds_sequences = [gene.sequence.upper() for gene in predicted_genes]
         chew_cds_hashes = {
             hash_inferred_sequence(seq) for seq in chew_cds_sequences if seq
         }
@@ -304,8 +311,11 @@ def _type_all_samples(
     index_path = base_ctx.index_path
     chew_assigner: ChewInferredAssigner | None = None
     if base_ctx.normalized_policy == "chewbbaca":
+        scheme = base_ctx.scheme
+        if not isinstance(scheme, _HasAlleleFiles):
+            raise AttributeError("chewbbaca policy requires a scheme with allele_files")
         chew_assigner = ChewInferredAssigner(
-            load_chew_max_allele_ids(base_ctx.scheme.allele_files)
+            load_chew_max_allele_ids(scheme.allele_files)
         )
     for sample in samples:
         ctx = base_ctx.evolve(sample=sample, index_path=index_path)
@@ -402,6 +412,7 @@ def prepare_parallel_typing_context(
     cds_coordinates_out: Path | None = None,
     call_policy: str = "default",
     chew_cds_gate: bool = True,
+    write_cds_coordinates: bool = True,
 ) -> tuple[TypingContext, list[SampleInput]]:
     """Build and pre-warm a shared :class:`TypingContext` for parallel workers."""
     import gmlst.core as core
@@ -429,6 +440,7 @@ def prepare_parallel_typing_context(
         cds_coordinates_out=cds_coordinates_out,
         call_policy=call_policy,
         chew_cds_gate=chew_cds_gate,
+        write_cds_coordinates=write_cds_coordinates,
     )
     load_profiles = getattr(base_ctx.scheme, "_load_profiles", None)
     if callable(load_profiles):

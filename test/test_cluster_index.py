@@ -557,9 +557,9 @@ def test_cluster_stage0_cds_exact_hash_skips_multicopy_loci(
     )
 
     fake_genes = [
-        PredictedGene("s", "g1", s1, contig_id="c1", start=10, end=106, strand="+"),
-        PredictedGene("s", "g2", s2, contig_id="c1", start=200, end=296, strand="+"),
-        PredictedGene("s", "g3", s2, contig_id="c2", start=300, end=396, strand="-"),
+        PredictedGene("s", "g1", s1, contig_id="c1", start=10, end=105, strand="+"),
+        PredictedGene("s", "g2", s2, contig_id="c1", start=200, end=295, strand="+"),
+        PredictedGene("s", "g3", s2, contig_id="c2", start=300, end=395, strand="-"),
     ]
     fake_core = SimpleNamespace(
         _exact_hash_prefilter_flag=lambda: None,
@@ -584,6 +584,8 @@ def test_cluster_stage0_cds_exact_hash_skips_multicopy_loci(
     assert list(exact) == ["loc1"]
     assert exact["loc1"].allele_id == "7"
     assert exact["loc1"].query_contig == "c1"
+    assert exact["loc1"].query_start == 9
+    assert exact["loc1"].query_end == 105
 
 
 def test_cluster_hash_store_v2_roundtrip_and_v1_sidecar_upgrade(
@@ -747,7 +749,13 @@ def test_cluster_stage0_retains_identical_sequence_multi_id_exact_hits(
     )
     fake_genes = [
         PredictedGene(
-            "s", "g1", seq, contig_id="c1", start=10, end=10 + len(seq), strand="+"
+            "s",
+            "g1",
+            seq,
+            contig_id="c1",
+            start=10,
+            end=10 + len(seq) - 1,
+            strand="+",
         )
     ]
     ctx = SimpleNamespace(
@@ -771,7 +779,88 @@ def test_cluster_stage0_retains_identical_sequence_multi_id_exact_hits(
     )
     assert list(exact) == ["locMulti"]
     assert exact["locMulti"].allele_id == "1"
+    assert exact["locMulti"].query_start == 9
+    assert exact["locMulti"].query_end == 10 + len(seq) - 1
     assert [m.allele_id for m in extra] == ["213", "441"]
+    assert all(m.query_start == 9 for m in extra)
+
+
+def test_cluster_stage0_one_based_coordinates_match_backends_and_cds_index(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    import xxhash
+
+    from gmlst.calling.allele import LocusCall
+    from gmlst.calling.chew_inferred import CdsIntervalIndex
+    from gmlst.core.cluster_index import ClusteredSchemeIndex
+    from gmlst.core.cluster_stage0 import resolve_cds_exact_matches
+    from gmlst.core.gene_predictor import PredictedGene
+
+    s1 = "ATG" + "GCT" * 30 + "TAA"
+    s2 = "ATG" + "CGA" * 30 + "TAG"
+    idx = ClusteredSchemeIndex(
+        index_dir=tmp_path,
+        locus_hashes={
+            "loc1": {xxhash.xxh3_128_digest(s1.encode("ascii")): ("4",)},
+            "loc2": {xxhash.xxh3_128_digest(s2.encode("ascii")): ("9",)},
+        },
+        locus_lengths={"loc1": (len(s1),), "loc2": (len(s2),)},
+        total_alleles=2,
+        representative_alleles=2,
+    )
+    genes = [
+        PredictedGene(
+            "s", "g1", s1, contig_id="c1", start=10, end=10 + len(s1) - 1, strand="+"
+        ),
+        PredictedGene("s", "g2", s2, contig_id="c2", start=1, end=len(s2), strand="-"),
+    ]
+    ctx = SimpleNamespace(
+        core=SimpleNamespace(
+            _exact_hash_prefilter_flag=lambda: None,
+            _predict_cds_genes=lambda *_a, **_k: genes,
+        ),
+        count_same_copy=False,
+        cds_prediction_mode="single",
+        cds_training_file=None,
+        cds_closed_ends=False,
+    )
+
+    mm2_exact = resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "dummy.fna",
+        cluster_index=idx,
+        loci=["loc1", "loc2"],
+        backend="minimap2",
+    )
+    assert mm2_exact["loc1"].query_start == 9
+    assert mm2_exact["loc1"].query_end == 10 + len(s1) - 1
+    assert mm2_exact["loc2"].query_start == 0
+    assert mm2_exact["loc2"].query_end == len(s2)
+
+    cds_index = CdsIntervalIndex(genes)
+    for locus, match in mm2_exact.items():
+        call = LocusCall(
+            locus=locus,
+            allele_id=match.allele_id,
+            call_type="exact",
+            confidence=1.0,
+            best_match=match,
+        )
+        assert cds_index.has_exact_span(call) is True
+
+    blast_exact = resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "dummy.fna",
+        cluster_index=idx,
+        loci=["loc1", "loc2"],
+        backend="blastn",
+    )
+    assert blast_exact["loc1"].query_start == 10
+    assert blast_exact["loc1"].query_end == 10 + len(s1) - 1
+    assert blast_exact["loc2"].query_start == 1
+    assert blast_exact["loc2"].query_end == len(s2)
 
 
 def test_cluster_stage1_indel_length_probe_rescues_shorter_exact_allele(

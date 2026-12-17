@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+import weakref
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +12,19 @@ import xxhash
 
 from gmlst.aligners.base import AlleleMatch
 from gmlst.core.cluster_index import ClusteredSchemeIndex
+from gmlst.scheme_load_cache import _MEMO_LOCK, register_memo
 
 logger = logging.getLogger(__name__)
 
 _CDS_PREFILTER_MIN_LOCI = 50
-_LENGTH_TO_LOCI_CACHE: dict[int, dict[int, tuple[str, ...]]] = {}
+_LENGTH_TO_LOCI_CACHE_MAX = 8
+# ClusteredSchemeIndex is unhashable (contains dict locus_lengths), so store
+# (weakref, result) entries under _MEMO_LOCK and verify referent identity on hit
+# so GC address reuse can never serve stale mappings.
+_LENGTH_TO_LOCI_CACHE: OrderedDict[
+    int, tuple[weakref.ref[ClusteredSchemeIndex], dict[int, tuple[str, ...]]]
+] = OrderedDict()
+register_memo("length_to_loci", _LENGTH_TO_LOCI_CACHE)
 
 _COMPLEMENT = str.maketrans(
     "ACGTRYKMSWBDHVNacgtrykmswbdhvn",
@@ -65,17 +74,37 @@ def make_exact_match(
 def length_to_loci(cluster_index: ClusteredSchemeIndex) -> dict[int, tuple[str, ...]]:
     """Invert ``cluster_index.locus_lengths`` into ``length -> (locus, ...)``."""
     key = id(cluster_index)
-    cached = _LENGTH_TO_LOCI_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _MEMO_LOCK:
+        entry = _LENGTH_TO_LOCI_CACHE.get(key)
+        if entry is not None and entry[0]() is cluster_index:
+            _LENGTH_TO_LOCI_CACHE.move_to_end(key)
+            return entry[1]
+
     buckets: dict[int, list[str]] = defaultdict(list)
     for locus, lengths in cluster_index.locus_lengths.items():
         for length in lengths:
             buckets[length].append(locus)
     result = {length: tuple(loci_list) for length, loci_list in buckets.items()}
-    if len(_LENGTH_TO_LOCI_CACHE) >= 8:
-        _LENGTH_TO_LOCI_CACHE.clear()
-    _LENGTH_TO_LOCI_CACHE[key] = result
+
+    cache = _LENGTH_TO_LOCI_CACHE
+    lock = _MEMO_LOCK
+
+    def _evict(dead_ref: weakref.ref[ClusteredSchemeIndex]) -> None:
+        with lock:
+            current = cache.get(key)
+            if current is not None and current[0] is dead_ref:
+                cache.pop(key, None)
+
+    try:
+        ref = weakref.ref(cluster_index, _evict)
+    except TypeError:
+        return result
+
+    with _MEMO_LOCK:
+        cache[key] = (ref, result)
+        cache.move_to_end(key)
+        while len(cache) > _LENGTH_TO_LOCI_CACHE_MAX:
+            cache.popitem(last=False)
     return result
 
 
@@ -147,7 +176,9 @@ def resolve_cds_exact_matches(
             continue
         strand = gene.strand or "+"
         contig = gene.contig_id or ""
-        slice_start = gene.start if gene.start is not None else 0
+        # PredictedGene uses 1-based inclusive coordinates; convert start to
+        # 0-based half-open to match make_exact_match and CdsIntervalIndex.
+        slice_start = max(0, gene.start - 1) if gene.start is not None else 0
         slice_end = gene.end if gene.end is not None else len(seq)
         exact_matches[loc] = make_exact_match(
             locus=loc,

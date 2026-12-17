@@ -11,7 +11,7 @@ from concurrent.futures import (
     as_completed,
 )
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from rich.progress import (
     BarColumn,
@@ -29,6 +29,11 @@ from gmlst.readers.sample import SampleInput
 
 # Process-local cached TypingContext initialized once per ProcessPoolExecutor worker.
 _PROCESS_WORKER_CTX: Any = None
+
+
+@runtime_checkable
+class _HasAlleleFiles(Protocol):
+    allele_files: dict[str, Path]
 
 
 def _make_progress(quiet: bool) -> Progress | None:
@@ -58,6 +63,7 @@ def _init_process_worker(
 
     worker_kwargs = dict(base_kwargs)
     worker_kwargs["cds_coordinates_out"] = None
+    worker_kwargs["write_cds_coordinates"] = False
     _PROCESS_WORKER_CTX, _ = prepare_parallel_typing_context(
         sample_paths=[probe_sample],
         **worker_kwargs,
@@ -203,8 +209,13 @@ def execute_typing_run(
                 from gmlst.calling.chew_inferred import ChewInferredAssigner
                 from gmlst.calling.chew_metadata import load_chew_max_allele_ids
 
+                scheme = shared_ctx.scheme
+                if not isinstance(scheme, _HasAlleleFiles):
+                    raise AttributeError(
+                        "chewbbaca policy requires a scheme with allele_files"
+                    )
                 chew_assigner = ChewInferredAssigner(
-                    load_chew_max_allele_ids(shared_ctx.scheme.allele_files)
+                    load_chew_max_allele_ids(scheme.allele_files)
                 )
             work_items = list(prepared_inputs)
             use_process_pool = _should_use_process_pool(

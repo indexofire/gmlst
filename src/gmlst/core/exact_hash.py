@@ -11,16 +11,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 
-from gmlst.metadata_io import read_json_metadata, write_json_metadata
-from gmlst.scheme_load_cache import memo_store, register_memo
+from gmlst.database.atomic import atomic_write_text
+from gmlst.metadata_io import read_json_metadata
+from gmlst.scheme_load_cache import _MEMO_LOCK, memo_store, register_memo
 
 ExactHashIndex = dict[str, list[tuple[str, str]]]
+_IndexMemoKey = tuple[str, int, int, str]
 
 # Shared per-process: results are immutable after build and never mutated.
-_INDEX_LOAD_MEMO: OrderedDict[tuple, ExactHashIndex] = OrderedDict()
+# Guarded by scheme_load_cache._MEMO_LOCK so reads synchronize with
+# memo_store() and clear_scheme_load_memos().
+_INDEX_LOAD_MEMO: OrderedDict[_IndexMemoKey, ExactHashIndex] = OrderedDict()
 register_memo("exact_hash_index", _INDEX_LOAD_MEMO)
 
 
@@ -28,27 +34,44 @@ def load_or_build_exact_hash_indexes_impl(
     *,
     allele_files: dict[str, Path],
     allele_sequences: dict[str, dict[str, str]],
-    scheme_precomputed_dir_fn,
-    allele_files_fingerprint_fn,
-    build_allele_hash_index_fn,
-    logger,
+    scheme_precomputed_dir_fn: Callable[[dict[str, Path]], Path],
+    allele_files_fingerprint_fn: Callable[[dict[str, Path]], str],
+    build_allele_hash_index_fn: Callable[[dict[str, dict[str, str]]], ExactHashIndex],
+    logger: logging.Logger,
+    persist: bool = True,
+    max_per_locus: int = 0,
 ) -> ExactHashIndex:
     """Return the scheme DNA-hash index, rebuilding and persisting if stale.
 
     Loads the cached index from the scheme's ``pre_computed`` directory when
     its recorded fingerprint matches the current allele files; otherwise
-    rebuilds the index from *allele_sequences*, writes it (JSON plus a
-    legacy ``.pkl``-named copy for older readers), and records the new
-    fingerprint. Corrupt caches are logged and rebuilt rather than raised.
+    rebuilds the index from *allele_sequences*, writes ``dna_hash_index.json``
+    and ``exact_hash_meta.json`` atomically, and records the new fingerprint.
+    When *persist* is ``False``, *max_per_locus* is positive, or *allele_files*
+    is empty, the index is built strictly in memory so capped subsets cannot
+    poison the on-disk full-scheme cache. Corrupt caches are logged and rebuilt,
+    and read-only cache directories (``OSError``) degrade to an in-memory index.
     Successful loads are memoized per process keyed by index-file identity
     plus the allele fingerprint; rebuilds refresh that identity.
     """
-    precomputed_dir = scheme_precomputed_dir_fn(allele_files)
+    if not allele_files or not persist or max_per_locus > 0:
+        return build_allele_hash_index_fn(allele_sequences)
+
+    try:
+        precomputed_dir = scheme_precomputed_dir_fn(allele_files)
+    except OSError as exc:
+        logger.warning(
+            "Cannot access precomputed exact-hash directory; "
+            "continuing with in-memory index: %s",
+            exc,
+        )
+        return build_allele_hash_index_fn(allele_sequences)
+
     meta_file = precomputed_dir / "exact_hash_meta.json"
     dna_file = precomputed_dir / "dna_hash_index.json"
     current_fingerprint = allele_files_fingerprint_fn(allele_files)
 
-    def memo_key() -> tuple | None:
+    def memo_key() -> _IndexMemoKey | None:
         try:
             stat = dna_file.stat()
         except OSError:
@@ -60,13 +83,26 @@ def load_or_build_exact_hash_indexes_impl(
             return None
         try:
             cached_meta = read_json_metadata(meta_file, default={})
-            if cached_meta.get("fingerprint") != current_fingerprint:
+            if (
+                not isinstance(cached_meta, dict)
+                or cached_meta.get("fingerprint") != current_fingerprint
+            ):
                 return None
+            raw_index = json.loads(dna_file.read_text())
+            if not isinstance(raw_index, dict):
+                raise ValueError("exact-hash index payload is not a JSON object")
             dna_index = {
                 str(digest): [(str(locus), str(allele_id)) for locus, allele_id in hits]
-                for digest, hits in json.loads(dna_file.read_text()).items()
+                for digest, hits in raw_index.items()
             }
-        except (OSError, json.JSONDecodeError, KeyError, ValueError):
+        except (
+            OSError,
+            json.JSONDecodeError,
+            KeyError,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ):
             logger.warning(
                 "Failed to load precomputed index from %s, rebuilding",
                 precomputed_dir,
@@ -77,18 +113,32 @@ def load_or_build_exact_hash_indexes_impl(
         return dna_index
 
     key = memo_key()
-    if key is not None and key in _INDEX_LOAD_MEMO:
-        _INDEX_LOAD_MEMO.move_to_end(key)
-        return _INDEX_LOAD_MEMO[key]
+    if key is not None:
+        with _MEMO_LOCK:
+            cached_index = _INDEX_LOAD_MEMO.get(key)
+            if cached_index is not None:
+                _INDEX_LOAD_MEMO.move_to_end(key)
+                return cached_index
 
     dna_index = load_cached()
     if dna_index is None:
         dna_index = build_allele_hash_index_fn(allele_sequences)
-        dna_json = json.dumps(dna_index)
-        dna_file.write_text(dna_json)
-        write_json_metadata(meta_file, {"fingerprint": current_fingerprint})
-        logger.info("Wrote precomputed exact-hash index to %s", precomputed_dir)
-        key = memo_key()
+        try:
+            atomic_write_text(dna_file, json.dumps(dna_index))
+            atomic_write_text(
+                meta_file, json.dumps({"fingerprint": current_fingerprint})
+            )
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist precomputed exact-hash index to %s; "
+                "continuing with in-memory index: %s",
+                precomputed_dir,
+                exc,
+            )
+            key = None
+        else:
+            logger.info("Wrote precomputed exact-hash index to %s", precomputed_dir)
+            key = memo_key()
     if key is not None:
         memo_store(_INDEX_LOAD_MEMO, key, dna_index)
     return dna_index
@@ -96,6 +146,8 @@ def load_or_build_exact_hash_indexes_impl(
 
 def scheme_precomputed_dir_impl(allele_files: dict[str, Path]) -> Path:
     """Return (creating) ``pre_computed`` dir beside the allele files."""
+    if not allele_files:
+        raise ValueError("Cannot resolve pre_computed directory for empty allele_files")
     first_file = next(iter(allele_files.values()))
     precomputed_dir = first_file.parent / "pre_computed"
     precomputed_dir.mkdir(parents=True, exist_ok=True)
@@ -266,7 +318,6 @@ def load_or_build_sample_cds_data_impl(
         return [hash_cds_fn(sequence) for sequence in sequences], sequences
 
     sample_cache_dir = cache_root / "_sample_cds_hashes"
-    sample_cache_dir.mkdir(parents=True, exist_ok=True)
     sample_key = hashlib.sha256(str(sample_path.resolve()).encode("utf-8")).hexdigest()
     cache_file = sample_cache_dir / f"{sample_key}.json"
     stat = sample_path.stat()
@@ -277,26 +328,37 @@ def load_or_build_sample_cds_data_impl(
         cds_closed_ends=cds_closed_ends,
     )
 
-    if cache_file.exists():
-        try:
+    try:
+        if cache_file.exists():
             cached = json.loads(cache_file.read_text())
             if (
-                cached.get("fingerprint") == fingerprint
+                isinstance(cached, dict)
+                and cached.get("fingerprint") == fingerprint
                 and cached.get("cds_config") == cds_config
             ):
                 records = cached.get("records", [])
                 sequences = cached.get("sequences", [])
-                logger.info("Loaded sample CDS hash cache for %s", sample_path.name)
-                normalized_records = [str(record) for record in records]
-                normalized_sequences = [str(sequence).upper() for sequence in sequences]
-                if len(normalized_sequences) == len(normalized_records):
-                    return normalized_records, normalized_sequences
-        except (OSError, json.JSONDecodeError, KeyError, ValueError):
-            logger.warning(
-                "Failed to load precomputed index from %s, rebuilding",
-                cache_file,
-                exc_info=True,
-            )
+                if isinstance(records, list) and isinstance(sequences, list):
+                    logger.info("Loaded sample CDS hash cache for %s", sample_path.name)
+                    normalized_records = [str(record) for record in records]
+                    normalized_sequences = [
+                        str(sequence).upper() for sequence in sequences
+                    ]
+                    if len(normalized_sequences) == len(normalized_records):
+                        return normalized_records, normalized_sequences
+    except (
+        OSError,
+        json.JSONDecodeError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ):
+        logger.warning(
+            "Failed to load precomputed index from %s, rebuilding",
+            cache_file,
+            exc_info=True,
+        )
 
     sequences = predict_cds_sequences_fn(
         sample_path,
@@ -305,17 +367,27 @@ def load_or_build_sample_cds_data_impl(
         cds_closed_ends=cds_closed_ends,
     )
     records = [hash_cds_fn(sequence) for sequence in sequences]
-    cache_file.write_text(
-        json.dumps(
-            {
-                "fingerprint": fingerprint,
-                "cds_config": cds_config,
-                "records": records,
-                "sequences": sequences,
-            }
+    try:
+        atomic_write_text(
+            cache_file,
+            json.dumps(
+                {
+                    "fingerprint": fingerprint,
+                    "cds_config": cds_config,
+                    "records": records,
+                    "sequences": sequences,
+                }
+            ),
         )
-    )
-    logger.info("Wrote sample CDS hash cache for %s", sample_path.name)
+    except OSError as exc:
+        logger.warning(
+            "Failed to persist sample CDS hash cache to %s; "
+            "continuing without caching: %s",
+            cache_file,
+            exc,
+        )
+    else:
+        logger.info("Wrote sample CDS hash cache for %s", sample_path.name)
     return records, sequences
 
 

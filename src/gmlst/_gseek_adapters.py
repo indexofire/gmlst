@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import os
 import tempfile
 import threading
-from collections.abc import Iterable, Iterator
+import weakref
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -302,10 +302,43 @@ class _FastKmaAdapter(_kma.KmaAdapter):
         return _file_plan(argv, "kma align", request.timeout_s, out.with_suffix(".res"))
 
 
+class _LiveEnvExecutor(Executor):
+    """Executor reading ``os.environ`` dynamically instead of snapshotting at import."""
+
+    def __init__(
+        self, *, base_env: Mapping[str, str] | None = None, **kwargs: Any
+    ) -> None:
+        self._fixed_base_env: dict[str, str] | None = (
+            None if base_env is None else dict(base_env)
+        )
+        super().__init__(base_env={} if base_env is None else base_env, **kwargs)
+
+    @property
+    def base_env(self) -> dict[str, str]:
+        if self._fixed_base_env is not None:
+            return self._fixed_base_env
+        return dict(os.environ)
+
+    @base_env.setter
+    def base_env(self, value: Mapping[str, str]) -> None:
+        if self._fixed_base_env is not None or value:
+            self._fixed_base_env = dict(value)
+
+
+def _env_snapshot() -> tuple[tuple[str, str], ...]:
+    return tuple(sorted(os.environ.items()))
+
+
 _BLAST, _MM2, _KMA = _FastBlastAdapter(), _FastMinimap2Adapter(), _FastKmaAdapter()
-_NO_INDEX, _EXECUTOR = IndexStore(enabled=False), Executor()
+_NO_INDEX: IndexStore = IndexStore(enabled=False)
+_EXECUTOR: Executor = _LiveEnvExecutor()
+_RESOLVER_LOCK = threading.Lock()
+_CACHED_RESOLVER_ENV: tuple[tuple[str, str], ...] | None = None
+_CACHED_RESOLVER: ToolResolver | None = None
 _BOUND_LOCK = threading.Lock()
-_BOUND_EXECUTORS: dict[tuple[type[Any], int], Executor] = {}
+_BOUND_EXECUTORS: weakref.WeakKeyDictionary[ToolResolver, dict[type[Any], Executor]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def fast_blast_adapter() -> _FastBlastAdapter:
@@ -328,27 +361,31 @@ def shared_executor() -> Executor:
     return _EXECUTOR
 
 
-@functools.lru_cache(maxsize=1)
 def tool_resolver() -> ToolResolver:
-    """Cache external-binary probes for one gmlst process."""
-    return ToolResolver()
+    """Cache external-binary probes for the current ``os.environ`` snapshot."""
+    global _CACHED_RESOLVER_ENV, _CACHED_RESOLVER
+    snapshot = _env_snapshot()
+    with _RESOLVER_LOCK:
+        if _CACHED_RESOLVER is not None and snapshot == _CACHED_RESOLVER_ENV:
+            return _CACHED_RESOLVER
+        resolver = ToolResolver(env=dict(snapshot), executor=_EXECUTOR)
+        _CACHED_RESOLVER_ENV = snapshot
+        _CACHED_RESOLVER = resolver
+        return resolver
 
 
 def bound_executor(adapter: AlignmentAdapter, resolver: ToolResolver) -> Executor:
     """Probe *adapter* once per resolver and cache its path-bound Executor."""
-    key = (type(adapter), id(resolver))
-    cached = _BOUND_EXECUTORS.get(key)
-    if cached is not None:
-        return cached
+    adapter_type = type(adapter)
     with _BOUND_LOCK:
-        cached = _BOUND_EXECUTORS.get(key)
-        if cached is not None:
-            return cached
+        per_adapter = _BOUND_EXECUTORS.get(resolver)
+        if per_adapter is not None and adapter_type in per_adapter:
+            return per_adapter[adapter_type]
         probe = adapter.probe(resolver, strict=True, include_optional=False)
         bound = _EXECUTOR.with_tool_paths(
             {tool.name: tool.path for tool in probe.tools if tool.path is not None}
         )
-        _BOUND_EXECUTORS[key] = bound
+        _BOUND_EXECUTORS.setdefault(resolver, {})[adapter_type] = bound
         return bound
 
 
