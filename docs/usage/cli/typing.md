@@ -115,8 +115,8 @@ gmlst typing cgmlst -s vparahaemolyticus_3 -b kma -t 8 reads_R1.fastq.gz reads_R
 ### Notes
 - `typing cgmlst` is tuned for large locus sets, where the per-locus profile matters more than a compact legacy ST.
 - FASTA assemblies use the full cgMLST mode system. FASTQ input follows a KMA-first path. If you request `-b minimap2` with FASTQ files, `gmlst` auto-switches to `-b kma` and treats `--cgmlst-mode` as compatibility-only `fast` behavior.
-- `--call-policy chewbbaca` requires FASTA assemblies. Raw calls stay unchanged, while output labels follow chewBBACA-style classes.
-- CDS-gated classification is enabled by default for `--call-policy chewbbaca`. Use `--no-chew-cds-gate` only when you want classification from any matched sequence context.
+- `--call-policy chewbbaca` requires FASTA assemblies and renders chewBBACA-compatible per-locus classifications (`LNF`, `NIPH`, `NIPHEM`, `ASM`, `ALM`, `PLOT3`, `PLOT5`, `LOTSC`, exact `<id>`, and inferred alleles).
+- Inferred novel alleles follow real chewBBACA numbering per locus starting at `max_known_allele_id + 1`: the first sample carrying a distinct novel CDS sequence receives `INF-<new_id>`, subsequent samples in the same run carrying the exact same novel sequence receive `<new_id>`, and different novel sequences receive `INF-<new_id + 1>` (preventing false collisions in MST/clustering). Under `--chew-cds-gate` (default), non-exact calls are matched to overlapping predicted CDSs and evaluated against `mode_len ± 20%` (`ASM`/`ALM`). Use `--no-chew-cds-gate` only when you want classification without CDS gating.
 - Prefiltering is most useful for FASTA assembly workflows. For `-b kma` and the default `-b minimap2` path, `gmlst` can skip prefiltering and use its persistent full-index route instead.
 
 ### Environment Variables
@@ -154,34 +154,50 @@ gmlst typing tgmlst [OPTIONS] SAMPLES...
 
 | Option | Description | Default |
 | --- | --- | --- |
+| `--min-id FLOAT` | Minimum percent identity (`50.0`–`100.0`) for locus clustering. | `95.0` |
+| `--min-cov FLOAT` | Minimum sequence coverage (`0.1`–`1.0`) for locus clustering. | `0.8` |
+| `--min-presence FLOAT` | Minimum fraction of samples carrying a locus to retain it when ≥3 samples are typed (`0` keeps all pan-genome loci). | `0.95` |
+| `--prediction-mode [auto\|single\|meta]` | Pyrodigal gene prediction mode (`auto` trains one shared single-genome model on ≥20 kb assemblies, falling back to `meta` on short inputs). | `auto` |
+| `--cluster-mode [fast\|sensitive]` | MMseqs2 clustering mode (`fast` = `easy-linclust`, `sensitive` = `easy-cluster`). | `fast` |
 | `--format [tsv\|json\|pretty]` | Output format. | `tsv` |
 | `-o, --output PATH` | Write results to a file instead of stdout. | - |
 | `--no-header` | Omit the header row in TSV output. | `False` |
-| `-q, --quiet` | Reduce console output. | `False` |
-| `--hash-strategy [safe\|fast\|ultra\|strict\|blast]` | Hash and rescue strategy for scheme-free calling. | `safe` |
-| `--save-scheme PATH` | Save the discovered scheme for reuse. | - |
-| `--load-scheme PATH` | Reuse a previously saved tgMLST scheme. | - |
-| `--stats` | Print pipeline run stats to stderr. | `False` |
-| `-j, --jobs INTEGER` | Number of samples to process in parallel. | - |
-| `-t, --threads INTEGER` | Backend thread count. | - |
-| `--assemble-timeout FLOAT` | Timeout for assembly-related steps. | - |
-| `--error-report PATH` | Write per-sample errors to a report file. | - |
-| `--fail-on-error` | Stop on the first processing error. | `False` |
-| `--summary-report PATH` | Write a summary report file. | - |
+| `-q, --quiet` | Reduce console output and suppress progress bars. | `False` |
+| `--hash-strategy [safe\|fast\|ultra\|strict\|blast]` | Hash strategy for allele identification. | `safe` |
+| `--save-scheme PATH` | Save the discovered scheme JSON for reuse. | - |
+| `--load-scheme PATH` | Reuse a previously saved tgMLST scheme JSON (exact allele hits skip clustering via Stage-0 hashing). | - |
+| `--stats` | Print pipeline run stats (`gmlst-tgmlst-stats-v1`) to stderr. | `False` |
+| `-j, --jobs INTEGER` | Number of samples to process in parallel (defaults to `1`, or `-t` if set). | `1` |
+| `-t, --threads INTEGER` | Threads for MMseqs clustering / FASTQ assembly. | `1` |
+| `--assemble-timeout FLOAT` | Timeout (seconds) for FASTQ assembly steps. | - |
+| `--error-report PATH` | Write per-sample errors to a JSON report file. | - |
+| `--fail-on-error` | Return non-zero if any sample fails. | `False` |
+| `--summary-report PATH` | Write a machine-readable run summary JSON file. | - |
 | `-h, --help` | Show the help message and exit. | - |
 
 ### Examples
 ```bash
-gmlst typing tgmlst sample.fna
-gmlst typing tgmlst --stats sample.fna
-gmlst typing tgmlst --save-scheme discovered_scheme.json sample.fna
-gmlst typing tgmlst --load-scheme discovered_scheme.json another_sample.fna --format json
+# Fast core-genome de novo typing across a batch (directly compatible with gmlst visual)
+gmlst typing tgmlst -j 16 assemblies/*.fna -o tgmlst.tsv
+gmlst visual mst -i tgmlst.tsv --format summary
+
+# Keep all pan-genome loci (disable core-presence filtering)
+gmlst typing tgmlst -j 16 --min-presence 0 assemblies/*.fna -o pangenome.tsv
+
+# Save and incrementally reuse a project-local scheme across batches
+gmlst typing tgmlst -j 16 --save-scheme outbreak.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme outbreak.json --save-scheme outbreak.json batch2/*.fna -o batch2.tsv
+
+# Paired-end FASTQ input (auto-paired via _R1/_R2, _1/_2, .1/.2)
+gmlst typing tgmlst -j 4 -t 4 reads/*_R1.fastq.gz reads/*_R2.fastq.gz -o tgmlst.tsv
 ```
 
 ### Notes
-- `tgmlst` is scheme-free. It discovers loci from the data instead of requiring a named public scheme up front.
-- `--save-scheme` and `--load-scheme` make the workflow reusable. A common pattern is to discover a scheme on one batch, save it, then load it for later related samples.
-- `--format json`, `--summary-report`, and `--error-report` are the best fit when you need structured downstream processing.
+- **Unified TSV format**: `tgmlst` emits the same `FILE\tSCHEME\tST\tlocus_1\tlocus_2...` layout as `mlst`/`cgmlst` (`SCHEME=tgmlst`, `ST=-`, missing `-`, loci in natural numeric order), so outputs feed directly into `gmlst visual` and GrapeTree.
+- **Core-locus filtering (`--min-presence`)**: For batches of ≥3 genomes, retaining loci present in ≥95% of samples prevents accessory/singleton locus explosion (keeping locus counts within `gmlst visual`'s 5,000-locus limit) and markedly improves outbreak MST clustering accuracy. Set `--min-presence 0` to keep all pan-genome loci.
+- **Comparability across datasets**: Because de novo `tgmlst` has no public reference database, **independent de novo runs on different datasets are NOT directly comparable** (`locus_1` and allele `1` in batch A do not correspond to `locus_1` and allele `1` in batch B). For cross-laboratory surveillance or standardized ST/cgST nomenclature, use `mlst`/`cgmlst`. To compare sequential batches within one local project, share and update a single scheme file with `--save-scheme` / `--load-scheme`.
+- **Reproducibility and distance invariance**: Rerunning the same batch with the same sample order and parameters is deterministic (identical locus/allele IDs across `-j` worker counts). Changing input file order or clustering/prediction parameters can permute locus and allele numbers, but **pairwise allelic distances and MST topology remain invariant** for the same genomes.
+- **When to use `tgmlst`**: Ideal for species without public cgMLST schemes, novel/environmental pathogens, or rapid single-outbreak MST analysis (100 bacterial assemblies in ~4–10s with `-j 16`, zero database download required).
 
 ---
 
@@ -205,4 +221,8 @@ JSON output is the best choice when you need structured per-locus metadata, incl
 - Conflicting multicopy calls can appear as comma-separated values such as `1,2`.
 - Same-allele copy counts such as `1,1` are optional and currently exposed through `--count-same-copy`.
 - When conflicting multicopy loci are present, `ST` is reported as `-` so the final profile is not overcalled.
+- **How `gmlst visual` MST handles multicopy tokens**:
+  - `23*` (same-allele multicopy under `--call-policy default`): trailing `*` is stripped to `23`, so it has **distance 0** against single-copy `23`.
+  - `1,2` (conflicting multicopy) and `23,23` (`--count-same-copy`): treated as distinct allele states (not missing), so `1,2` vs `1` or `23,23` vs `23` counts as **+1 difference** in MST.
+  - `NIPH` / `NIPHEM` (`--call-policy chewbbaca`): treated as missing tokens (skipped with distance 0 under default pairwise-ignore-missing MST). For outbreak MSTs where assembly collapse of paralogs may occur, `--call-policy chewbbaca` avoids artificial `+1` distances from `1,2` vs `1`.
 - A practical review pattern is a fast first pass, followed by a targeted `blastn` rerun with `--count-same-copy` for flagged samples.

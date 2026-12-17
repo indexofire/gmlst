@@ -111,8 +111,8 @@ Scheme auto-detection notes:
 - `--cgmlst-mode ultrafast`: same as `fast`, but uses representative-only main alignment, disables minimap2 FASTA CIGAR emission, applies an ultrafast minimap2 FASTA speed profile, performs a strict low-confidence rescue pass (default limit: 120 loci), and then runs a second targeted pass with an adaptive budget over remaining partial/closest loci.
 - `--cgmlst-mode balanced`: enables exact-hash + minimap2 hash prefilter + targeted `blastn` fallback for low-confidence loci.
 - For FASTQ inputs, `typing cgmlst` now auto-switches `-b minimap2` to `-b kma` and treats `--cgmlst-mode` as compatibility-only (`fast`) because chew-style mode optimizations are FASTA-oriented.
-- `--call-policy chewbbaca` requires FASTA assemblies and keeps raw calls unchanged while rendering chew-style per-locus class labels in output.
-- By default, `--call-policy chewbbaca` enforces CDS-gated classification (`--chew-cds-gate`). Use `--no-chew-cds-gate` to allow classification from any matched sequence context.
+- `--call-policy chewbbaca` requires FASTA assemblies and renders chewBBACA-compatible per-locus classifications, including batch-unique inferred allele numbering per locus starting at `max_known_allele_id + 1` (`INF-<new_id>` on first discovery, `<new_id>` on exact repeat, `INF-<new_id+1>` on distinct novel sequences) and predicted-CDS overlap + ±20% length checks (`ASM`/`ALM`).
+- By default, `--call-policy chewbbaca` enforces CDS-gated classification (`--chew-cds-gate`). Use `--no-chew-cds-gate` to allow classification without CDS gating.
 
 Architecture lock:
 
@@ -159,14 +159,21 @@ Additional tuning:
 
 `tgmlst` options (scheme-free):
 
+- `--min-id FLOAT` (default `95.0`)
+- `--min-cov FLOAT` (default `0.8`)
+- `--min-presence FLOAT` (default `0.95` for ≥3 samples; `0` keeps all pan-genome loci)
+- `--prediction-mode [auto|single|meta]` (default `auto`)
+- `--cluster-mode [fast|sensitive]` (default `fast` = `easy-linclust`)
 - `--format [tsv|json|pretty]`
 - `-o, --output PATH`
 - `--no-header`
+- `-q, --quiet`
 - `--hash-strategy [safe|fast|ultra|strict|blast]`
 - `--save-scheme PATH`
 - `--load-scheme PATH`
 - `--stats`
 - `-j, --jobs INTEGER`
+- `-t, --threads INTEGER` (default `1`)
 - `--assemble-timeout FLOAT`
 - `--error-report PATH`
 - `--fail-on-error`

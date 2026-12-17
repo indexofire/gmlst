@@ -111,8 +111,8 @@ cgMLST 默认值与性能说明：
 - `--cgmlst-mode ultrafast`：与 `fast` 相同，但主比对只用代表序列、禁用 minimap2 FASTA CIGAR 输出、应用 ultrafast minimap2 FASTA 速度配置、执行严格的低置信度补救（默认上限 120 个 locus），然后用自适应预算对剩余 partial/closest locus 做第二轮定向补扫。
 - `--cgmlst-mode balanced`：启用 exact-hash + minimap2 hash 预过滤 + 低置信度 locus 的定向 `blastn` 回退。
 - FASTQ 输入时，`typing cgmlst` 自动将 `-b minimap2` 切换为 `-b kma`，并将 `--cgmlst-mode` 视为仅兼容用途（`fast`），因为 chew 风格模式优化面向 FASTA。
-- `--call-policy chewbbaca` 要求 FASTA 组装，保持原始调用不变，仅在输出中渲染 chew 风格的逐 locus 分类标签。
-- 默认情况下 `--call-policy chewbbaca` 启用 CDS 门控分类（`--chew-cds-gate`）；用 `--no-chew-cds-gate` 允许从任意匹配序列上下文分类。
+- `--call-policy chewbbaca` 要求 FASTA 组装，渲染与真实 chewBBACA 一致的逐位点分类，并按位点从 `max_known_allele_id + 1` 起分配批次唯一推断编号（首次发现 `INF-<new_id>`、同序列复现 `<new_id>`、不同新序列 `INF-<new_id+1>`），结合预测 CDS 重叠与 ±20% 长度阈值判定 `ASM`/`ALM`。
+- 默认情况下 `--call-policy chewbbaca` 启用 CDS 门控分类（`--chew-cds-gate`）；用 `--no-chew-cds-gate` 可关闭 CDS 门控。
 
 架构约束：
 
@@ -154,14 +154,21 @@ cgMLST 默认值与性能说明：
 
 tgmlst 选项（无方案分型）：
 
+- `--min-id FLOAT`（默认 `95.0`）
+- `--min-cov FLOAT`（默认 `0.8`）
+- `--min-presence FLOAT`（样本数 ≥3 时默认 `0.95`；设 `0` 保留全部泛基因位点）
+- `--prediction-mode [auto|single|meta]`（默认 `auto`）
+- `--cluster-mode [fast|sensitive]`（默认 `fast` = `easy-linclust`）
 - `--format [tsv|json|pretty]`
 - `-o, --output PATH`
 - `--no-header`
+- `-q, --quiet`
 - `--hash-strategy [safe|fast|ultra|strict|blast]`
 - `--save-scheme PATH`
 - `--load-scheme PATH`
 - `--stats`
 - `-j, --jobs INTEGER`
+- `-t, --threads INTEGER`（默认 `1`）
 - `--assemble-timeout FLOAT`
 - `--error-report PATH`
 - `--fail-on-error`

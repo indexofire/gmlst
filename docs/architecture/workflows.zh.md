@@ -75,20 +75,28 @@ gmlst typing mlst -s custom_1 new_sample.fna
 ## 无方案分型数据流
 
 ```text
-reads/组装
-  ->（可选）组装
-  -> 基因预测
-  -> 基因聚类（mmseqs2，缺失时回退哈希）
-  -> allele 哈希
-  -> profile 表
+reads/组装（FASTA 或自动配对的双端 FASTQ）
+  ->（可选）MEGAHIT 组装（支持 -1/-2 或 -r）
+  -> Pyrodigal 基因预测（auto 模式共享训练单菌 TrainingInfo，
+     多进程 ProcessPoolExecutor 并行并按输入序回放）
+  -> Stage-0 精确方案哈希直通（--load-scheme 增量模式跳过已知基因聚类）
+  -> 精确 DNA 哈希预去重 -> MMseqs2 聚类
+     （fast 模式用 easy-linclust，sensitive 模式用 easy-cluster；缺失时回退哈希）
+  -> 核心位点检出率过滤（--min-presence，样本数 >=3 默认 0.95）
+  -> O(1) 逐位点 allele 哈希编号
+  -> 统一 TSV（FILE / SCHEME / ST / locus_1..N）或 JSON
   -> 可选 --save-scheme JSON
 ```
 
-复用已发现的方案可以让多次运行的哈希保持稳定：
+### 可比性与可复现性说明
+
+- **同批同序确定性**：同一批样本按相同输入顺序和相同参数重跑时，位点与等位基因编号完全确定（不同 `-j` 并行度逐字节一致）。
+- **换序/换参数时的距离不变性**：打乱文件输入顺序或切换聚类/预测参数可能导致位点号与等位基因号重排，但同一批菌株的两两等位基因距离与 MST 树形拓扑保持不变。
+- **跨数据集不可直接混比**：不同数据集各自独立从头（de novo）跑出的 `tgmlst` 结果**不共享位点与编号空间**，不能直接合并拼表。同项目内跨批次比较请共享并按顺序更新同一份方案 JSON：
 
 ```bash
-gmlst typing tgmlst sample.fna --save-scheme tgmlst_scheme.json
-gmlst typing tgmlst other.fna --load-scheme tgmlst_scheme.json --format json
+gmlst typing tgmlst -j 16 --save-scheme tgmlst_scheme.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme tgmlst_scheme.json --save-scheme tgmlst_scheme.json batch2/*.fna -o batch2.tsv
 ```
 
 ## 各步骤所在模块

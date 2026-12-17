@@ -99,11 +99,25 @@ gmlst typing mlst -s saureus_1 --minscore 50 --format json *.fna -o qc.json
 
 ## Marker quick reference
 
-| Marker | Meaning | ST assigned? |
-| --- | --- | --- |
-| `23` | exact, single copy | yes |
-| `23*` | exact, same-allele multicopy | yes (uses `23`) |
-| `~23` | closest or novel | no |
-| `15?` | partial coverage | no |
-| `1,2` | conflicting multicopy | no |
-| `-` | missing | no |
+| Marker | Meaning | ST assigned? | MST distance behavior (`gmlst visual`) |
+| --- | --- | --- | --- |
+| `23` | exact, single copy | yes | exact allele `23` |
+| `23*` | exact, same-allele multicopy | yes (uses `23`) | `*` stripped → equal to `23` (distance `0`) |
+| `~23` | closest or novel (`default` policy) | no | `~` stripped → compared as `23` |
+| `15?` | partial coverage | no | `?` stripped → compared as `15` |
+| `1,2` | conflicting multicopy | no | kept as distinct state (`+1` vs `1` or `2`) |
+| `23,23` | same-allele multicopy (`--count-same-copy`) | yes | kept as distinct state (`+1` vs `23`) |
+| `INF-689` / `689` | inferred novel allele (`--call-policy chewbbaca`) | no | `INF-` stripped → `INF-689 == 689` (distance `0`); distinct novel sequences get distinct IDs (`INF-690`) |
+| `NIPH` / `NIPHEM` | multicopy under `--call-policy chewbbaca` | no | missing token (skipped under default ignore-missing MST) |
+| `-` / `LNF` / `ASM` / `ALM` / `PLOT3` / `PLOT5` / `LOTSC` | missing / QC-filtered | no | missing token (skipped under default ignore-missing MST) |
+
+## `tgmlst` TSV format
+
+`gmlst typing tgmlst` emits the same TSV header and missing convention as `mlst`/`cgmlst`, with loci ordered numerically:
+
+```text
+FILE             SCHEME  ST  locus_1  locus_2  locus_3
+GCF_000597965.1  tgmlst  -   1        1        -
+```
+
+Because `tgmlst` assigns locus and allele IDs de novo per run, TSV tables from independent de novo runs cannot be concatenated directly; use `--save-scheme` / `--load-scheme` to keep locus and allele IDs aligned across batches within a project.

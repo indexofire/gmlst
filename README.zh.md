@@ -248,22 +248,23 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode balanced sample.fna
 
 ## 无方案分型（`tgmlst`）
 
-当你希望在没有预选公共方案的情况下进行等位基因发现时，可以使用 `tgmlst`。
+当你面对没有现成公共 cgMLST 数据库的物种，或希望零数据库依赖、秒级完成单次暴发核心基因组 MST 溯源时，可以使用 `tgmlst`。
 
 ```bash
-# 运行 scheme-free typing
-gmlst typing tgmlst sample.fna --stats
+# 极速核心基因组 de novo 分型（样本数 >=3 默认 --min-presence 0.95）
+gmlst typing tgmlst -j 16 assemblies/*.fna -o tgmlst.tsv --stats
 
-# 保存发现到的方案，供后续复用
-gmlst typing tgmlst sample.fna --save-scheme tgmlst_scheme.json
+# 统一 FILE/SCHEME/ST 格式，可直接管道对接 MST 摘要
+gmlst typing tgmlst -j 16 assemblies/*.fna | gmlst visual mst --input - --format summary
 
-# 载入已保存方案再次分析
-gmlst typing tgmlst another_sample.fna --load-scheme tgmlst_scheme.json --format json
+# 同项目分批增量复用方案（顺序保存与加载）
+gmlst typing tgmlst -j 16 --save-scheme tgmlst_scheme.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme tgmlst_scheme.json --save-scheme tgmlst_scheme.json batch2/*.fna -o batch2.tsv
 ```
 
-常用参数包括 `--hash-strategy`、`--summary-report`、`--error-report` 和 `--fail-on-error`。
+常用参数包括 `--min-id`、`--min-cov`、`--min-presence`（设为 `0` 保留全部泛基因组位点）、`--prediction-mode [auto|single|meta]`、`--cluster-mode [fast|sensitive]`、`--hash-strategy`、`--summary-report`、`--error-report` 和 `--fail-on-error`。`--stats` 的运行统计 JSON 输出到 stderr（信封常量 `gmlst-tgmlst-stats-v1`），不会混入 stdout 的分型结果。
 
-`--stats` 的运行统计 JSON 输出到 stderr（信封常量 `gmlst-tgmlst-stats-v1`），不会混入 stdout 的分型结果，重定向和管道可以放心使用。
+> **可比性与复现性说明**：不同数据集各自独立从头（de novo）跑出的 `tgmlst` 不共享位点号与等位基因号，不能直接合并比较（跨实验室标准化分型请使用 `mlst`/`cgmlst`，同项目内跨批次比较请共享维护同一份 `--save-scheme`/`--load-scheme` JSON）。同一批数据按相同顺序重跑结果确定；即使调换输入顺序导致编号重排，两两等位基因距离与 MST 拓扑仍保持不变。
 
 ## 可视化
 

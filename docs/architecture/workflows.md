@@ -75,20 +75,28 @@ A novel allele record in typing JSON carries the extracted sequence:
 ## Scheme-free typing data flow
 
 ```text
-reads/assembly
-  -> (optional) assembly
-  -> gene prediction
-  -> gene clustering (mmseqs2, hash fallback)
-  -> allele hashing
-  -> profile table
+reads/assemblies (FASTA or auto-paired PE FASTQ)
+  -> (optional) MEGAHIT assembly (-1/-2 or -r)
+  -> Pyrodigal gene prediction (shared single-genome TrainingInfo in auto mode,
+     ProcessPoolExecutor across samples, input-order replay)
+  -> Stage-0 exact scheme-allele hash shortcut (in --load-scheme mode)
+  -> exact DNA hash pre-deduplication -> MMseqs2 clustering
+     (easy-linclust in fast mode, easy-cluster in sensitive mode; hash fallback)
+  -> core-locus presence filter (--min-presence, default 0.95 for >=3 samples)
+  -> O(1) per-locus allele hashing
+  -> unified TSV (FILE / SCHEME / ST / locus_1..N) or JSON
   -> optional --save-scheme JSON
 ```
 
-Reusing a discovered scheme keeps hashes stable across runs:
+### Comparability and reproducibility guarantees
+
+- **Same-batch determinism**: Running the same batch in the same input order with the same parameters produces deterministic locus and allele numbering (byte-for-byte identical across `-j` worker counts).
+- **Order/parameter invariance of distances**: Reordering input files or changing prediction/clustering modes can permute locus and allele IDs, but pairwise allelic distances and MST topology for the same genomes remain invariant.
+- **Cross-dataset comparability**: Independent de novo runs on separate datasets do **not** share locus or allele ID spaces and cannot be merged directly. For cross-batch comparability within a project, persist and sequentially update a shared scheme JSON:
 
 ```bash
-gmlst typing tgmlst sample.fna --save-scheme tgmlst_scheme.json
-gmlst typing tgmlst other.fna --load-scheme tgmlst_scheme.json --format json
+gmlst typing tgmlst -j 16 --save-scheme tgmlst_scheme.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme tgmlst_scheme.json --save-scheme tgmlst_scheme.json batch2/*.fna -o batch2.tsv
 ```
 
 ## Where each step lives

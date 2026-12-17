@@ -253,20 +253,23 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode balanced sample.fna
 
 ## Scheme-free Typing (`tgmlst`)
 
-Use `tgmlst` when you want scheme-free allele discovery and optional scheme reuse.
+Use `tgmlst` for rapid, database-free core-genome typing and outbreak MST analysis (e.g., species without a public cgMLST scheme, or fast single-outbreak clustering without downloading indexes).
 
 ```bash
-# Run scheme-free typing
-gmlst typing tgmlst sample.fna --stats
+# Fast core-genome de novo typing (--min-presence 0.95 default for >=3 samples)
+gmlst typing tgmlst -j 16 assemblies/*.fna -o tgmlst.tsv --stats
 
-# Save a discovered scheme for reuse
-gmlst typing tgmlst sample.fna --save-scheme tgmlst_scheme.json
+# Pipe directly into MST summary (unified FILE/SCHEME/ST TSV format)
+gmlst typing tgmlst -j 16 assemblies/*.fna | gmlst visual mst --input - --format summary
 
-# Reuse a previously saved scheme
-gmlst typing tgmlst another_sample.fna --load-scheme tgmlst_scheme.json --format json
+# Save and incrementally reuse a project-local scheme across batches
+gmlst typing tgmlst -j 16 --save-scheme tgmlst_scheme.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme tgmlst_scheme.json --save-scheme tgmlst_scheme.json batch2/*.fna -o batch2.tsv
 ```
 
-Useful options include `--hash-strategy`, `--summary-report`, `--error-report`, and `--fail-on-error`. With `--stats`, the run statistics JSON is printed to stderr so stdout stays data-only.
+Key options include `--min-id`, `--min-cov`, `--min-presence` (`0` keeps all pan-genome loci), `--prediction-mode [auto|single|meta]`, `--cluster-mode [fast|sensitive]`, `--hash-strategy`, `--summary-report`, `--error-report`, and `--fail-on-error`. With `--stats`, the run statistics JSON is printed to stderr so stdout stays data-only.
+
+> **Comparability note**: Independent de novo `tgmlst` runs on different datasets do not share locus or allele IDs and cannot be merged directly (use `mlst`/`cgmlst` for cross-lab standardized typing, or `--save-scheme`/`--load-scheme` within a single project). Within the same batch, reruns with the same input order are deterministic, and pairwise allelic distances / MST topology remain invariant even if file order changes.
 
 ## Visualization
 

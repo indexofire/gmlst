@@ -131,7 +131,12 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --call-policy chewbbaca --cds-coordin
 ### 注意事项
 - `typing cgmlst` 的默认后端是 `minimap2`。
 - 对 FASTQ 输入，CLI 会把请求的 `-b minimap2` 自动切换到 `-b kma`，并把 `--cgmlst-mode` 当作兼容层选项处理，因为 chew 风格优化主要面向 FASTA 组装输入。
-- `--call-policy chewbbaca` 仅支持 FASTA 组装输入，默认启用 `--chew-cds-gate`。
+- `--call-policy chewbbaca` 仅支持 FASTA 组装输入，输出与真实 chewBBACA 一致的分类标签（`LNF`、`NIPH`、`NIPHEM`、`ASM`、`ALM`、`PLOT3`、`PLOT5`、`LOTSC`、精确编号与推断新等位基因）。
+- 推断新等位基因按每个位点从 `max_known_allele_id + 1` 起做批次唯一编号：某新 CDS 序列首次出现记为 `INF-<new_id>`，同批次后续样本出现完全相同序列记为 `<new_id>`，不同新序列依次记为 `INF-<new_id + 1>`，彻底避免 MST/暴发聚类中的假碰撞。默认开启 `--chew-cds-gate`，非精确命中按坐标匹配预测 CDS 并基于 `mode_len ± 20%` 判定 `ASM`/`ALM`；使用 `--no-chew-cds-gate` 可关闭 CDS 门控。
+- **多拷贝位点进入 `gmlst visual` MST 时的处理规则**：
+  - `23*`（默认策略同等位基因多拷贝）：自动去掉末尾 `*`，与单拷贝 `23` 距离为 **0**；
+  - `1,2`（冲突多拷贝）和 `23,23`（开启 `--count-same-copy`）：当作独立等位基因态比较，与单拷贝相比计 **+1** 差异；
+  - `NIPH` / `NIPHEM`（`--call-policy chewbbaca`）：视为缺失标记，默认忽略缺失（距离 **0**），可避免短读长组装折叠导致旁系同源位点产生假 +1 差异。
 - 对大型 cgMLST 方案，使用 `-b kma` 或默认 `minimap2` 时通常建议显式提高 `-t`。
 
 ---
@@ -149,16 +154,21 @@ gmlst typing tgmlst [OPTIONS] SAMPLES...
 
 | 选项 | 说明 | 默认值 |
 | --- | --- | --- |
+| `--min-id FLOAT` | 位点聚类的最小序列一致性百分比（`50.0`–`100.0`）。 | `95.0` |
+| `--min-cov FLOAT` | 位点聚类的最小序列覆盖度（`0.1`–`1.0`）。 | `0.8` |
+| `--min-presence FLOAT` | 样本数 ≥3 时保留核心位点所需的最小检出比例（设为 `0` 输出全部泛基因组位点）。 | `0.95` |
+| `--prediction-mode [auto\|single\|meta]` | Pyrodigal 基因预测模式（`auto` 在 ≥20 kb 基因组上共享训练一次单菌模型，短序列自动回退 `meta`）。 | `auto` |
+| `--cluster-mode [fast\|sensitive]` | MMseqs2 聚类模式（`fast` = 线性时间 `easy-linclust`，`sensitive` = `easy-cluster`）。 | `fast` |
 | `--format [tsv\|json\|pretty]` | 输出格式。 | `tsv` |
 | `-o, --output PATH` | 把结果写入文件。 | 无 |
 | `--no-header` | 不输出 TSV 表头。 | 关闭 |
-| `-q, --quiet` | 仅保留错误输出。 | 关闭 |
+| `-q, --quiet` | 仅保留错误输出并关闭进度条。 | 关闭 |
 | `--hash-strategy [safe\|fast\|ultra\|strict\|blast]` | 选择 allele 识别使用的哈希策略。 | `safe` |
-| `--save-scheme PATH` | 把发现到的 scheme-free 方案写成 JSON。 | 无 |
-| `--load-scheme PATH` | 在分型前加载已有的 scheme-free 方案 JSON。 | 无 |
-| `--stats` | 把流程运行统计输出到标准错误（stderr）。 | 关闭 |
-| `-j, --jobs INTEGER` | 覆盖 scheme-free 流程的样本级并行数。 | 无 |
-| `-t, --threads INTEGER` | 控制 tgMLST 中 MMseqs 聚类线程数。 | 无 |
+| `--save-scheme PATH` | 把发现到的 scheme-free 方案写成 JSON，供同项目后续批次复用。 | 无 |
+| `--load-scheme PATH` | 在分型前加载已有的 scheme-free 方案 JSON（精确命中通过 Stage-0 哈希跳过聚类）。 | 无 |
+| `--stats` | 把流程运行统计（`gmlst-tgmlst-stats-v1`）输出到标准错误（stderr）。 | 关闭 |
+| `-j, --jobs INTEGER` | 样本级并行处理数（默认 `1`；未指定 `-j` 但指定了 `-t` 时自动沿用 `-t`）。 | `1` |
+| `-t, --threads INTEGER` | MMseqs 聚类与 FASTQ 组装线程数。 | `1` |
 | `--assemble-timeout FLOAT` | 覆盖 scheme-free 组装阶段超时时间，单位为秒。 | 无 |
 | `--error-report PATH` | 把每个样本的 scheme-free 错误写入 JSON。 | 无 |
 | `--fail-on-error` | 只要任一样本失败就返回非零退出码。 | 关闭 |
@@ -166,12 +176,24 @@ gmlst typing tgmlst [OPTIONS] SAMPLES...
 
 ### 示例
 ```bash
-gmlst typing tgmlst sample.fna --stats
-gmlst typing tgmlst sample.fna --save-scheme tgmlst_scheme.json
-gmlst typing tgmlst another_sample.fna --load-scheme tgmlst_scheme.json --format json
+# 极速核心基因组 de novo 分型，直接对接 gmlst visual 建 MST
+gmlst typing tgmlst -j 16 assemblies/*.fna -o tgmlst.tsv
+gmlst visual mst -i tgmlst.tsv --format summary
+
+# 关闭核心过滤，保留全部泛基因组位点
+gmlst typing tgmlst -j 16 --min-presence 0 assemblies/*.fna -o pangenome.tsv
+
+# 同项目内分批增量复用方案（先保存，后续批次顺序加载并更新）
+gmlst typing tgmlst -j 16 --save-scheme outbreak.json batch1/*.fna -o batch1.tsv
+gmlst typing tgmlst -j 16 --load-scheme outbreak.json --save-scheme outbreak.json batch2/*.fna -o batch2.tsv
+
+# 支持双端 FASTQ 自动配对（_R1/_R2、_1/_2、.1/.2）
+gmlst typing tgmlst -j 4 -t 4 reads/*_R1.fastq.gz reads/*_R2.fastq.gz -o tgmlst.tsv
 ```
 
 ### 注意事项
-- `tgmlst` 是 scheme-free 流程，不要求你预先下载或指定公共方案。
-- 如果你希望后续复用这次发现出的结果，可以使用 `--save-scheme` 导出 JSON，再用 `--load-scheme` 继续分析其他样本。
-- `JSON` 输出适合后续自动化处理，`--summary-report` 和 `--error-report` 适合批处理审计。
+- **统一 TSV 格式**：`tgmlst` 输出与 `mlst`/`cgmlst` 完全一致的 `FILE\tSCHEME\tST\tlocus_1\tlocus_2...` 格式（`SCHEME=tgmlst`、`ST=-`、缺失 `-`，位点按自然数值序排列），可直接送入 `gmlst visual` 与 GrapeTree。
+- **核心位点默认过滤（`--min-presence`）**：样本数 ≥3 时默认保留在 ≥95% 样本中检出的核心位点，既防止泛基因位点爆炸超过 `gmlst visual` 5,000 位点上限，又能避免附属/单株特有基因拉低暴发 MST 聚类准确度；如需全部泛基因位点，传 `--min-presence 0`。
+- **跨数据集可比性说明**：由于 `tgmlst` 没有公共参考数据库，**不同数据集各自独立从头（de novo）跑出的结果不能直接合并比较**（A 批次的 `locus_1` 与等位基因 `1` 同 B 批次毫无对应关系）。需要跨实验室监测、全球溯源或统一 ST/cgST 命名时请使用 `mlst`/`cgmlst`；同项目内分批来样时，请共享并按顺序维护同一份 `--save-scheme` / `--load-scheme` JSON。
+- **同批数据重跑的确定性与距离不变性**：同一批数据按相同输入顺序与参数重跑时结果确定（不同 `-j` 并行度输出逐字节一致）。若打乱输入文件顺序或切换聚类/预测参数，位点编号和等位基因号会重新排列，但**同一批菌株的两两等位基因距离与 MST 树形拓扑保持不变**。
+- **适用场景**：无公共 cgMLST 数据库的物种、新发/环境菌，或单次暴发事件的现场极速分型（100 株组装基因组 `-j 16` 约 4–10 秒，无需下载建库）。
