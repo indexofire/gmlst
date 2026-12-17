@@ -13,6 +13,32 @@ from gmlst.core.gene_predictor import PredictedGene
 from gmlst.utils import temp_dir
 
 logger = logging.getLogger(__name__)
+_MAX_REPORTED_DUPLICATE_KEYS = 10
+
+
+def _check_unique_gene_keys(genes: list[PredictedGene]) -> None:
+    """Raise ``ValueError`` if two genes collide on ``sample_id|gene_id``."""
+    seen: dict[str, str] = {}
+    dup_samples: set[str] = set()
+    dup_keys: set[str] = set()
+    for gene in genes:
+        key = gene.key
+        first_sample = seen.get(key)
+        if first_sample is not None:
+            dup_samples.add(first_sample)
+            dup_samples.add(gene.sample_id)
+            dup_keys.add(key)
+        else:
+            seen[key] = gene.sample_id
+    if dup_keys:
+        samples = ", ".join(repr(sid) for sid in sorted(dup_samples))
+        keys = ", ".join(
+            repr(key) for key in sorted(dup_keys)[:_MAX_REPORTED_DUPLICATE_KEYS]
+        )
+        suffix = "..." if len(dup_keys) > _MAX_REPORTED_DUPLICATE_KEYS else ""
+        raise ValueError(
+            f"Duplicate gene key(s) detected for sample ID(s) {samples}: {keys}{suffix}"
+        )
 
 
 class MMseqsClusterEngine:
@@ -52,6 +78,8 @@ class MMseqsClusterEngine:
         if not genes:
             return {}
 
+        _check_unique_gene_keys(genes)
+
         if shutil.which(self.mmseqs_bin) is None:
             if self.enable_fallback:
                 return self._fallback_cluster(genes)
@@ -60,7 +88,9 @@ class MMseqsClusterEngine:
         # Exact DNA pre-deduplication: identical gene sequences always belong
         # to the same cluster and collapse N-genome redundancy by 3x-15x before
         # MMseqs2 touches disk or k-mer tables. Canonical sorting makes the
-        # MMseqs2 input FASTA byte-identical regardless of CLI sample order.
+        # MMseqs2 input FASTA byte-identical regardless of CLI sample order,
+        # and synthetic ``seq_<idx>`` headers isolate MMseqs2 from whitespace
+        # or special characters in ``sample_id`` without changing DB key order.
         seq_to_keys: dict[str, list[str]] = {}
         for gene in genes:
             seq = gene.sequence.upper()
@@ -68,11 +98,14 @@ class MMseqsClusterEngine:
 
         ordered_unique: list[tuple[str, str]] = []
         rep_to_members: dict[str, list[str]] = {}
-        for seq in sorted(seq_to_keys, key=lambda s: (-len(s), s)):
+        id_to_rep_key: dict[str, str] = {}
+        for idx, seq in enumerate(sorted(seq_to_keys, key=lambda s: (-len(s), s))):
             members = sorted(seq_to_keys[seq])
             rep_key = members[0]
-            ordered_unique.append((rep_key, seq))
+            fasta_id = f"seq_{idx}"
+            ordered_unique.append((fasta_id, seq))
             rep_to_members[rep_key] = members
+            id_to_rep_key[fasta_id] = rep_key
 
         mmseqs_subcmd = (
             "easy-cluster" if self.method == "sensitive" else "easy-linclust"
@@ -121,7 +154,11 @@ class MMseqsClusterEngine:
                     "falling back to exact-hash clustering."
                 )
                 return self._fallback_cluster(genes)
-            return self._parse_cluster_tsv(cluster_tsv, rep_to_members=rep_to_members)
+            return self._parse_cluster_tsv(
+                cluster_tsv,
+                rep_to_members=rep_to_members,
+                id_to_rep_key=id_to_rep_key,
+            )
 
     def _resolve_threads(self) -> str:
         if self.threads == "auto":
@@ -143,6 +180,7 @@ class MMseqsClusterEngine:
         cluster_tsv: Path,
         *,
         rep_to_members: dict[str, list[str]] | None = None,
+        id_to_rep_key: dict[str, str] | None = None,
     ) -> dict[str, str]:
         cluster_members: dict[str, list[str]] = {}
         assignments: dict[str, str] = {}
@@ -153,6 +191,18 @@ class MMseqsClusterEngine:
                 if not stripped:
                     continue
                 representative, member = stripped.split("\t", maxsplit=1)
+                if id_to_rep_key is not None:
+                    if representative not in id_to_rep_key:
+                        raise RuntimeError(
+                            "Unknown representative ID in MMseqs2 output: "
+                            f"{representative!r}"
+                        )
+                    if member not in id_to_rep_key:
+                        raise RuntimeError(
+                            f"Unknown member ID in MMseqs2 output: {member!r}"
+                        )
+                    representative = id_to_rep_key[representative]
+                    member = id_to_rep_key[member]
                 bucket = cluster_members.setdefault(representative, [])
                 if rep_to_members is not None:
                     expanded = rep_to_members.get(member)

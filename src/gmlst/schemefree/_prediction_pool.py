@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import shutil
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -72,6 +74,20 @@ def _predict_fasta_sample_worker(
     return sample_id, predicted, False, 0.0, prediction_dur
 
 
+def _check_unique_sample_ids(sample_inputs: Sequence[SampleInput]) -> None:
+    """Raise ``ValueError`` if any ``sample_id`` appears more than once."""
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for sample in sample_inputs:
+        if sample.sample_id in seen:
+            duplicates.add(sample.sample_id)
+        else:
+            seen.add(sample.sample_id)
+    if duplicates:
+        dup_list = ", ".join(repr(sid) for sid in sorted(duplicates))
+        raise ValueError(f"Duplicate sample ID(s) detected: {dup_list}")
+
+
 def parse_sample_inputs(
     sample_paths: Sequence[Path | SampleInput],
 ) -> tuple[list[SampleInput], list[dict[str, str]]]:
@@ -93,6 +109,7 @@ def parse_sample_inputs(
                     "error": str(exc),
                 }
             )
+    _check_unique_sample_ids(sample_inputs)
     return sample_inputs, errors
 
 
@@ -165,38 +182,49 @@ def prepare_sample_genes(
     input_path = sample.path
     used_fastq = sample.input_type == "fastq"
     assembly_dur = 0.0
-
-    if used_fastq:
-        try:
-            assembly_start = time.perf_counter()
-            assemble_threads = (
-                int(clustering_threads) if str(clustering_threads).isdigit() else 1
-            )
-            if sample.mate_path is not None:
-                input_path = assembly_engine.assemble(
-                    sample.path,
-                    sample.sample_id,
-                    temp_path,
-                    mate_path=sample.mate_path,
-                    threads=assemble_threads,
-                )
-            else:
-                input_path = assembly_engine.assemble(
-                    sample.path,
-                    sample.sample_id,
-                    temp_path,
-                )
-            assembly_dur = time.perf_counter() - assembly_start
-        except Exception as exc:
-            raise SampleProcessingError(sample.sample_id, "assembly", str(exc)) from exc
+    sample_tmp: Path | None = None
 
     try:
-        prediction_start = time.perf_counter()
-        predicted = gene_predictor.predict(input_path, sample.sample_id)
-        prediction_dur = time.perf_counter() - prediction_start
-    except Exception as exc:
-        raise SampleProcessingError(sample.sample_id, "prediction", str(exc)) from exc
-    return sample.sample_id, predicted, used_fastq, assembly_dur, prediction_dur
+        if used_fastq:
+            try:
+                temp_path.mkdir(parents=True, exist_ok=True)
+                sample_tmp = Path(tempfile.mkdtemp(prefix="sample_", dir=temp_path))
+                assembly_start = time.perf_counter()
+                assemble_threads = (
+                    int(clustering_threads) if str(clustering_threads).isdigit() else 1
+                )
+                if sample.mate_path is not None:
+                    input_path = assembly_engine.assemble(
+                        sample.path,
+                        sample.sample_id,
+                        sample_tmp,
+                        mate_path=sample.mate_path,
+                        threads=assemble_threads,
+                    )
+                else:
+                    input_path = assembly_engine.assemble(
+                        sample.path,
+                        sample.sample_id,
+                        sample_tmp,
+                    )
+                assembly_dur = time.perf_counter() - assembly_start
+            except Exception as exc:
+                raise SampleProcessingError(
+                    sample.sample_id, "assembly", str(exc)
+                ) from exc
+
+        try:
+            prediction_start = time.perf_counter()
+            predicted = gene_predictor.predict(input_path, sample.sample_id)
+            prediction_dur = time.perf_counter() - prediction_start
+        except Exception as exc:
+            raise SampleProcessingError(
+                sample.sample_id, "prediction", str(exc)
+            ) from exc
+        return sample.sample_id, predicted, used_fastq, assembly_dur, prediction_dur
+    finally:
+        if sample_tmp is not None:
+            shutil.rmtree(sample_tmp, ignore_errors=True)
 
 
 def _collect_outcomes(
@@ -250,6 +278,7 @@ def run_sample_predictions(
     on_progress: Callable[[str, int, int], None] | None = None,
 ) -> PredictionBatchResult:
     """Predict genes across samples serially or via a thread/process pool."""
+    _check_unique_sample_ids(sample_inputs)
     total_inputs = len(sample_inputs)
     max_workers = min(max(1, max_parallel_samples), max(1, total_inputs))
     use_process_pool = (
@@ -264,10 +293,18 @@ def run_sample_predictions(
     ordered: list[SampleGenesOutcome | SampleProcessingError] = []
     with temp_dir("gmlst_schemefree_") as tmp:
         temp_path = Path(tmp)
+
+        def _run_in_sample_dir(sample: SampleInput) -> SampleGenesOutcome:
+            sample_tmp = Path(tempfile.mkdtemp(prefix="sample_", dir=temp_path))
+            try:
+                return prepare_sample_fn(sample, sample_tmp)
+            finally:
+                shutil.rmtree(sample_tmp, ignore_errors=True)
+
         if max_workers == 1:
             for done_idx, sample in enumerate(sample_inputs, start=1):
                 try:
-                    ordered.append(prepare_sample_fn(sample, temp_path))
+                    ordered.append(_run_in_sample_dir(sample))
                 except SampleProcessingError as exc:
                     ordered.append(exc)
                 if on_progress is not None:
@@ -297,7 +334,7 @@ def run_sample_predictions(
                     }
                 else:
                     future_to_index = {
-                        executor.submit(prepare_sample_fn, sample, temp_path): index
+                        executor.submit(_run_in_sample_dir, sample): index
                         for index, sample in enumerate(sample_inputs)
                     }
                 for completed, future in enumerate(
