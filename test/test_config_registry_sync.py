@@ -14,7 +14,7 @@ _EXCLUDED_FILES = {"config_registry.py"}
 # Read dynamically: bigsdb.py builds f"GMLST_{provider}_API_KEY".
 _DYNAMIC_READS = {"GMLST_PUBMLST_API_KEY", "GMLST_PASTEUR_API_KEY"}
 # Matches the pattern but is a Flask app.config key, not an env variable.
-_NOT_ENV = {"GMLST_VISUAL_TITLE"}
+_NOT_ENV = {"GMLST_VISUAL_TITLE", "GMLST_VISUAL_ENFORCE_HOST_ALLOWLIST"}
 
 
 def _vars_read_by_code() -> set[str]:

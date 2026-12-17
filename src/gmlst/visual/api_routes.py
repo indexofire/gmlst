@@ -1,7 +1,8 @@
 """JSON API routes (/api/*) for the visualization app, as a Flask Blueprint.
 
-Errors: 400 for invalid input (ValueError), 500 with a generic message on
-internal failure (full traceback goes to the app logger only).
+Errors: 400 for invalid input (ValueError), 413 for oversized fields, 500 with
+a generic message on internal failure (full traceback goes to the app logger
+only).
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from flask import Blueprint, current_app, jsonify
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from gmlst.visual._api_helpers import (
     EXPORT_SCHEMA_VERSION,
@@ -36,6 +38,10 @@ from gmlst.visual.sequence_diff import list_available_schemes
 
 api_bp = Blueprint("api", __name__, url_prefix="")
 
+# Per-field UTF-8 byte cap (64 MiB) for metadata_tsv and lower-cap endpoints;
+# /api/mst and /api/pair-detail main `tsv` remain under the 512 MiB app cap.
+MAX_TEXT_FIELD_BYTES = 64 * 1024 * 1024
+
 
 @api_bp.post("/api/mst")
 def api_mst() -> tuple[Any, int]:
@@ -50,7 +56,9 @@ def api_mst() -> tuple[Any, int]:
         payload = _require_payload_dict()
         tsv_text = _parse_text(payload, "tsv")
         validate_tsv_scale(tsv_text, max_cells=_MAX_MST_CELLS)
-        metadata_text = _parse_text(payload, "metadata_tsv")
+        metadata_text = _parse_text(
+            payload, "metadata_tsv", max_bytes=MAX_TEXT_FIELD_BYTES
+        )
         if metadata_text:
             validate_tsv_scale(metadata_text)
         method = _parse_text(payload, "method") or "grapetree_classic"
@@ -80,6 +88,8 @@ def api_mst() -> tuple[Any, int]:
             metadata_text=metadata_text,
             method=method,
         )
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -137,9 +147,11 @@ def api_distance_matrix() -> tuple[Any, int]:
     """
     try:
         payload = _require_payload_dict()
-        tsv_text = _parse_text(payload, "tsv")
+        tsv_text = _parse_text(payload, "tsv", max_bytes=MAX_TEXT_FIELD_BYTES)
         validate_tsv_scale(tsv_text, view="distance matrix")
-        metadata_text = _parse_text(payload, "metadata_tsv")
+        metadata_text = _parse_text(
+            payload, "metadata_tsv", max_bytes=MAX_TEXT_FIELD_BYTES
+        )
         if metadata_text:
             validate_tsv_scale(metadata_text)
         include_missing = _parse_bool(payload, "include_missing", default=False)
@@ -163,6 +175,8 @@ def api_distance_matrix() -> tuple[Any, int]:
             aggregate_profiles=aggregate_profiles,
             metadata_text=metadata_text,
         )
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -203,9 +217,11 @@ def api_locus_diff() -> tuple[Any, int]:
     """
     try:
         payload = _require_payload_dict()
-        tsv_text = _parse_text(payload, "tsv")
+        tsv_text = _parse_text(payload, "tsv", max_bytes=MAX_TEXT_FIELD_BYTES)
         validate_tsv_scale(tsv_text, max_cells=_MAX_MST_CELLS)
-        metadata_text = _parse_text(payload, "metadata_tsv")
+        metadata_text = _parse_text(
+            payload, "metadata_tsv", max_bytes=MAX_TEXT_FIELD_BYTES
+        )
         if metadata_text:
             validate_tsv_scale(metadata_text)
         left_label = _parse_text(payload, "left_label")
@@ -222,6 +238,8 @@ def api_locus_diff() -> tuple[Any, int]:
             multicopy_as_missing=multicopy_as_missing,
             metadata_text=metadata_text,
         )
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -241,9 +259,11 @@ def api_allele_heatmap() -> tuple[Any, int]:
     """
     try:
         payload = _require_payload_dict()
-        tsv_text = _parse_text(payload, "tsv")
+        tsv_text = _parse_text(payload, "tsv", max_bytes=MAX_TEXT_FIELD_BYTES)
         validate_tsv_scale(tsv_text, view="allele heatmap")
-        metadata_text = _parse_text(payload, "metadata_tsv")
+        metadata_text = _parse_text(
+            payload, "metadata_tsv", max_bytes=MAX_TEXT_FIELD_BYTES
+        )
         if metadata_text:
             validate_tsv_scale(metadata_text)
         aggregate_profiles = _parse_bool(
@@ -256,6 +276,8 @@ def api_allele_heatmap() -> tuple[Any, int]:
             aggregate_profiles=aggregate_profiles,
             metadata_text=metadata_text,
         )
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -290,11 +312,13 @@ def api_compare_results() -> tuple[Any, int]:
     """
     try:
         payload = _require_payload_dict()
-        left_tsv = _parse_text(payload, "left_tsv")
-        right_tsv = _parse_text(payload, "right_tsv")
+        left_tsv = _parse_text(payload, "left_tsv", max_bytes=MAX_TEXT_FIELD_BYTES)
+        right_tsv = _parse_text(payload, "right_tsv", max_bytes=MAX_TEXT_FIELD_BYTES)
         validate_tsv_scale(left_tsv)
         validate_tsv_scale(right_tsv)
         comparison = build_result_comparison_from_tsv(left_tsv, right_tsv)
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -317,7 +341,9 @@ def api_pair_detail() -> tuple[Any, int]:
         payload = _require_payload_dict()
         tsv_text = _parse_text(payload, "tsv")
         validate_tsv_scale(tsv_text, max_cells=_MAX_MST_CELLS)
-        metadata_text = _parse_text(payload, "metadata_tsv")
+        metadata_text = _parse_text(
+            payload, "metadata_tsv", max_bytes=MAX_TEXT_FIELD_BYTES
+        )
         if metadata_text:
             validate_tsv_scale(metadata_text)
         left_label = _parse_text(payload, "left_label")
@@ -346,6 +372,8 @@ def api_pair_detail() -> tuple[Any, int]:
             allele_fasta=allele_fasta,
             focus_locus=focus_locus,
         )
+    except RequestEntityTooLarge:
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:

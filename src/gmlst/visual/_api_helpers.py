@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from flask import request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 EXPORT_SCHEMA_VERSION = "gmlst-visual-export-v1"
 _BOOL_TRUE = {"1", "true", "yes", "on"}
@@ -24,12 +24,24 @@ def _require_payload_dict() -> dict[str, Any]:
     return payload
 
 
-def _parse_text(payload: dict[str, Any], key: str) -> str:
+def _parse_text(
+    payload: dict[str, Any],
+    key: str,
+    *,
+    max_bytes: int | None = None,
+) -> str:
     value = payload.get(key, "")
     if value is None:
         return ""
     if not isinstance(value, str):
         raise ValueError(f"'{key}' must be a string")
+    if max_bytes is not None and (
+        len(value) > max_bytes
+        or (not value.isascii() and len(value.encode("utf-8")) > max_bytes)
+    ):
+        raise RequestEntityTooLarge(
+            description=f"'{key}' exceeds maximum allowed size ({max_bytes} bytes)"
+        )
     return value
 
 

@@ -222,6 +222,18 @@ def parse_allele_fasta_text(
     return sequences
 
 
+def _validate_locus_name(locus: str) -> None:
+    """Reject locus names that are empty or could traverse outside a scheme dir."""
+    if not locus:
+        raise ValueError("Invalid locus: '' (must be non-empty)")
+    if "\x00" in locus:
+        raise ValueError(f"Invalid locus: {locus!r} (contains null byte)")
+    if "/" in locus or "\\" in locus:
+        raise ValueError(f"Invalid locus: {locus!r} (path separators are not allowed)")
+    if ".." in locus:
+        raise ValueError(f"Invalid locus: {locus!r} ('..' sequences are not allowed)")
+
+
 def _locate_scheme_dir(
     *,
     scheme_id: str,
@@ -229,6 +241,19 @@ def _locate_scheme_dir(
     target_loci: set[str],
     cache_root: Path | None,
 ) -> tuple[Path, str] | None:
+    requested = scheme_id.strip()
+    if requested and requested.lower() != "auto":
+        if "/" in requested:
+            provider, name = requested.split("/", 1)
+            _validate_scheme_identifier(provider, "provider")
+            if provider.startswith("_"):
+                raise ValueError(
+                    f"Invalid provider: {provider!r} (must not start with '_')"
+                )
+            _validate_scheme_identifier(name, "scheme name")
+        else:
+            _validate_scheme_identifier(requested, "scheme name")
+
     root = _readonly_cache_root(cache_root)
     try:
         if not root.is_dir():
@@ -240,17 +265,13 @@ def _locate_scheme_dir(
     if not available:
         return None
 
-    requested = scheme_id.strip()
     if requested and requested.lower() != "auto":
         if "/" in requested:
             provider, name = requested.split("/", 1)
-            _validate_scheme_identifier(provider, "provider")
-            _validate_scheme_identifier(name, "scheme name")
             candidate = root / provider / name
             if (candidate / ".meta.json").is_file():
                 return candidate, f"{provider}/{name}"
             return None
-        _validate_scheme_identifier(requested, "scheme name")
         for item in available:
             if item["scheme"] == requested:
                 return root / str(item["provider"]) / str(item["scheme"]), str(
@@ -323,6 +344,10 @@ def resolve_scheme_sequences(
     if not needed:
         return {}, None
 
+    for locus, wanted_ids in needed.items():
+        if wanted_ids:
+            _validate_locus_name(locus)
+
     target_loci = set(all_loci) if all_loci else set(needed.keys())
     located = _locate_scheme_dir(
         scheme_id=scheme_id,
@@ -334,6 +359,7 @@ def resolve_scheme_sequences(
         return {}, None
 
     scheme_dir, resolved_id = located
+    resolved_scheme_dir = scheme_dir.resolve()
     sequences: dict[tuple[str, str], str] = {}
     for locus, wanted_ids in needed.items():
         if not wanted_ids:
@@ -341,8 +367,13 @@ def resolve_scheme_sequences(
         allele_path: Path | None = None
         for ext in (".tfa", ".fasta"):
             candidate = scheme_dir / f"{locus}{ext}"
-            if candidate.is_file():
-                allele_path = candidate
+            resolved_candidate = candidate.resolve()
+            if not resolved_candidate.is_relative_to(resolved_scheme_dir):
+                raise ValueError(
+                    f"Invalid locus: {locus!r} (resolves outside scheme directory)"
+                )
+            if resolved_candidate.is_file():
+                allele_path = resolved_candidate
                 break
         if allele_path is None:
             continue

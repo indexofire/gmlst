@@ -16,6 +16,8 @@ from gmlst.visual.api_routes import api_bp
 _WELL_KNOWN_PREFIX = "/.well-known/"
 # 10k x 3k profile tables are ~150 MB of text.
 _MAX_CONTENT_LENGTH = 512 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 
 
 class _QuietNotFoundFilter(logging.Filter):
@@ -48,30 +50,69 @@ def _reject_oversized_bodies() -> None:
     return None
 
 
+def _extract_hostname(host: str) -> str:
+    """Extract the lowercase hostname from an HTTP ``Host`` header value."""
+    if not host or "@" in host:
+        return ""
+    try:
+        parsed = urlparse(f"//{host}")
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if parsed.netloc != host:
+        return ""
+    return (parsed.hostname or "").lower()
+
+
+def _normalize_origin(url: str, *, allow_path: bool = False) -> str | None:
+    """Return lowercased ``scheme://netloc`` for *url*, or ``None`` if malformed."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    if not allow_path and (
+        parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment
+    ):
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
 def _enforce_same_origin() -> tuple[Any, int] | None:
-    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+    host = request.host
+    host_name = _extract_hostname(host)
+    enforce_host = bool(
+        current_app.config.get("GMLST_VISUAL_ENFORCE_HOST_ALLOWLIST", False)
+    )
+    if host_name not in _LOOPBACK_HOSTS:
+        if enforce_host:
+            return jsonify({"error": "Host header is not allowed"}), 403
+        if request.method in _STATE_CHANGING_METHODS:
+            # Non-loopback binding: require exact Origin match against
+            # the actual request Host (still better than no check).
+            current_app.logger.warning(
+                "Request to non-loopback host %r — CSRF check relies on Host "
+                "header trust",
+                host.lower(),
+            )
+    if request.method not in _STATE_CHANGING_METHODS:
         return None
     origin = request.headers.get("Origin")
     referer = request.headers.get("Referer")
-    # Validate Host against allowlist (defends against DNS rebinding,
-    # where an attacker's Host header would otherwise match Origin).
-    host = request.host.lower()
-    allowed_hosts = {"127.0.0.1", "localhost", "[::1]"}
-    host_name = host.split(":")[0] if ":" in host else host
-    if host_name not in allowed_hosts:
-        # Non-loopback binding: require exact Origin match against
-        # the actual request Host (still better than no check).
-        current_app.logger.warning(
-            "Request to non-loopback host %r — CSRF check relies on Host header trust",
-            host,
-        )
-    host_url = request.host_url.rstrip("/")
-    if origin is not None and origin.rstrip("/") != host_url:
+    host_url = _normalize_origin(request.host_url)
+    if origin is not None and (
+        host_url is None or _normalize_origin(origin) != host_url
+    ):
         return jsonify({"error": "Cross-origin requests are not allowed"}), 403
-    if origin is None and referer is not None:
-        parsed = urlparse(referer)
-        if f"{parsed.scheme}://{parsed.netloc}" != host_url:
-            return jsonify({"error": "Cross-origin requests are not allowed"}), 403
+    if (
+        origin is None
+        and referer is not None
+        and (
+            host_url is None or _normalize_origin(referer, allow_path=True) != host_url
+        )
+    ):
+        return jsonify({"error": "Cross-origin requests are not allowed"}), 403
     return None
 
 
@@ -89,12 +130,17 @@ def _set_security_headers(response: Any) -> Any:
     return response
 
 
-def create_visual_app(*, title: str) -> Flask:
+def create_visual_app(
+    *,
+    title: str,
+    enforce_host_allowlist: bool = False,
+) -> Flask:
     """Create the visualization Flask app serving the Vue UI and JSON API.
 
-    Installs same-origin protection for state-changing requests, security
-    headers, a 512 MB upload cap, and the /api/* routes from
-    :mod:`gmlst.visual.api_routes`.
+    Installs same-origin protection for state-changing requests, optional
+    loopback ``Host`` allowlist enforcement on all requests (for DNS-rebinding
+    defense when bound to loopback), security headers, a 512 MB upload cap,
+    and the /api/* routes from :mod:`gmlst.visual.api_routes`.
     """
     web_root = Path(__file__).resolve().parents[1] / "web"
     app = Flask(
@@ -104,6 +150,7 @@ def create_visual_app(*, title: str) -> Flask:
         static_url_path="/static",
     )
     app.config["GMLST_VISUAL_TITLE"] = title
+    app.config["GMLST_VISUAL_ENFORCE_HOST_ALLOWLIST"] = enforce_host_allowlist
     app.config["MAX_CONTENT_LENGTH"] = _MAX_CONTENT_LENGTH
     app.config["SECRET_KEY"] = secrets.token_urlsafe(32)
 

@@ -74,7 +74,8 @@ def visual_group(ctx: click.Context, force_large: bool) -> None:
 @click.option("--open-browser", is_flag=True, help="Open browser automatically.")
 def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
     """Run the local web UI for Grapetree-style MST visualization."""
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    is_loopback = host.strip().lower() in ("127.0.0.1", "localhost", "::1", "[::1]")
+    if not is_loopback:
         click.echo(
             click.style(
                 f"WARNING: binding to {host} — the visual server has no "
@@ -84,13 +85,20 @@ def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
             ),
             err=True,
         )
-    app = create_visual_app(title="gmlst visual web")
-    click.echo(f"Serving MST web app on http://{host}:{port}")
+    app = create_visual_app(
+        title="gmlst visual web",
+        enforce_host_allowlist=is_loopback,
+    )
+    url_host = (
+        f"[{host}]"
+        if ":" in host and not (host.startswith("[") and host.endswith("]"))
+        else host
+    )
+    url = f"http://{url_host}:{port}"
+    click.echo(f"Serving MST web app on {url}")
     browser_timer: threading.Timer | None = None
     if open_browser:
-        browser_timer = threading.Timer(
-            0.2, lambda: webbrowser.open(f"http://{host}:{port}")
-        )
+        browser_timer = threading.Timer(0.2, lambda: webbrowser.open(url))
         browser_timer.daemon = True
         browser_timer.start()
     try:
