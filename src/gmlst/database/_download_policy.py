@@ -92,9 +92,13 @@ def _extract_error_message(exc: BaseException) -> str:
 
 
 def _cleanup_partial_download(dest: Path, *, backend: str) -> None:
-    """Remove partial download output unless the backend supports resuming it."""
+    """Remove partial download output unless managed atomically or by aria2c."""
     if backend == "aria2c":
         logger.info("Preserving partial file for aria2c resume: %s", dest)
+        return
+    if backend in ("curl", "wget", "httpx"):
+        # These backends write to a sibling temp file and clean it up in
+        # finally, so dest is either untouched or another backend's resume file.
         return
     if dest.exists():
         dest.unlink()

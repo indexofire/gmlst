@@ -250,6 +250,7 @@ class DatabaseCache:
 
     def _catalog_path(self, provider: str) -> Path:
         """Path to cached catalog JSON for a provider."""
+        _validate_scheme_identifier(provider, "provider")
         return self._catalog_dir() / f"{provider}.json"
 
     def has_catalog(self, provider: str) -> bool:

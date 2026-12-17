@@ -189,3 +189,54 @@ def test_default_catalogs_copy_to_unique_names_regardless_of_order(
 
         pubmlst_names = [s["scheme_name"] for s in cache.load_catalog("pubmlst") or []]
         assert "abaumannii_1" in pubmlst_names
+
+
+# ---------------------------------------------------------------------------
+# resolve_cross_provider_conflicts: must not steal a sibling's existing name
+# ---------------------------------------------------------------------------
+
+
+def test_conflict_resolution_does_not_steal_sibling_scheme_name(
+    tmp_path: Path,
+) -> None:
+    cache = DatabaseCache(tmp_path)
+    first_cg = {
+        **_scheme("Acinetobacter baumannii", "cgmlst", 2390),
+        "display_name": "Acinetobacter baumannii cgMLST A",
+    }
+    second_cg = {
+        **_scheme("Acinetobacter baumannii", "cgmlst", 1000),
+        "display_name": "Acinetobacter baumannii cgMLST B",
+    }
+    cache.save_catalog("cgmlst", [dict(first_cg), dict(second_cg)])
+    assert _names(cache, "cgmlst") == ["abaumannii_1", "abaumannii_2"]
+
+    # pubmlst claims ONLY abaumannii_1; the second cgmlst scheme must stay
+    # abaumannii_2 while the first moves to abaumannii_3 (not stealing _2).
+    cache.save_catalog("pubmlst", [_scheme("Acinetobacter baumannii")])
+
+    healed = cache.load_catalog("cgmlst") or []
+    by_display = {s["display_name"]: s["scheme_name"] for s in healed}
+    assert by_display == {
+        "Acinetobacter baumannii cgMLST A": "abaumannii_3",
+        "Acinetobacter baumannii cgMLST B": "abaumannii_2",
+    }
+
+
+def test_conflict_resolution_skips_both_current_and_retired_names() -> None:
+    from gmlst.database._cache_naming import resolve_cross_provider_conflicts
+
+    schemes = [
+        {"scheme_name": "abaumannii_1", "id": "first"},
+        {"scheme_name": "abaumannii_2", "id": "second"},
+    ]
+    resolved = resolve_cross_provider_conflicts(
+        "cgmlst",
+        schemes,
+        owners={"abaumannii_1": "pubmlst"},
+        retired={"abaumannii_1", "abaumannii_2", "abaumannii_3"},
+    )
+    assert [(s["id"], s["scheme_name"]) for s in resolved] == [
+        ("first", "abaumannii_4"),
+        ("second", "abaumannii_2"),
+    ]

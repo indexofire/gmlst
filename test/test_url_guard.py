@@ -282,3 +282,93 @@ def test_assert_public_url_env_bypass_defaults_off() -> None:
     # By default, the guard must be active (the env var is unset in tests).
     with pytest.raises(UrlGuardError):
         assert_public_url("http://127.0.0.1/")
+
+
+# ---------------------------------------------------------------------------
+# Non-global ranges (RFC 6598 CGNAT, documentation, multicast)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "100.64.0.1",
+        "100.127.255.254",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "[ff02::1]",
+        "[::ffff:100.64.0.1]",
+    ],
+)
+def test_assert_public_url_blocks_non_global_and_multicast(ip: str) -> None:
+    with pytest.raises(UrlGuardError):
+        assert_public_url(f"http://{ip}/")
+
+
+@pytest.mark.parametrize("ip", ["100.63.255.254", "100.128.0.1", "93.184.216.34"])
+def test_assert_public_url_allows_global_ips_outside_cgnat(ip: str) -> None:
+    assert_public_url(f"http://{ip}/")
+
+
+def test_assert_public_url_blocks_hostname_resolving_to_cgnat() -> None:
+    with patch("gmlst.database.url_guard.socket.getaddrinfo") as mock_gai:
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("100.64.0.1", 0))
+        ]
+        with pytest.raises(UrlGuardError):
+            assert_public_url("http://tailnet.internal/")
+
+
+# ---------------------------------------------------------------------------
+# Userinfo scrubbing in logs and errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_host", "secrets"),
+    [
+        (
+            "http://alice:s3cr3t@127.0.0.1:9000/db",
+            "http://127.0.0.1:9000/db",
+            ("alice", "s3cr3t"),
+        ),
+        (
+            "http://apitoken@[::1]:8080/api/db",
+            "http://[::1]:8080/api/db",
+            ("apitoken",),
+        ),
+        (
+            "http://useronly:@127.0.0.1/db",
+            "http://127.0.0.1/db",
+            ("useronly",),
+        ),
+    ],
+)
+def test_assert_public_url_strips_userinfo_from_bypass_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    raw_url: str,
+    expected_host: str,
+    secrets: tuple[str, ...],
+) -> None:
+    import gmlst.database.url_guard as guard
+
+    monkeypatch.setattr(guard, "_ALLOW_PRIVATE", True)
+    with caplog.at_level("WARNING", logger=guard.__name__):
+        guard.assert_public_url(raw_url)
+
+    assert expected_host in caplog.text
+    for secret in secrets:
+        assert secret not in caplog.text
+
+
+def test_assert_public_url_strips_userinfo_from_error_message() -> None:
+    with pytest.raises(UrlGuardError) as exc_info:
+        assert_public_url("http://alice:s3cr3t@100.64.0.1/secret")
+
+    message = str(exc_info.value)
+    assert "http://100.64.0.1/secret" in message
+    assert "alice" not in message
+    assert "s3cr3t" not in message

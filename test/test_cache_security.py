@@ -252,3 +252,20 @@ class TestEnsureSchemeForceSafety:
         cache.ensure_scheme("demo", provider="pubmlst", force=True)
 
         assert not (scheme_dir / "stale.marker").exists()
+
+
+class TestCatalogPathValidation:
+    def test_valid_provider_catalog_path(self, tmp_path: Path) -> None:
+        cache = DatabaseCache(tmp_path)
+        assert cache._catalog_path("pubmlst") == tmp_path / "_catalog" / "pubmlst.json"
+
+    @pytest.mark.parametrize(
+        "provider",
+        ["../x", "../../pwned", "/abs", "..", ".", ".hidden", "a/b", "p..x", ""],
+    )
+    def test_rejects_traversal_provider(self, tmp_path: Path, provider: str) -> None:
+        cache = DatabaseCache(tmp_path)
+        with pytest.raises(ValueError, match="Invalid provider:"):
+            cache._catalog_path(provider)
+        with pytest.raises(ValueError, match="Invalid provider:"):
+            cache.has_catalog(provider)

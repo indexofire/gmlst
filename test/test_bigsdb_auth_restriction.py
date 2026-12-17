@@ -336,3 +336,122 @@ def test_batch_download_retries_only_transient_failures_not_404(
     assert counts["https://example.org/ok"] == 1
     assert counts["https://example.org/flaky"] == 4
     assert counts["https://example.org/missing"] == 1
+
+
+@pytest.mark.parametrize("requested_tool", ["aria2c", "curl", "wget", "httpx"])
+def test_batch_politeness_forces_requests_when_api_key_set(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    requested_tool: Any,
+) -> None:
+    monkeypatch.setenv("GMLST_PASTEUR_API_KEY", "secret-key")
+    provider = BigSdbProvider("pasteur", "https://bigsdb.pasteur.fr/api/db", "Pasteur")
+
+    with caplog.at_level("WARNING", logger="gmlst.database.providers.bigsdb"):
+        tool, _conn, _interval, _batch = provider._batch_politeness(
+            7, requested_tool, 4
+        )
+
+    assert tool == "requests"
+    assert "Forcing download tool 'requests'" in caplog.text
+
+
+def test_batch_politeness_api_key_auto_or_requests_no_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("GMLST_PUBMLST_API_KEY", "secret-key")
+    provider = BigSdbProvider("pubmlst", "https://rest.pubmlst.org/db", "PubMLST")
+
+    with caplog.at_level("WARNING", logger="gmlst.database.providers.bigsdb"):
+        assert provider._batch_politeness(7, "auto", 4)[0] == "requests"
+        assert provider._batch_politeness(7, "requests", 4)[0] == "requests"
+
+    assert caplog.text == ""
+
+
+def test_download_scheme_redownloads_aria2_partial_locus_and_empty_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gmlst.database.providers.bigsdb as bigsdb
+
+    detail = {
+        "loci": [
+            f"{_PASTEUR_SEQDEF}/loci/abcZ",
+            f"{_PASTEUR_SEQDEF}/loci/bglA",
+        ],
+        "profiles_csv": f"{_PASTEUR_SCHEME_2}/profiles_csv",
+    }
+    monkeypatch.setattr(bigsdb, "_get_json", lambda *_a, **_k: detail)
+
+    # abcZ is complete; bglA is non-empty but still has an .aria2 sidecar.
+    (tmp_path / "abcZ.tfa").write_text(">abcZ_1\nACGT\n")
+    (tmp_path / "bglA.tfa").write_text(">bglA_1\nAC")
+    (tmp_path / "bglA.tfa.aria2").write_text("in-progress")
+    # Profile exists on disk but is 0 bytes (truncated/incomplete).
+    (tmp_path / "demo_1.txt").write_bytes(b"")
+
+    downloaded_loci: list[str] = []
+    downloaded_profiles: list[Path] = []
+
+    def _fake_batch(pairs: list[tuple[str, Path]], **_kwargs: object) -> None:
+        for _url, dest in pairs:
+            downloaded_loci.append(dest.name)
+            dest.write_text(">bglA_1\nACGTACGT\n")
+            Path(f"{dest}.aria2").unlink(missing_ok=True)
+
+    def _fake_profile(_url: str, dest: Path, **_kwargs: object) -> None:
+        downloaded_profiles.append(dest)
+        dest.write_text("ST\tabcZ\tbglA\n1\t1\t1\n")
+
+    monkeypatch.setattr(bigsdb, "download_required_files", _fake_batch)
+    monkeypatch.setattr(bigsdb, "_download_file", _fake_profile)
+
+    provider = BigSdbProvider("pubmlst", "https://rest.pubmlst.org/db", "PubMLST")
+    provider.download_scheme(
+        "demo_1",
+        tmp_path,
+        extra={"seqdef_url": _PASTEUR_SEQDEF, "scheme_url": _PASTEUR_SCHEME_2},
+    )
+
+    assert downloaded_loci == ["bglA.tfa"]
+    assert len(downloaded_profiles) == 1
+    assert (tmp_path / "bglA.tfa").read_text() == ">bglA_1\nACGTACGT\n"
+    assert not (tmp_path / "bglA.tfa.aria2").exists()
+    assert (tmp_path / "demo_1.txt").read_text() == "ST\tabcZ\tbglA\n1\t1\t1\n"
+
+
+def test_download_scheme_redownloads_empty_profile_when_sequential(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gmlst.database.providers.bigsdb as bigsdb
+
+    detail = {
+        "loci": [f"{_PASTEUR_SEQDEF}/loci/abcZ"],
+        "profiles_csv": f"{_PASTEUR_SCHEME_2}/profiles_csv",
+    }
+    monkeypatch.setattr(bigsdb, "_get_json", lambda *_a, **_k: detail)
+    (tmp_path / "abcZ.tfa").write_text(">abcZ_1\nACGT\n")
+    (tmp_path / "demo_1.txt").write_bytes(b"")
+
+    profile_calls = 0
+
+    def _fake_profile(_url: str, dest: Path, **_kwargs: object) -> None:
+        nonlocal profile_calls
+        profile_calls += 1
+        dest.write_text("ST\tabcZ\n1\t1\n")
+
+    monkeypatch.setattr(bigsdb, "_download_file", _fake_profile)
+
+    # Pasteur downloads profiles sequentially (parallel_profile=False).
+    provider = BigSdbProvider("pasteur", "https://bigsdb.pasteur.fr/api/db", "Pasteur")
+    provider.download_scheme(
+        "demo_1",
+        tmp_path,
+        extra={"seqdef_url": _PASTEUR_SEQDEF, "scheme_url": _PASTEUR_SCHEME_2},
+    )
+
+    assert profile_calls == 1
+    assert (tmp_path / "demo_1.txt").read_text() == "ST\tabcZ\n1\t1\n"

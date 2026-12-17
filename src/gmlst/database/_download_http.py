@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -24,7 +26,7 @@ from gmlst.database._download_policy import (
     _throttle_request,
 )
 from gmlst.database._rate_limit import get_host_gate, is_rate_limit_exception
-from gmlst.database.url_guard import assert_public_url
+from gmlst.database.url_guard import UrlGuardError, assert_public_url
 
 
 def _raise_if_non_retryable(
@@ -95,13 +97,22 @@ def download_file_requests_impl(
                 )
                 try:
                     resp.raise_for_status()
-                    with dest.open("wb") as fh:
-                        for chunk in resp.iter_content(chunk_size=chunk_size):
-                            fh.write(chunk)
-                except requests.HTTPError as http_exc:
-                    _raise_if_non_retryable(
-                        http_exc, prefix="Download failed", url=url, dest=dest
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp"
                     )
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=chunk_size):
+                                fh.write(chunk)
+                        os.replace(tmp_name, dest)
+                    except BaseException:
+                        # Temp file may already be gone; keep original error.
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_name)
+                        raise
+                    Path(f"{dest}.aria2").unlink(missing_ok=True)
+                except requests.HTTPError as http_exc:
+                    _raise_if_non_retryable(http_exc, prefix="Download failed", url=url)
                     raise
                 finally:
                     close_fn = getattr(resp, "close", None)
@@ -109,14 +120,13 @@ def download_file_requests_impl(
                         close_fn()
             gate.report_success()
             return
-        except _NonRetryableDownloadError:
+        except (UrlGuardError, _NonRetryableDownloadError):
             raise
         except requests.RequestException as exc:
-            _raise_if_non_retryable(exc, prefix="Download failed", url=url, dest=dest)
+            _raise_if_non_retryable(exc, prefix="Download failed", url=url)
             if is_rate_limit_exception(exc) and retries == _MAX_RETRIES:
                 max_attempts = max(max_attempts, _rate_limit_retries())
             if attempt >= max_attempts:
-                dest.unlink(missing_ok=True)
                 raise RuntimeError(
                     f"[network:{_classify_network_error(exc)}] "
                     f"cannot reach {host} after {max_attempts} attempts — {url}"
@@ -169,6 +179,8 @@ def fetch_json_impl(
             data = resp.json()
             gate.report_success()
             return data
+        except UrlGuardError:
+            raise
         except (requests.RequestException, ValueError) as exc:
             _raise_if_non_retryable(exc, prefix="JSON fetch failed", url=url)
             if is_rate_limit_exception(exc) and retries == _MAX_RETRIES:

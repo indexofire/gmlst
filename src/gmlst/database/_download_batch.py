@@ -26,7 +26,7 @@ from gmlst.database._download_policy import (
 )
 from gmlst.database._download_tools import _run_aria2c_batch
 from gmlst.database._rate_limit import get_host_gate
-from gmlst.database.url_guard import assert_public_url
+from gmlst.database.url_guard import UrlGuardError, assert_public_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,14 @@ def download_batch_threadpool_impl(
     throttle_fn: Callable[[], None] = _throttle_request,
 ) -> tuple[int, int]:
     """Parallel download using ThreadPoolExecutor with pooled Keep-Alive sessions."""
+    if headers and tool not in ("auto", "requests"):
+        logger.warning(
+            "Forcing download tool 'requests' instead of '%s' because "
+            "HTTP headers are present (avoids exposing credentials in "
+            "subprocess arguments or dropping headers)",
+            tool,
+        )
+        tool = "requests"
     use_pooled_requests = tool in ("auto", "requests")
     logger.info(
         "Batch downloading %d files with ThreadPoolExecutor "
@@ -106,6 +114,8 @@ def download_batch_threadpool_impl(
                     min_interval=min_interval,
                 )
             return True
+        except UrlGuardError:
+            raise
         except _NonRetryableDownloadError as exc:
             if permanent_failures is not None:
                 with failures_lock:
@@ -121,11 +131,16 @@ def download_batch_threadpool_impl(
             max_workers=max_concurrent
         ) as executor:
             futures = {executor.submit(_download_one, p): p for p in pending}
-            for future in concurrent.futures.as_completed(futures):
-                if future.result():
-                    success_count += 1
-                else:
-                    fail_count += 1
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    if future.result():
+                        success_count += 1
+                    else:
+                        fail_count += 1
+            except BaseException:
+                for pending_future in futures:
+                    pending_future.cancel()
+                raise
     finally:
         for sess in created_sessions:
             with contextlib.suppress(Exception):  # best-effort session cleanup
@@ -243,6 +258,18 @@ def download_single_batch_impl(
         _assert_safe_batch_entry(url, dest)
         validate_url(url)
 
+    # Never pass auth headers via subprocess CLI argv (visible to ps) or drop
+    # them on explicit external/httpx backends; always force Python requests.
+    if headers and tool != "requests":
+        if tool != "auto":
+            logger.warning(
+                "Forcing download tool 'requests' instead of '%s' because "
+                "HTTP headers are present (avoids exposing credentials in "
+                "subprocess arguments or dropping headers)",
+                tool,
+            )
+        tool = "requests"
+
     # Single file: use regular download
     if len(pending) == 1:
         url, dest = pending[0]
@@ -266,6 +293,8 @@ def download_single_batch_impl(
                     min_interval=min_interval,
                 )
             return (1, 0)
+        except UrlGuardError:
+            raise
         except _NonRetryableDownloadError as exc:
             if permanent_failures is not None:
                 permanent_failures.add(url)
@@ -275,9 +304,7 @@ def download_single_batch_impl(
             logger.warning("Single-file download failed for %s: %s", url, exc)
             return (0, 1)
 
-    # Never pass auth headers via aria2c CLI argv (visible to ps); use Python
-    # requests in the thread pool when headers are provided in auto mode.
-    if headers and tool == "auto":
+    if headers:
         return threadpool_fn(
             pending,
             0,

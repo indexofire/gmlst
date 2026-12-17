@@ -28,6 +28,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from gmlst.database._download_batch import _is_download_complete
 from gmlst.database.atomic import atomic_write_text
 from gmlst.database.cache import _load_blocked_schemes, _validate_scheme_identifier
 from gmlst.database.download import (
@@ -166,12 +167,24 @@ class BigSdbProvider:
         In ``auto`` mode, use pooled ``requests`` so Keep-Alive sockets,
         per-host spacing, and shared 429 cooldowns govern every request rather
         than firing unthrottled ``aria2c`` bursts. Explicit ``--download-tool``
-        choices are still honored.
+        choices are honored when unauthenticated; when an API key is configured,
+        ``requests`` is always forced so credentials never enter subprocess argv
+        or get dropped.
         """
-        effective_tool: DownloadTool = (
-            "requests" if download_tool == "auto" else download_tool
-        )
         has_api_key = bool(self._auth_headers())
+        if has_api_key:
+            if download_tool not in ("auto", "requests"):
+                logger.warning(
+                    "[%s] Forcing download tool 'requests' instead of '%s' because "
+                    "%s is configured (avoids exposing the API key in subprocess "
+                    "arguments or dropping authentication headers)",
+                    self._name,
+                    download_tool,
+                    self._api_key_env_var(),
+                )
+            effective_tool: DownloadTool = "requests"
+        else:
+            effective_tool = "requests" if download_tool == "auto" else download_tool
         is_pasteur = self._name == "pasteur"
         is_large = n_files > self._LARGE_SCHEME_LOCI_THRESHOLD
 
@@ -442,7 +455,11 @@ class BigSdbProvider:
         if auth_headers:
             profile_kwargs["headers"] = auth_headers
 
-        if profiles_csv_url and not profile_dest.exists() and parallel_profile:
+        if (
+            profiles_csv_url
+            and not _is_download_complete(profile_dest)
+            and parallel_profile
+        ):
             logger.info("[%s] Downloading ST profile in parallel …", self._name)
             profile_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             profile_future = profile_executor.submit(
@@ -465,7 +482,7 @@ class BigSdbProvider:
         for locus_url in loci_urls:
             locus_name = locus_url.rstrip("/").split("/")[-1]
             dest_file = dest_dir / f"{locus_name}.tfa"
-            if dest_file.exists() and dest_file.stat().st_size > 0:
+            if _is_download_complete(dest_file):
                 logger.debug("Skipping %s (already exists)", locus_name)
                 continue
             url_dest_pairs.append((f"{locus_url}/alleles_fasta", dest_file))
@@ -523,7 +540,7 @@ class BigSdbProvider:
                 profile_future.result()
                 profile_tmp.replace(profile_dest)
                 profile_promoted = True
-            elif profiles_csv_url and not profile_dest.exists():
+            elif profiles_csv_url and not _is_download_complete(profile_dest):
                 logger.info("[%s] Downloading ST profile …", self._name)
                 _download_file(profiles_csv_url, profile_tmp, **profile_kwargs)
                 profile_tmp.replace(profile_dest)

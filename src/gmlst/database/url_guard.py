@@ -30,7 +30,7 @@ import ipaddress
 import logging
 import os
 import socket
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
 
@@ -53,23 +53,37 @@ _ALLOW_PRIVATE: bool = os.environ.get("GMLST_ALLOW_PRIVATE_URLS", "").lower() in
 def _is_blocked_ip(ip: str) -> bool:
     """Return True if *ip* is in a non-public range.
 
-    Blocks RFC 1918 private networks, loopback, link-local (including the
-    cloud metadata endpoint 169.254.169.254), reserved, multicast and
-    unspecified addresses.
+    Blocks any non-global address — including RFC 1918 private networks,
+    RFC 6598 shared/CGNAT space (``100.64.0.0/10``), loopback, link-local
+    (including the cloud metadata endpoint ``169.254.169.254``), reserved,
+    documentation, and unspecified addresses — as well as multicast.
     """
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         # If we cannot parse the literal, treat it as blocked (fail closed).
         return True
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
+    return (not addr.is_global) or addr.is_multicast
+
+
+def _redact_url_userinfo(url: str) -> str:
+    """Return *url* with any ``user:pass@`` userinfo stripped for safe logging."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return url
+    if parsed.username is None and parsed.password is None and "@" not in parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunparse(parsed._replace(netloc=netloc))
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunparse(parsed._replace(netloc=netloc))
 
 
 def _has_unsafe_chars(value: str) -> bool:
@@ -118,21 +132,22 @@ def assert_public_url(url: str, *, allow: set[str] | None = None) -> None:
     assert_safe_url_text(url)
 
     parsed = urlparse(url)
+    safe_url = _redact_url_userinfo(url)
     if parsed.scheme not in ("http", "https"):
         raise UrlGuardError(
-            f"Refusing non-http(s) URL (scheme={parsed.scheme!r}): {url}"
+            f"Refusing non-http(s) URL (scheme={parsed.scheme!r}): {safe_url}"
         )
 
     if _ALLOW_PRIVATE:
         logger.warning(
             "SSRF guard bypassed by GMLST_ALLOW_PRIVATE_URLS for URL: %s",
-            url,
+            safe_url,
         )
         return
 
     hostname = parsed.hostname
     if not hostname:
-        raise UrlGuardError(f"Refusing URL without a hostname: {url}")
+        raise UrlGuardError(f"Refusing URL without a hostname: {safe_url}")
 
     allow_lower = {h.lower() for h in allow} if allow else set()
     if hostname.lower() in allow_lower:
@@ -148,7 +163,7 @@ def assert_public_url(url: str, *, allow: set[str] | None = None) -> None:
     if literal_ip is not None:
         if _is_blocked_ip(str(literal_ip)):
             raise UrlGuardError(
-                f"Refusing URL pointing at non-public IP {literal_ip}: {url}"
+                f"Refusing URL pointing at non-public IP {literal_ip}: {safe_url}"
             )
         return
 
@@ -160,7 +175,7 @@ def assert_public_url(url: str, *, allow: set[str] | None = None) -> None:
     except OSError as exc:
         # Fail closed: a hostname we cannot resolve is treated as unsafe.
         raise UrlGuardError(
-            f"Could not resolve hostname {hostname!r} for URL {url}: {exc}"
+            f"Could not resolve hostname {hostname!r} for URL {safe_url}: {exc}"
         ) from exc
 
     ips: list[str] = []
@@ -172,14 +187,14 @@ def assert_public_url(url: str, *, allow: set[str] | None = None) -> None:
 
     if not ips:
         raise UrlGuardError(
-            f"Hostname {hostname!r} resolved to no addresses for URL {url}"
+            f"Hostname {hostname!r} resolved to no addresses for URL {safe_url}"
         )
 
     blocked = [ip for ip in ips if _is_blocked_ip(ip)]
     if len(blocked) == len(ips):
         raise UrlGuardError(
             f"Refusing URL {hostname!r} resolves only to non-public IPs "
-            f"({', '.join(blocked)}): {url}"
+            f"({', '.join(blocked)}): {safe_url}"
         )
 
 

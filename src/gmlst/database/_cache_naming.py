@@ -152,7 +152,7 @@ def resolve_cross_provider_conflicts(
         if not suffix_str.isdigit():
             base, suffix_str = name, "0"
         new_suffix = max(existing_max_suffix.get(base, 0), int(suffix_str)) + 1
-        while f"{base}_{new_suffix}" in taken:
+        while f"{base}_{new_suffix}" in taken or f"{base}_{new_suffix}" in current:
             new_suffix += 1
         new_name = f"{base}_{new_suffix}"
         logger.info(

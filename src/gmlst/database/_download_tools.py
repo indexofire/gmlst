@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any
 
 from gmlst.database._download_policy import (
     _CHUNK_SIZE,
@@ -22,6 +24,7 @@ from gmlst.database._rate_limit import (
     host_was_rate_limited,
     parse_retry_after,
 )
+from gmlst.database.url_guard import UrlGuardError, assert_public_url
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,9 @@ def _try_aria2c(
         "--continue=true",
         f"--max-connection-per-server={per_server}",
         f"--split={per_server}",
+        "--file-allocation=none",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=true",
         "--out",
         dest.name,
         "--dir",
@@ -70,32 +76,43 @@ def _try_curl(
 ) -> bool:
     if not shutil.which("curl"):
         return False
-    cmd = [
-        "curl",
-        "--fail",
-        "--location",
-        "--continue-at",
-        "-",
-        "--progress-bar",
-        "--output",
-        str(dest),
-    ]
-    if headers:
-        for key, value in headers.items():
-            cmd.extend(["-H", f"{key}: {value}"])
-    if silent:
-        cmd.extend(["-w", "%{http_code}"])
-    cmd.append(url)
-    result = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE if silent else None,
-        stderr=subprocess.DEVNULL if silent else None,
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp"
     )
-    if silent and result.returncode != 0:
-        status_out = (result.stdout or b"").strip()
-        if status_out.endswith(b"429"):
-            raise _RateLimitDetectedError(30.0)
-    return result.returncode == 0 and dest.exists()
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd = [
+            "curl",
+            "--fail",
+            "--location",
+            "--progress-bar",
+            "--output",
+            str(tmp_path),
+        ]
+        if headers:
+            for key, value in headers.items():
+                cmd.extend(["-H", f"{key}: {value}"])
+        if silent:
+            cmd.extend(["-w", "%{http_code}"])
+        cmd.append(url)
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE if silent else None,
+            stderr=subprocess.DEVNULL if silent else None,
+        )
+        if silent and result.returncode != 0:
+            status_out = (result.stdout or b"").strip()
+            if status_out.endswith(b"429"):
+                raise _RateLimitDetectedError(30.0)
+        if result.returncode == 0 and tmp_path.exists():
+            os.replace(tmp_path, dest)
+            Path(f"{dest}.aria2").unlink(missing_ok=True)
+            return True
+        return False
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _try_wget(
@@ -107,24 +124,36 @@ def _try_wget(
 ) -> bool:
     if not shutil.which("wget"):
         return False
-    cmd = [
-        "wget",
-        "--continue",
-        "--show-progress",
-        "--progress=bar:force",
-        "--output-document",
-        str(dest),
-    ]
-    if headers:
-        for key, value in headers.items():
-            cmd.extend(["--header", f"{key}: {value}"])
-    cmd.append(url)
-    result = subprocess.run(
-        cmd,
-        stdout=subprocess.DEVNULL if silent else None,
-        stderr=subprocess.DEVNULL if silent else None,
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp"
     )
-    return result.returncode == 0 and dest.exists()
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd = [
+            "wget",
+            "--show-progress",
+            "--progress=bar:force",
+            "--output-document",
+            str(tmp_path),
+        ]
+        if headers:
+            for key, value in headers.items():
+                cmd.extend(["--header", f"{key}: {value}"])
+        cmd.append(url)
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL if silent else None,
+            stderr=subprocess.DEVNULL if silent else None,
+        )
+        if result.returncode == 0 and tmp_path.exists():
+            os.replace(tmp_path, dest)
+            Path(f"{dest}.aria2").unlink(missing_ok=True)
+            return True
+        return False
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
@@ -143,8 +172,17 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
         logger.debug("httpx or rich not available")
         return False
 
+    async def _guard_request(request: Any) -> None:
+        assert_public_url(str(request.url))
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=timeout,
+            event_hooks={"request": [_guard_request]},
+        ) as client:
             progress = Progress(
                 TextColumn("[bold blue]{task.fields[filename]}"),
                 BarColumn(),
@@ -159,24 +197,32 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
                 async with client.stream("GET", url) as resp:
                     if resp.status_code == 429:
                         ra = parse_retry_after(resp.headers.get("Retry-After"))
-                        dest.unlink(missing_ok=True)
                         raise _RateLimitDetectedError(ra if ra is not None else 30.0)
                     resp.raise_for_status()
                     total = int(resp.headers.get("content-length", 0))
                     if total:
                         progress.update(task_id, total=total)
-                    with dest.open("wb") as f:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp"
+                    )
+                    tmp_path = Path(tmp_name)
+                    with os.fdopen(fd, "wb") as f:
                         async for chunk in resp.aiter_bytes(_CHUNK_SIZE):
                             f.write(chunk)
                             progress.update(task_id, advance=len(chunk))
-        return dest.exists()
-    except _RateLimitDetectedError:
-        dest.unlink(missing_ok=True)
+        if tmp_path is not None and tmp_path.exists():
+            os.replace(tmp_path, dest)
+            Path(f"{dest}.aria2").unlink(missing_ok=True)
+            return True
+        return False
+    except (UrlGuardError, _RateLimitDetectedError):
         raise
     except Exception as exc:
         logger.debug("httpx download failed: %s", exc)
-        dest.unlink(missing_ok=True)
         return False
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def download_with_tool_fallback(
@@ -192,7 +238,9 @@ def download_with_tool_fallback(
     aria2c_fn: Callable[..., bool] = _try_aria2c,
     curl_fn: Callable[..., bool] = _try_curl,
     wget_fn: Callable[..., bool] = _try_wget,
-    httpx_async_fn: Callable[[str, Path, float], Awaitable[bool]] = _try_httpx_async,
+    httpx_async_fn: Callable[[str, Path, float], Coroutine[Any, Any, bool]] = (
+        _try_httpx_async
+    ),
     cleanup_fn: Callable[..., None] = _cleanup_partial_download,
 ) -> None:
     """Download *url* to *dest* through the layered tool/httpx/requests strategy."""
@@ -207,11 +255,21 @@ def download_with_tool_fallback(
     host = _short_host(url)
 
     # Credential headers must not leak into the process argument list
-    # (visible to other local users via ps on shared machines), so skip
-    # the external-tool backends entirely when headers are present.
+    # (visible to other local users via ps on shared machines) or be silently
+    # dropped by explicit backends, so always route authenticated downloads
+    # through requests.
     # Likewise, once a host has returned HTTP 429, go straight to requests so
     # the shared cooldown gate and Retry-After handling govern all retries.
-    if tool == "auto" and (req_headers or host_was_rate_limited(host)):
+    if req_headers:
+        if tool not in ("auto", "requests"):
+            logger.warning(
+                "Forcing download tool 'requests' instead of '%s' because "
+                "HTTP headers are present (avoids exposing credentials in "
+                "subprocess arguments or dropping headers)",
+                tool,
+            )
+        tool = "requests"
+    elif tool == "auto" and host_was_rate_limited(host):
         tool = "requests"
 
     backends: list[tuple[str, Callable[[], bool]]] = [
@@ -288,6 +346,9 @@ def download_with_tool_fallback(
                 )
             cleanup_fn(dest, backend=name)
             break
+        except UrlGuardError:
+            cleanup_fn(dest, backend=name)
+            raise
         except Exception as exc:
             logger.warning("%s error: %s, trying next ...", name, exc)
         cleanup_fn(dest, backend=name)
