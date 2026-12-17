@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gmlst.fasta_io import iter_fasta_records
@@ -13,6 +14,7 @@ from gmlst.genbank_io import (
     is_genbank_path,
     iter_records,
 )
+from gmlst.readers.sample import SampleInput
 
 _GBK_TWO_CONTIGS = """\
 LOCUS       contig0001       60 bp    DNA     linear   BCT
@@ -122,6 +124,68 @@ def test_iter_records_embl(tmp_path: Path) -> None:
     assert records == [("X12345", _GBK_SEQ1)]
 
 
+def test_iter_records_embl_strips_base_count_digits_and_anchors_keywords(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "ID   ENA123; SV 1; linear; DNA; STD; 70 BP.\n"
+        "XX\n"
+        "FT   CDS             1..70\n"
+        "                     ID fake_indented_id;\n"
+        "                     SQ fake_indented_sq\n"
+        "                     //\n"
+        "SQ   Sequence 70 BP; 15 A; 15 C; 15 G; 25 T;\n"
+        "     acgtacgtac gtacgtacgt gtacgtacgt "
+        "gtacgtacgt gtacgtacgt gtacgtacgt        60\n"
+        "     //\n"
+        f"     tttttttttt{' ' * 63}70\n"
+        "//\n"
+    )
+    embl = _write(tmp_path / "coords.embl", text)
+
+    assert list(iter_records(embl)) == [("ENA123", _GBK_SEQ1 + "T" * 10)]
+
+    nested = _write(
+        tmp_path / "nested.embl", "ID   e1;\nSQ\n     acgt 4\nID   e2;\n//\n"
+    )
+    with pytest.raises(ValueError, match="nested ID"):
+        list(iter_records(nested))
+
+
+@pytest.mark.parametrize("bad_id", ["ID\nSQ\n     acgt 4\n//\n", "ID   ;\n//\n"])
+def test_iter_records_embl_missing_id_raises_value_error(
+    tmp_path: Path, bad_id: str
+) -> None:
+    embl = _write(tmp_path / "bad_id.embl", bad_id)
+
+    with pytest.raises(ValueError, match="missing identifier"):
+        list(iter_records(embl))
+
+
+def test_iter_records_genbank_ignores_indented_keywords_and_validates_locus(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "LOCUS       contig_a         12 bp    DNA     linear   BCT\n"
+        "DEFINITION  Mentions keywords when wrapped.\n"
+        "            LOCUS not_a_nested_record\n"
+        "            ORIGIN not_sequence_yet\n"
+        "            //\n"
+        "FEATURES             Location/Qualifiers\n"
+        "LOCUS_TAG   ignored_non_keyword\n"
+        "ORIGIN      168 bp upstream annotation.\n"
+        "        1 acgtacgtac gt\n"
+        "//\n"
+    )
+    gbk = _write(tmp_path / "indented.gbk", text)
+
+    assert list(iter_records(gbk)) == [("contig_a", "ACGTACGTACGT")]
+
+    bare_locus = _write(tmp_path / "bare.gbk", "LOCUS   \nORIGIN\n        1 acgt\n//\n")
+    with pytest.raises(ValueError, match="missing identifier"):
+        list(iter_records(bare_locus))
+
+
 # ---------------------------------------------------------------------------
 # ensure_fasta_samples
 # ---------------------------------------------------------------------------
@@ -144,12 +208,44 @@ def test_ensure_fasta_samples_converts_genbank(tmp_path: Path) -> None:
         converted = out_list[1]
         assert converted != gbk
         assert converted.suffix == ".fna"
+        assert converted.name == "sample.fna"
+        assert SampleInput.from_path(converted).sample_id == "sample"
         assert list(iter_fasta_records(converted)) == [
             ("contig0001", _GBK_SEQ1),
             ("contig0002", _GBK_SEQ2),
         ]
 
     assert not converted.exists()  # temp FASTA cleaned up on context exit
+
+
+def test_ensure_fasta_samples_preserves_sample_id_without_overwriting_same_names(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    gbk_a = _write(
+        dir_a / "isolate.v1.gbk",
+        "LOCUS       cA 4 bp DNA\nORIGIN\n        1 aaaa\n//\n",
+    )
+    gbk_b = _write_gzip(
+        dir_b / "isolate.v1.embl.gz",
+        "ID   cB; SV 1;\nSQ   Sequence 4 BP;\n     tttt 4\n//\n",
+    )
+
+    with ensure_fasta_samples((gbk_a, gbk_b)) as (out_a, out_b):
+        assert out_a != out_b
+        assert out_a.parent != out_b.parent
+        assert out_a.name == "isolate.v1.fna"
+        assert out_b.name == "isolate.v1.fna"
+        assert SampleInput.from_path(out_a).sample_id == "isolate.v1"
+        assert SampleInput.from_path(out_b).sample_id == "isolate.v1"
+        assert list(iter_fasta_records(out_a)) == [("cA", "AAAA")]
+        assert list(iter_fasta_records(out_b)) == [("cB", "TTTT")]
+
+    assert not out_a.exists()
+    assert not out_b.exists()
 
 
 # ---------------------------------------------------------------------------

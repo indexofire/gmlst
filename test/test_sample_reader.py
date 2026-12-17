@@ -27,3 +27,9 @@ def test_fasta_sample_id_not_normalized_by_illumina_rule() -> None:
     sample = SampleInput.from_path(Path("strain_S1_L001.fasta"))
     assert sample.sample_id == "strain_S1_L001"
     assert sample.input_type == "fasta"
+
+
+def test_sample_id_strips_at_most_one_sequence_suffix() -> None:
+    assert SampleInput.from_path(Path("strain.fa.fasta")).sample_id == "strain.fa"
+    assert SampleInput.from_path(Path("strain.fa.fasta.gz")).sample_id == "strain.fa"
+    assert SampleInput.from_path(Path("strain.fq.fastq.gz")).sample_id == "strain.fq"

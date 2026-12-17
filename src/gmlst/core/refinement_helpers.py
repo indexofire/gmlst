@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import time
 from collections.abc import Callable
 from logging import Logger
@@ -12,14 +11,13 @@ from gmlst.aligners.base import AlignmentResult
 from gmlst.calling.allele import LocusCall
 from gmlst.core.chunked_align import align_targeted_fastas_chunked
 from gmlst.database.cache import DatabaseCache
+from gmlst.fasta_io import merge_fasta_files
 from gmlst.readers.sample import SampleInput
 
 
 def _write_merged_fasta_impl(fasta_paths: list[Path], out_path: Path) -> None:
-    with out_path.open("wb") as out:
-        for fasta in sorted(fasta_paths):
-            with fasta.open("rb") as src:
-                shutil.copyfileobj(src, out)
+    """Merge *fasta_paths* atomically into *out_path* with ``.gz``/newline handling."""
+    merge_fasta_files(fasta_paths, out_path)
 
 
 def _align_targeted_loci_impl(

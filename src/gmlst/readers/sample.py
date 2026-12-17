@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Literal
 
 InputType = Literal["fasta", "fastq"]
+PairKey = tuple[Path, str]
 
 _FASTA_SUFFIXES = {".fasta", ".fa", ".fna", ".ffn", ".frn"}
 _FASTQ_SUFFIXES = {".fastq", ".fq"}
+_SEQUENCE_SUFFIXES = _FASTA_SUFFIXES | _FASTQ_SUFFIXES
 _ILLUMINA_TAIL_RE = re.compile(
     r"^(?P<base>.+)_S\d+(?:_L\d{3})?(?:_R[12])?(?:_\d{3})?$",
     flags=re.IGNORECASE,
@@ -65,11 +67,9 @@ class SampleInput:
                 f"{sorted(_FASTA_SUFFIXES | _FASTQ_SUFFIXES)} (optionally .gz)"
             )
 
-        # Build a clean sample ID: strip known suffixes from the stem
-        sample_id = path.name
-        for sfx in (".gz", ".fasta", ".fa", ".fna", ".ffn", ".frn", ".fastq", ".fq"):
-            if sample_id.lower().endswith(sfx):
-                sample_id = sample_id[: -len(sfx)]
+        # Build a clean sample ID: strip at most one .gz (already removed from p)
+        # and the single matching sequence extension.
+        sample_id = p.stem
 
         if input_type == "fastq":
             sample_id = _normalize_fastq_sample_id(sample_id)
@@ -111,48 +111,99 @@ def prepare_sample_inputs(samples: list[Path]) -> list[Path | SampleInput]:
     """Group paired FASTQ files (``R1/R2`` or ``1/2`` naming) into single
     :class:`SampleInput` entries with ``mate_path`` set.
 
-    Only complete pairs are collapsed (at the R1 position, preserving
-    input order); unpaired files pass through unchanged as plain paths.
-    When no pairs are detected the original list is returned as-is.
+    Mate pairing is scoped to the same resolved parent directory so files
+    with matching stems in different directories never overwrite each other
+    or pair across directories. Only complete pairs are collapsed (at the
+    first mate's position, preserving input order); unpaired files pass
+    through unchanged as plain paths.
+
+    Raises
+    ------
+    ValueError
+        If two inputs share the same mate slot within a directory or resolve
+        to the same ``sample_id``.
     """
-    key_by_sample: dict[Path, tuple[str, str]] = {}
-    mates_by_key: dict[str, dict[str, Path]] = {}
+    key_by_sample: dict[Path, tuple[PairKey, str]] = {}
+    mates_by_key: dict[PairKey, dict[str, Path]] = {}
 
     for sample in samples:
         pair_info = _extract_fastq_pair_info(sample)
         if pair_info is None:
             continue
-        key, mate = pair_info
-        key_by_sample[sample] = (key, mate)
-        mates_by_key.setdefault(key, {})[mate] = sample
+        stem, mate = pair_info
+        pair_key: PairKey = (sample.parent.resolve(), stem)
+        mates = mates_by_key.setdefault(pair_key, {})
+        existing_mate = mates.get(mate)
+        if existing_mate is not None:
+            sample_id = SampleInput.from_path(sample).sample_id
+            raise ValueError(
+                f"Duplicate FASTQ mate {mate} for sample_id '{sample_id}': "
+                f"'{existing_mate}' and '{sample}'"
+            )
+        key_by_sample[sample] = (pair_key, mate)
+        mates[mate] = sample
 
     paired_keys = {
         key for key, mates in mates_by_key.items() if "1" in mates and "2" in mates
     }
     if not paired_keys:
-        return list(samples)
+        prepared_unpaired: list[Path | SampleInput] = list(samples)
+        _validate_unique_sample_ids(prepared_unpaired)
+        return prepared_unpaired
 
     prepared: list[Path | SampleInput] = []
-    emitted_keys: set[str] = set()
+    emitted_keys: set[PairKey] = set()
     for sample in samples:
         pair = key_by_sample.get(sample)
         if pair is None:
             prepared.append(sample)
             continue
 
-        key, _mate = pair
-        if key in paired_keys:
-            if key not in emitted_keys:
-                r1 = mates_by_key[key]["1"]
-                r2 = mates_by_key[key]["2"]
+        pair_key, _mate = pair
+        if pair_key in paired_keys:
+            if pair_key not in emitted_keys:
+                r1 = mates_by_key[pair_key]["1"]
+                r2 = mates_by_key[pair_key]["2"]
                 sample_id = SampleInput.from_path(r1).sample_id
                 prepared.append(SampleInput.from_fastq_pair(r1, r2, sample_id))
-                emitted_keys.add(key)
+                emitted_keys.add(pair_key)
             continue
 
         prepared.append(sample)
 
+    _validate_unique_sample_ids(prepared)
     return prepared
+
+
+def _sample_id_for_entry(entry: Path | SampleInput) -> str | None:
+    if isinstance(entry, SampleInput):
+        return entry.sample_id
+    p = entry.with_suffix("") if entry.suffix.lower() == ".gz" else entry
+    if p.suffix.lower() not in _SEQUENCE_SUFFIXES:
+        return None
+    return SampleInput.from_path(entry).sample_id
+
+
+def _format_entry_paths(entry: Path | SampleInput) -> str:
+    if isinstance(entry, SampleInput) and entry.mate_path is not None:
+        return f"'{entry.path}', '{entry.mate_path}'"
+    path = entry.path if isinstance(entry, SampleInput) else entry
+    return f"'{path}'"
+
+
+def _validate_unique_sample_ids(entries: list[Path | SampleInput]) -> None:
+    seen: dict[str, Path | SampleInput] = {}
+    for entry in entries:
+        sample_id = _sample_id_for_entry(entry)
+        if sample_id is None:
+            continue
+        previous = seen.get(sample_id)
+        if previous is not None:
+            raise ValueError(
+                f"Duplicate sample_id '{sample_id}' from conflicting inputs: "
+                f"{_format_entry_paths(previous)} and {_format_entry_paths(entry)}"
+            )
+        seen[sample_id] = entry
 
 
 def _extract_fastq_pair_info(sample_path: Path) -> tuple[str, str] | None:

@@ -8,6 +8,7 @@ input is handled transparently via :func:`gmlst.utils.open_text`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,11 +18,13 @@ from gmlst.utils import open_text, temp_dir
 
 _GENBANK_SUFFIXES = {".gbk", ".gb", ".gbff"}
 _EMBL_SUFFIXES = {".embl"}
+_RECORD_SUFFIXES = _GENBANK_SUFFIXES | _EMBL_SUFFIXES
+_NON_ALPHA_RE = re.compile(r"[^A-Za-z]+")
 
 
 def is_genbank_path(path: Path) -> bool:
     """Return True when *path* looks like a GenBank/EMBL flat file."""
-    return _effective_suffix(path) in _GENBANK_SUFFIXES | _EMBL_SUFFIXES
+    return _effective_suffix(path) in _RECORD_SUFFIXES
 
 
 def iter_records(path: Path) -> Iterator[tuple[str, str]]:
@@ -37,7 +40,7 @@ def iter_records(path: Path) -> Iterator[tuple[str, str]]:
 
 def convert_to_fasta(path: Path, target: Path) -> Path:
     """Convert a GenBank/EMBL file to FASTA written at *target*."""
-    with target.open("w") as handle:
+    with target.open("w", encoding="utf-8") as handle:
         for record_id, sequence in iter_records(path):
             write_wrapped_fasta(handle, record_id, sequence)
     return target
@@ -60,7 +63,9 @@ def ensure_fasta_samples(
         converted: list[Path] = []
         for index, path in enumerate(paths):
             if is_genbank_path(path):
-                target = tmp / f"{index}_{path.name}.fna"
+                target_dir = tmp / str(index)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                target = target_dir / f"{_record_stem(path)}.fna"
                 converted.append(convert_to_fasta(path, target))
             else:
                 converted.append(path)
@@ -75,6 +80,25 @@ def _effective_suffix(path: Path) -> str:
     return p.suffix.lower()
 
 
+def _record_stem(path: Path) -> str:
+    """Return *path*'s basename without optional ``.gz`` and flat-file suffix."""
+    p = path
+    if p.suffix.lower() == ".gz":
+        p = p.with_suffix("")
+    if p.suffix.lower() in _RECORD_SUFFIXES:
+        p = p.with_suffix("")
+    return p.name
+
+
+def _starts_with_keyword(raw_line: str, keyword: str) -> bool:
+    """Return True when *raw_line* starts at column 0 with *keyword*."""
+    if not raw_line.startswith(keyword):
+        return False
+    if len(raw_line) == len(keyword):
+        return True
+    return raw_line[len(keyword)] in (" ", "\t", "\r", "\n")
+
+
 def _iter_genbank(path: Path) -> Iterator[tuple[str, str]]:
     """Yield ``(locus_id, sequence)`` pairs from a GenBank flat file."""
     locus: str | None = None
@@ -83,14 +107,18 @@ def _iter_genbank(path: Path) -> Iterator[tuple[str, str]]:
     saw_records = False
     with open_text(path) as handle:
         for raw_line in handle:
-            line = raw_line.strip()
-            if line.startswith("LOCUS"):
+            if _starts_with_keyword(raw_line, "LOCUS"):
                 if locus is not None:
                     raise ValueError(f"Malformed GenBank file '{path}': nested LOCUS")
-                locus = line.split()[1]
+                tokens = raw_line.split()
+                if len(tokens) < 2:
+                    raise ValueError(
+                        f"Malformed GenBank file '{path}': LOCUS missing identifier"
+                    )
+                locus = tokens[1]
                 chunks = []
                 in_origin = False
-            elif line == "//":
+            elif raw_line.rstrip() == "//":
                 if locus is not None:
                     if not in_origin:
                         raise ValueError(
@@ -103,10 +131,11 @@ def _iter_genbank(path: Path) -> Iterator[tuple[str, str]]:
                 chunks = []
                 in_origin = False
             elif in_origin:
-                compact = "".join(line.split())
+                compact = "".join(raw_line.split())
                 chunks.append(compact.lstrip("0123456789"))
-            elif line.startswith("ORIGIN"):
-                in_origin = True
+            elif _starts_with_keyword(raw_line, "ORIGIN"):
+                if locus is not None:
+                    in_origin = True
     if locus is not None:
         raise ValueError(
             f"Malformed GenBank file '{path}': record '{locus}' is not terminated by //"
@@ -123,16 +152,22 @@ def _iter_embl(path: Path) -> Iterator[tuple[str, str]]:
     saw_records = False
     with open_text(path) as handle:
         for raw_line in handle:
-            stripped = raw_line.strip()
-            tokens = stripped.split()
-            if tokens and tokens[0] == "ID" and not in_sequence:
+            if _starts_with_keyword(raw_line, "ID"):
                 if entry_id is not None:
                     raise ValueError(f"Malformed EMBL file '{path}': nested ID")
-                entry_id = tokens[1].rstrip(";")
+                tokens = raw_line.split()
+                parsed_id = tokens[1].rstrip(";") if len(tokens) >= 2 else ""
+                if not parsed_id:
+                    raise ValueError(
+                        f"Malformed EMBL file '{path}': ID missing identifier"
+                    )
+                entry_id = parsed_id
                 chunks = []
-            elif tokens and tokens[0] == "SQ":
-                in_sequence = True
-            elif stripped == "//":
+                in_sequence = False
+            elif _starts_with_keyword(raw_line, "SQ"):
+                if entry_id is not None:
+                    in_sequence = True
+            elif raw_line.rstrip() == "//":
                 if entry_id is not None:
                     if not in_sequence:
                         raise ValueError(
@@ -145,7 +180,7 @@ def _iter_embl(path: Path) -> Iterator[tuple[str, str]]:
                 chunks = []
                 in_sequence = False
             elif in_sequence:
-                chunks.append("".join(tokens))
+                chunks.append(_NON_ALPHA_RE.sub("", raw_line))
     if entry_id is not None:
         raise ValueError(
             f"Malformed EMBL file '{path}': entry '{entry_id}' is not terminated by //"
