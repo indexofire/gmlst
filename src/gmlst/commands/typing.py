@@ -623,7 +623,11 @@ def _run_mlst_like_typing(
     ensure_scheme_type = effective_scheme_type(mode=mode, resolved_type=scheme_type)
     normalized_policy, output_policy = _normalize_call_policy(call_policy, mode)
 
-    prepared_samples = prepare_sample_paths_for_pairing(samples)
+    try:
+        prepared_samples = prepare_sample_paths_for_pairing(samples)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
     if max_fastq_depth > 0:
         prepared_samples = maybe_subsample_fastq(prepared_samples, max_fastq_depth)
     backend, cgmlst_mode, threads = normalize_cgmlst_fastq_runtime(

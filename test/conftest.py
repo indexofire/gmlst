@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,13 @@ def _isolate_user_dirs(
     monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
     monkeypatch.setenv("GMLST_CACHE_DIR", str(cache_dir))
+
+    # Prevent setup_logging() in CLI tests from leaking propagate=False or
+    # handlers bound to closed CliRunner stderr streams into later caplog tests.
+    gmlst_logger = logging.getLogger("gmlst")
+    monkeypatch.setattr(gmlst_logger, "handlers", [])
+    monkeypatch.setattr(gmlst_logger, "propagate", True)
+    monkeypatch.setattr(gmlst_logger, "level", logging.NOTSET)
 
 
 @pytest.fixture

@@ -186,33 +186,44 @@ def _run_schemefree_typing(
             )
             sys.exit(1)
 
-    prepared: list[Path | SampleInput] = (
-        prepare_sample_paths_for_pairing([p for p in samples if isinstance(p, Path)])
-        if all(isinstance(p, Path) for p in samples)
-        else list(samples)
-    )
+    try:
+        prepared: list[Path | SampleInput] = (
+            prepare_sample_paths_for_pairing(
+                tuple(p for p in samples if isinstance(p, Path))
+            )
+            if all(isinstance(p, Path) for p in samples)
+            else list(samples)
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
     progress = _make_tgmlst_progress(quiet or len(prepared) <= 1)
-    if progress is not None:
-        stage_tasks: dict[str, TaskID] = {}
-        stage_labels = {
-            "prediction": f"Predicting genes ({config.assembly.max_parallel_samples}w)",
-            "clustering": f"Clustering loci ({cluster_mode})",
-            "typing": "Hashing alleles",
-        }
+    try:
+        if progress is not None:
+            stage_tasks: dict[str, TaskID] = {}
+            workers = config.assembly.max_parallel_samples
+            stage_labels = {
+                "prediction": f"Predicting genes ({workers}w)",
+                "clustering": f"Clustering loci ({cluster_mode})",
+                "typing": "Hashing alleles",
+            }
 
-        def _on_progress(stage: str, completed: int, total: int) -> None:
-            task_id = stage_tasks.get(stage)
-            if task_id is None:
-                task_id = progress.add_task(
-                    stage_labels.get(stage, stage), total=max(1, total)
-                )
-                stage_tasks[stage] = task_id
-            progress.update(task_id, completed=completed, total=max(1, total))
+            def _on_progress(stage: str, completed: int, total: int) -> None:
+                task_id = stage_tasks.get(stage)
+                if task_id is None:
+                    task_id = progress.add_task(
+                        stage_labels.get(stage, stage), total=max(1, total)
+                    )
+                    stage_tasks[stage] = task_id
+                progress.update(task_id, completed=completed, total=max(1, total))
 
-        with progress:
-            profiles = typer.type_sample_files(prepared, on_progress=_on_progress)
-    else:
-        profiles = typer.type_sample_files(prepared)
+            with progress:
+                profiles = typer.type_sample_files(prepared, on_progress=_on_progress)
+        else:
+            profiles = typer.type_sample_files(prepared)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
 
     if save_scheme_path:
         typer.export_scheme(save_scheme_path)
