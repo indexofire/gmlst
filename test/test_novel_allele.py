@@ -1,232 +1,413 @@
 """Test cases for novel allele detection and custom scheme creation.
 
-This module tests the --novel-allele and --novel-profile features
-for gmlst typing command.
+This module tests the novel allele/profile writers, service routing,
+and format behavior for ``gmlst typing`` / ``gmlst scheme create``.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from click.testing import CliRunner
+
+from gmlst.cli import main
+from gmlst.database.cache import DatabaseCache
+from gmlst.database.schema import Scheme
+from gmlst.novel.reader import NovelDataReader
+from gmlst.novel.service import (
+    collect_novel_typing_results,
+    create_novel_writers,
+    write_novel_outputs,
+)
+from gmlst.novel.writer import NovelAlleleWriter, NovelProfileWriter
 
 
 class TestNovelAlleleDetection:
-    """Test --novel-allele flag in typing command."""
+    """Test --novel-allele flag behavior."""
 
-    def test_novel_allele_fasta_generation(self, tmp_path: Path):
-        """Test that novel alleles are saved to locus_novel.fasta files.
+    def test_novel_allele_fasta_generation(self, tmp_path: Path) -> None:
+        """Test that novel alleles are saved to locus_novel.fasta files."""
+        writer = NovelAlleleWriter(tmp_path)
+        assert writer.add_novel_allele("dnaN", "sample_001", "ATGCATGC") == "n1"
+        written = writer.write()
 
-        Expected behavior:
-        - Each locus with novel alleles gets a separate {locus}_novel.fasta file
-        - Sequences are saved in standard FASTA format
-        - Headers include sample name: >{locus}_n1 sample=sample_001
-        """
-        # Setup: Create a mock typing result with novel alleles
-        # When running: gmlst typing -s scheme_1 --novel-allele sample.fasta
-        # Then: dnaN_novel.fasta should be created with novel sequences
+        fasta = tmp_path / "dnaN_novel.fasta"
+        assert written == {"dnaN": fasta}
+        assert fasta.read_text() == ">dnaN_n1 sample=sample_001\nATGCATGC\n"
 
-        # Verify file is created and format is correct
-        pass
+    def test_novel_allele_numbering(self, tmp_path: Path) -> None:
+        """Test that novel alleles get per-locus sequential numbering (n1, n2...)."""
+        writer = NovelAlleleWriter(tmp_path)
+        assert writer.add_novel_allele("dnaN", "s1", "AAAA") == "n1"
+        assert writer.add_novel_allele("dnaN", "s2", "AAAT") == "n2"
+        assert writer.add_novel_allele("gyrB", "s1", "CCCC") == "n1"
+        writer.write()
 
-    def test_novel_allele_numbering(self, tmp_path: Path):
-        """Test that novel alleles get sequential numbering (n1, n2, n3...).
+        assert ">dnaN_n1" in (tmp_path / "dnaN_novel.fasta").read_text()
+        assert ">dnaN_n2" in (tmp_path / "dnaN_novel.fasta").read_text()
+        assert ">gyrB_n1" in (tmp_path / "gyrB_novel.fasta").read_text()
 
-        Expected behavior:
-        - First novel allele for a locus gets n1
-        - Second novel allele gets n2, etc.
-        - Numbering is per-locus, not global
-        """
-        # If 2 samples have novel dnaN alleles and 1 has novel gyrB
-        # Then: dnaN_novel.fasta has n1, n2
-        # And: gyrB_novel.fasta has n1
-        pass
+    def test_novel_allele_with_existing_database(self, tmp_path: Path) -> None:
+        """Test that only novel calls (not exact hits) are written to _novel.fasta."""
+        allele_writer = NovelAlleleWriter(tmp_path)
+        result = SimpleNamespace(
+            sample_id="s1",
+            st=None,
+            is_complete=True,
+            has_conflicting_multicopy=False,
+            locus_calls={
+                "dnaN": SimpleNamespace(
+                    call_type="novel", allele_id="5", novel_sequence="ATGC"
+                ),
+                "gyrB": SimpleNamespace(
+                    call_type="exact", allele_id="3", novel_sequence=None
+                ),
+            },
+        )
+        collect_novel_typing_results(
+            results=[result],
+            allele_writer=allele_writer,
+            profile_writer=None,
+            logger=logging.getLogger("test.novel_allele"),
+        )
+        written = allele_writer.write()
+        assert set(written) == {"dnaN"}
+        assert not (tmp_path / "gyrB_novel.fasta").exists()
 
-    def test_novel_allele_with_existing_database(self, tmp_path: Path):
-        """Test novel allele detection when some alleles are found in DB.
-
-        Expected behavior:
-        - Known alleles are typed normally (exact match)
-        - Only truly novel sequences are saved to _novel.fasta
-        """
-        # If sample has dnaN_5 (known) and dnaN_n1 (novel)
-        # Then: Only dnaN_n1 appears in dnaN_novel.fasta
-        pass
-
-    def test_novel_allele_directory_structure(self, tmp_path: Path):
-        """Test that novel allele files are created in specified directory.
-
-        Expected behavior:
-        - Default: Current working directory
-        - With --output-dir: Specified directory
-        """
-        # gmlst typing --novel-allele --output-dir novel_data/ sample.fasta
-        # Then: novel_data/dnaN_novel.fasta is created
-        pass
+    def test_novel_allele_directory_structure(self, tmp_path: Path) -> None:
+        """Test that novel allele files are created in the specified directory."""
+        out_dir = tmp_path / "novel_data"
+        allele_writer, profile_writer = create_novel_writers(
+            novel_allele=True,
+            novel_profile=False,
+            output_dir=out_dir,
+            loci=["dnaN"],
+            allele_writer_cls=NovelAlleleWriter,
+            profile_writer_cls=NovelProfileWriter,
+        )
+        assert isinstance(allele_writer, NovelAlleleWriter)
+        assert profile_writer is None
+        assert allele_writer.add_novel_allele("dnaN", "s1", "ATGC") == "n1"
+        allele_writer.write()
+        assert (out_dir / "dnaN_novel.fasta").is_file()
 
 
 class TestNovelProfileGeneration:
-    """Test --novel-profile flag in typing command."""
+    """Test --novel-profile flag behavior."""
 
-    def test_novel_profile_file_generation(self, tmp_path: Path):
-        """Test that novel ST profiles are saved to profiles_novel.txt.
+    def test_novel_profile_file_generation(self, tmp_path: Path) -> None:
+        """Test that complete novel ST profiles are saved to profiles_novel.txt."""
+        writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        assert writer.add_profile("s1", {"dnaN": "n1", "gyrB": "5"}) == "N1"
+        path = writer.write()
 
-        Expected behavior:
-        - File is in TSV format with ST column and locus columns
-        - New ST types are numbered N1, N2, N3...
-        - Only profiles with ALL loci resolved (number or nX) are included
-        """
-        pass
+        assert path == tmp_path / "profiles_novel.txt"
+        assert path.read_text() == "ST\tsample\tdnaN\tgyrB\nN1\ts1\tn1\t5\n"
 
-    def test_novel_st_numbering(self, tmp_path: Path):
-        """Test that novel ST profiles get N-prefixed numbers.
+    def test_novel_st_numbering(self, tmp_path: Path) -> None:
+        """Test that distinct novel ST profiles get N1, N2... sequentially."""
+        writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        assert writer.add_profile("s1", {"dnaN": "n1", "gyrB": "5"}) == "N1"
+        assert writer.add_profile("s2", {"dnaN": "n2", "gyrB": "5"}) == "N2"
+        assert writer.add_profile("s3", {"dnaN": "n1", "gyrB": "6"}) == "N3"
 
-        Expected behavior:
-        - First novel profile gets ST=N1
-        - Second gets N2, etc.
-        - Numbering is global across all samples in the run
-        """
-        pass
+    def test_incomplete_profiles_excluded(self, tmp_path: Path) -> None:
+        """Test that profiles with missing loci are not assigned N numbers."""
+        writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        assert writer.add_profile("s_missing", {"dnaN": "-", "gyrB": "5"}) is None
+        assert writer.add_profile("s_empty", {"dnaN": "", "gyrB": "5"}) is None
+        assert writer.add_profile("s_absent", {"gyrB": "5"}) is None
+        assert writer.add_profile("s_ok", {"dnaN": "n1", "gyrB": "5"}) == "N1"
 
-    def test_incomplete_profiles_excluded(self, tmp_path: Path):
-        """Test that profiles with missing loci are NOT assigned N numbers.
+        path = writer.write()
+        assert path is not None
+        assert path.read_text() == "ST\tsample\tdnaN\tgyrB\nN1\ts_ok\tn1\t5\n"
 
-        Expected behavior:
-        - If any locus is missing (no hit), profile is skipped
-        - If any locus is partial (coverage too low), profile is skipped
-        - All loci must have either: known number OR novel nX
-        """
-        # Example of EXCLUDED profile (dnaN is missing):
-        # ST  dnaN  gyrB
-        # -   -     5
+    def test_novel_profile_sample_column(self, tmp_path: Path) -> None:
+        """Test that shared allele combinations reuse the same ST with each sample."""
+        writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        assert writer.add_profile("s1", {"dnaN": "n1", "gyrB": "5"}) == "N1"
+        assert writer.add_profile("s2", {"dnaN": "n1", "gyrB": "5"}) == "N1"
+        path = writer.write()
 
-        # Example of INCLUDED profile:
-        # ST  dnaN  gyrB
-        # N1  n1    5
-        pass
-
-    def test_novel_profile_sample_column(self, tmp_path: Path):
-        """Test that profiles include sample name for traceability.
-
-        Expected behavior:
-        - Additional column 'sample' shows which sample contributed this profile
-        - One profile may appear in multiple samples (same allele combination)
-        """
-        pass
+        assert path is not None
+        assert path.read_text() == (
+            "ST\tsample\tdnaN\tgyrB\nN1\ts1\tn1\t5\nN1\ts2\tn1\t5\n"
+        )
 
 
 class TestNovelAlleleProfileIntegration:
     """Test interaction between --novel-allele and --novel-profile."""
 
-    def test_both_flags_together(self, tmp_path: Path):
-        """Test using both --novel-allele and --novel-profile together.
+    def test_both_flags_together(self, tmp_path: Path) -> None:
+        """Test using both writers together yields consistent nX references."""
+        allele_writer = NovelAlleleWriter(tmp_path)
+        profile_writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        results = [
+            SimpleNamespace(
+                sample_id=sid,
+                st=None,
+                is_complete=True,
+                has_conflicting_multicopy=False,
+                locus_calls={
+                    "dnaN": SimpleNamespace(
+                        call_type="novel", allele_id="9", novel_sequence="ATGCTA"
+                    ),
+                    "gyrB": SimpleNamespace(
+                        call_type="exact", allele_id="5", novel_sequence=None
+                    ),
+                },
+            )
+            for sid in ("isoA", "isoB")
+        ]
+        collect_novel_typing_results(
+            results=results,
+            allele_writer=allele_writer,
+            profile_writer=profile_writer,
+            logger=logging.getLogger("test.novel_allele"),
+        )
+        allele_writer.write()
+        profile_writer.write()
 
-        Expected behavior:
-        - Both *_novel.fasta and profiles_novel.txt are generated
-        - profiles_novel.txt references the nX numbers from *_novel.fasta
-        - Consistent numbering between the two
-        """
-        pass
+        alleles, profiles = NovelDataReader(tmp_path).read_all()
+        assert alleles["dnaN"][0].allele_id == "n1"
+        assert alleles["dnaN"][0].samples == ["isoA", "isoB"]
+        assert [(p.st, p.sample, p.allele_calls["dnaN"]) for p in profiles] == [
+            ("N1", "isoA", "n1"),
+            ("N1", "isoB", "n1"),
+        ]
 
-    def test_dependency_order(self, tmp_path: Path):
-        """Test that novel profile generation depends on novel allele assignment.
+    def test_dependency_order(self, tmp_path: Path) -> None:
+        """Test that novel calls without an allele writer do not leak template IDs."""
+        profile_writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        result = SimpleNamespace(
+            sample_id="isoA",
+            st=None,
+            is_complete=True,
+            has_conflicting_multicopy=False,
+            locus_calls={
+                "dnaN": SimpleNamespace(
+                    call_type="novel", allele_id="5", novel_sequence="ATGCTA"
+                ),
+                "gyrB": SimpleNamespace(
+                    call_type="exact", allele_id="7", novel_sequence=None
+                ),
+            },
+        )
+        collect_novel_typing_results(
+            results=[result],
+            allele_writer=None,
+            profile_writer=profile_writer,
+            logger=logging.getLogger("test.novel_allele"),
+        )
+        assert profile_writer.write() is None
 
-        Expected behavior:
-        - Novel alleles must be assigned n1, n2 first
-        - Then profiles can reference those nX numbers
-        - Cannot have profile N1 with dnaN=5 (known) if we wanted novel
-        """
-        pass
+
+def _prepare_custom_scheme_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Path, Path]:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir(exist_ok=True)
+    dna_tfa = source_dir / "dnaN.tfa"
+    dna_tfa.write_text(">dnaN_1\nATGC\n")
+    gyr_tfa = source_dir / "gyrB.tfa"
+    gyr_tfa.write_text(">gyrB_5\nGCGC\n")
+    profile_txt = source_dir / "saureus_1.txt"
+    profile_txt.write_text("ST\tdnaN\tgyrB\n1\t1\t5\n")
+    scheme = Scheme(
+        name="saureus_1",
+        loci=["dnaN", "gyrB"],
+        allele_files={"dnaN": dna_tfa, "gyrB": gyr_tfa},
+        profile_file=profile_txt,
+    )
+    monkeypatch.setattr(
+        DatabaseCache,
+        "load_catalog",
+        lambda self, provider: (
+            [{"scheme_name": "saureus_1", "scheme_type": "mlst"}]
+            if provider == "pubmlst"
+            else []
+        ),
+    )
+    monkeypatch.setattr(DatabaseCache, "ensure_scheme", lambda *_a, **_k: scheme)
+
+    data_dir = tmp_path / "novel"
+    data_dir.mkdir(exist_ok=True)
+    (data_dir / "dnaN_novel.fasta").write_text(">dnaN_n1 sample=isoA\nATGCTA\n")
+    (data_dir / "profiles_novel.txt").write_text(
+        "ST\tsample\tdnaN\tgyrB\nN1\tisoA\tn1\t5\n"
+    )
+    return data_dir, tmp_path / "cache"
 
 
 class TestCustomSchemeCreation:
     """Test gmlst scheme create command."""
 
-    def test_create_custom_scheme_basic(self, tmp_path: Path):
-        """Test basic custom scheme creation.
+    def test_create_custom_scheme_basic(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Test basic custom scheme creation merges alleles and novel profiles."""
+        data_dir, cache_dir = _prepare_custom_scheme_inputs(monkeypatch, tmp_path)
+        res = CliRunner().invoke(
+            main,
+            [
+                "scheme",
+                "create",
+                "-t",
+                "mlst",
+                "-s",
+                "saureus_1",
+                "--datadir",
+                str(data_dir),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert (
+            ">dnaN_n1 sample=isoA"
+            in (cache_dir / "local" / "custom_1" / "dnaN.tfa").read_text()
+        )
+        assert (
+            "N1\tn1\t5"
+            in (cache_dir / "local" / "custom_1" / "custom_1.txt").read_text()
+        )
 
-        Command:
-            gmlst scheme create -t mlst -s saureus_1 --datadir new-data/
+    def test_custom_scheme_auto_numbering(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Test that custom schemes get auto-incremented numbers."""
+        data_dir, cache_dir = _prepare_custom_scheme_inputs(monkeypatch, tmp_path)
+        runner = CliRunner()
+        for expected in ("custom_1", "custom_2"):
+            res = runner.invoke(
+                main,
+                [
+                    "scheme",
+                    "create",
+                    "-t",
+                    "mlst",
+                    "-s",
+                    "saureus_1",
+                    "--data-dir",
+                    str(data_dir),
+                    "--cache-dir",
+                    str(cache_dir),
+                ],
+            )
+            assert res.exit_code == 0, res.output
+            assert (cache_dir / "local" / expected).is_dir()
 
-        Expected behavior:
-        - Creates custom_X (auto-numbered)
-        - Merges saureus_1 data with new-data/*_novel.fasta
-        - Creates new profile database including N1, N2 profiles
-        """
-        pass
+    def test_custom_scheme_in_catalog(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Test that created custom schemes are written to the local catalog."""
+        data_dir, cache_dir = _prepare_custom_scheme_inputs(monkeypatch, tmp_path)
+        res = CliRunner().invoke(
+            main,
+            [
+                "scheme",
+                "create",
+                "-t",
+                "mlst",
+                "-s",
+                "saureus_1",
+                "--data-dir",
+                str(data_dir),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        catalog = json.loads(DatabaseCache(cache_dir).local_catalog_path().read_text())
+        assert [s["scheme_name"] for s in catalog["schemes"]] == ["custom_1"]
+        assert catalog["schemes"][0]["provider"] == "local"
 
-    def test_custom_scheme_auto_numbering(self, tmp_path: Path):
-        """Test that custom schemes get auto-incremented numbers.
+    def test_custom_scheme_structure(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Test the internal structure of a created custom scheme directory."""
+        data_dir, cache_dir = _prepare_custom_scheme_inputs(monkeypatch, tmp_path)
+        res = CliRunner().invoke(
+            main,
+            [
+                "scheme",
+                "create",
+                "-t",
+                "mlst",
+                "-s",
+                "saureus_1",
+                "--data-dir",
+                str(data_dir),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        custom_dir = cache_dir / "local" / "custom_1"
+        assert (custom_dir / "dnaN.tfa").is_file()
+        assert (custom_dir / "gyrB.tfa").is_file()
+        assert (custom_dir / "custom_1.txt").is_file()
+        assert (custom_dir / ".meta.json").is_file()
 
-        Expected behavior:
-        - First create: custom_1
-        - Second create: custom_2
-        - Numbers stored in local catalog
-        """
-        pass
-
-    def test_custom_scheme_in_catalog(self, tmp_path: Path):
-        """Test that custom schemes appear in scheme list.
-
-        Expected behavior:
-        - After creation, 'gmlst scheme list -p local' shows custom_1
-        - Provider is 'local'
-        - Can be used for typing: 'gmlst typing -s custom_1 sample.fasta'
-        """
-        pass
-
-    def test_custom_scheme_structure(self, tmp_path: Path):
-        """Test the internal structure of created custom scheme.
-
-        Expected directory structure:
-        ~/.local/share/gmlst/local/custom_1/
-        ├── dnaN.tfa          (merged: original + novel)
-        ├── gyrB.tfa          (merged: original + novel)
-        ├── ...
-        ├── profiles.txt      (merged: original + N1, N2...)
-        └── .meta.json        (metadata: based_on, description, etc.)
-        """
-        pass
-
-    def test_create_with_description(self, tmp_path: Path):
-        """Test --desc parameter for custom scheme.
-
-        Command:
-            gmlst scheme create --desc "Lab collection 2024" ...
-
-        Expected behavior:
-        - Description stored in .meta.json
-        - Displayed in 'gmlst scheme show custom_1'
-        """
-        pass
+    def test_create_with_description(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Test --desc parameter is stored in .meta.json."""
+        data_dir, cache_dir = _prepare_custom_scheme_inputs(monkeypatch, tmp_path)
+        res = CliRunner().invoke(
+            main,
+            [
+                "scheme",
+                "create",
+                "-t",
+                "mlst",
+                "-s",
+                "saureus_1",
+                "--data-dir",
+                str(data_dir),
+                "--cache-dir",
+                str(cache_dir),
+                "--desc",
+                "Lab collection 2024",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        meta = json.loads((cache_dir / "local" / "custom_1" / ".meta.json").read_text())
+        assert meta["description"] == "Lab collection 2024"
 
 
 class TestNovelAlleleFormat:
     """Test format specifications for novel allele files."""
 
-    def test_fasta_header_format(self):
-        """Test FASTA header format for novel alleles.
+    def test_fasta_header_format(self, tmp_path: Path) -> None:
+        """Test FASTA header format: ``>{locus}_n{number} sample={sample_name}``."""
+        writer = NovelAlleleWriter(tmp_path)
+        assert writer.add_novel_allele("dnaN", "isolate_A", "ATGC") == "n1"
+        assert writer.add_novel_allele("gyrB", "isolate_B", "GCTA") == "n1"
+        writer.write()
 
-        Expected format:
-        >{locus}_n{number} sample={sample_name}
+        assert (tmp_path / "dnaN_novel.fasta").read_text().splitlines()[0] == (
+            ">dnaN_n1 sample=isolate_A"
+        )
+        assert (tmp_path / "gyrB_novel.fasta").read_text().splitlines()[0] == (
+            ">gyrB_n1 sample=isolate_B"
+        )
 
-        Examples:
-        >dnaN_n1 sample=isolate_A
-        >gyrB_n1 sample=isolate_B
-        """
-        pass
+    def test_profile_tsv_format(self, tmp_path: Path) -> None:
+        """Test TSV format for novel profiles."""
+        writer = NovelProfileWriter(tmp_path, ["dnaN", "gyrB"])
+        assert writer.add_profile("isolate_A", {"dnaN": "n1", "gyrB": "12"}) == "N1"
+        path = writer.write()
 
-    def test_profile_tsv_format(self):
-        """Test TSV format for novel profiles.
+        assert path is not None
+        assert path.read_text() == "ST\tsample\tdnaN\tgyrB\nN1\tisolate_A\tn1\t12\n"
 
-        Expected columns:
-        ST\tsample\t<locus1>\t<locus2>\t...
-
-        Values:
-        - Known alleles: numbers (5, 12, etc.)
-        - Novel alleles: n1, n2, etc.
-        """
-        pass
-
-    def test_underscore_separator(self):
+    def test_underscore_separator(self) -> None:
         """Test that custom scheme uses underscore separator consistently.
 
         Even if source database uses hyphen (arcC-5), custom scheme
@@ -238,26 +419,29 @@ class TestNovelAlleleFormat:
 class TestEdgeCases:
     """Test edge cases and error handling."""
 
-    def test_no_novel_alleles(self, tmp_path: Path):
-        """Test behavior when no novel alleles are found.
+    def test_no_novel_alleles(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test behavior when no novel alleles are found."""
+        allele_writer = NovelAlleleWriter(tmp_path)
+        profile_writer = NovelProfileWriter(tmp_path, ["dnaN"])
+        write_novel_outputs(allele_writer=allele_writer, profile_writer=profile_writer)
+        assert list(tmp_path.glob("*_novel.fasta")) == []
+        assert not (tmp_path / "profiles_novel.txt").exists()
+        captured = capsys.readouterr()
+        assert "No novel alleles detected." in captured.err
 
-        Expected:
-        - Empty or no *_novel.fasta files created
-        - Warning message: "No novel alleles detected"
-        """
-        pass
+    def test_duplicate_novel_sequences(self, tmp_path: Path) -> None:
+        """Test identical novel sequences from different samples share bare ``n1``."""
+        writer = NovelAlleleWriter(tmp_path)
+        assert writer.add_novel_allele("dnaN", "isoA", "ATGCATGC") == "n1"
+        assert writer.add_novel_allele("dnaN", "isoB", "atgc-atgc") == "n1"
+        writer.write()
 
-    def test_duplicate_novel_sequences(self, tmp_path: Path):
-        """Test handling of identical novel sequences from different samples.
+        lines = (tmp_path / "dnaN_novel.fasta").read_text().splitlines()
+        assert lines == [">dnaN_n1 sample=isoA isoB", "ATGCATGC"]
 
-        Expected:
-        - Same sequence from different samples = same nX number
-        - One entry in *_novel.fasta
-        - Multiple sample entries in header: >dnaN_n1 sample=isoA sample=isoB
-        """
-        pass
-
-    def test_very_long_sequences(self, tmp_path: Path):
+    def test_very_long_sequences(self, tmp_path: Path) -> None:
         """Test handling of unusually long/short allele sequences.
 
         Expected:
@@ -266,11 +450,12 @@ class TestEdgeCases:
         """
         pass
 
-    def test_special_characters_in_sample_names(self, tmp_path: Path):
-        """Test handling of special characters in sample names.
+    def test_special_characters_in_sample_names(self, tmp_path: Path) -> None:
+        """Test spaces and control characters in sample names are sanitized to ``_``."""
+        writer = NovelAlleleWriter(tmp_path)
+        assert writer.add_novel_allele("dnaN", "iso A\tb\nc", "ATGC") == "n1"
+        assert writer.add_novel_allele("dnaN", "   ", "GCTA") is None
+        writer.write()
 
-        Expected:
-        - Spaces replaced with underscores
-        - Special chars sanitized
-        """
-        pass
+        lines = (tmp_path / "dnaN_novel.fasta").read_text().splitlines()
+        assert lines == [">dnaN_n1 sample=iso_A_b_c", "ATGC"]

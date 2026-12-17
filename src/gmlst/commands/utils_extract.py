@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -12,7 +13,9 @@ import click
 from gmlst.commands.common import emit_output_text, err_console
 from gmlst.database.cache import DatabaseCache
 from gmlst.novel import NovelAlleleWriter, NovelProfileWriter
-from gmlst.novel.service import is_novel_st_candidate
+from gmlst.novel.service import is_novel_st_candidate, resolve_novel_profile_allele
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_rendered_allele(value: str) -> str:
@@ -172,8 +175,12 @@ def _extract_novel_from_json(
         raise click.UsageError("Typing JSON format is invalid: missing allele_calls")
 
     loci = list(first["allele_calls"].keys())
+    if not loci:
+        return
     allele_writer = NovelAlleleWriter(data_dir) if novel_allele else None
     profile_writer = NovelProfileWriter(data_dir, loci) if novel_profile else None
+    if allele_writer is None and profile_writer is None:
+        return
 
     for entry in payload:
         if not isinstance(entry, dict):
@@ -190,18 +197,18 @@ def _extract_novel_from_json(
                 profile_map[locus] = "-"
                 continue
             call_type = str(call_obj.get("call_type", ""))
-            allele_id = call_obj.get("allele_id")
-            if call_type == "novel":
-                seq = call_obj.get("novel_sequence")
-                if allele_writer is not None and isinstance(seq, str) and seq:
-                    assigned = allele_writer.add_novel_allele(locus, sample_id, seq)
-                    profile_map[locus] = assigned or "-"
-                else:
-                    profile_map[locus] = "-"
-            elif isinstance(allele_id, str) and allele_id:
-                profile_map[locus] = allele_id
-            else:
-                profile_map[locus] = "-"
+            raw_allele_id = call_obj.get("allele_id")
+            raw_seq = call_obj.get("novel_sequence")
+            profile_map[locus] = resolve_novel_profile_allele(
+                locus=locus,
+                sample=sample_id,
+                call_type=call_type,
+                allele_id=raw_allele_id if isinstance(raw_allele_id, str) else None,
+                novel_sequence=raw_seq if isinstance(raw_seq, str) else None,
+                allele_writer=allele_writer,
+                logger=logger,
+                record_profile=profile_writer is not None,
+            )
 
         # Legacy JSON exports lack is_complete/has_conflicting_multicopy;
         # default to complete/unconflicted so they keep being collected.
@@ -326,17 +333,19 @@ def _extract_novel_from_tsv_with_retyping(
         allele_calls: dict[str, str] = {}
         for locus in loci:
             call = result.locus_calls.get(locus)
-            if call and call.call_type == "novel" and call.novel_sequence:
-                assigned = allele_writer.add_novel_allele(
-                    locus=locus,
-                    sample=result.sample_id,
-                    sequence=call.novel_sequence,
-                )
-                allele_calls[locus] = assigned or "-"
-            elif call and call.allele_id:
-                allele_calls[locus] = call.allele_id
-            else:
+            if call is None:
                 allele_calls[locus] = "-"
+                continue
+            allele_calls[locus] = resolve_novel_profile_allele(
+                locus=locus,
+                sample=result.sample_id,
+                call_type=str(call.call_type),
+                allele_id=call.allele_id,
+                novel_sequence=call.novel_sequence,
+                allele_writer=allele_writer,
+                logger=logger,
+                record_profile=profile_writer is not None,
+            )
         if profile_writer is not None and is_novel_st_candidate(
             result.st,
             result.is_complete,
@@ -373,13 +382,33 @@ def _resolve_sample_paths(sample_ids: list[str], samples_dir: Path) -> list[Path
         ".gbk.gz",
         ".embl.gz",
     ]
+    resolved_dir = samples_dir.resolve()
     paths: list[Path] = []
     missing: list[str] = []
     for sample_id in sample_ids:
+        if (
+            not sample_id
+            or sample_id == "."
+            or "/" in sample_id
+            or "\\" in sample_id
+            or "\x00" in sample_id
+            or ".." in sample_id
+        ):
+            raise click.UsageError(
+                f"Invalid sample ID (path traversal not allowed): {sample_id!r}"
+            )
         found: Path | None = None
         for suffix in suffixes:
             candidate = samples_dir / f"{sample_id}{suffix}"
-            if candidate.exists() and candidate.is_file():
+            try:
+                resolved_candidate = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved_candidate.is_relative_to(resolved_dir):
+                raise click.UsageError(
+                    f"Sample ID resolves outside --samples-dir: {sample_id!r}"
+                )
+            if resolved_candidate.exists() and resolved_candidate.is_file():
                 found = candidate
                 break
         if found is None:

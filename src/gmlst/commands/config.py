@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +94,7 @@ def cmd_env() -> None:
     for entry in _reg.CONFIG_REGISTRY:
         val = _current_value(entry.name)
         if val:
-            console.print(f'export {entry.name}="{val}"')
+            click.echo(f"export {entry.name}={shlex.quote(val)}")
 
 
 @config_group.command("show", context_settings=HELP_SETTINGS)
@@ -197,9 +199,9 @@ def cmd_get(name: str, reveal: bool, fmt: str) -> None:
     masked = bool(val) and _is_secret(entry.name) and not reveal
     shown = _mask_secret(val) if masked else fallback
     if val:
-        console.print(shown)
+        click.echo(shown)
     else:
-        console.print(f"[dim]{shown}[/dim]")
+        console.print(shown, style="dim", markup=False, highlight=False)
 
 
 @config_group.command("set", context_settings=HELP_SETTINGS)
@@ -249,8 +251,28 @@ def cmd_set(name: str, value: str | None) -> None:
             lines.append("")
 
     lines.append(f"export {entry.name}={shlex.quote(value)}")
-    env_file.write_text("\n".join(lines) + "\n")
-    env_file.chmod(0o600)
+    content = "\n".join(lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{env_file.name}.",
+        suffix=".tmp",
+        dir=env_file.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, env_file)
+    except BaseException:
+        if fd != -1:
+            # best-effort descriptor cleanup before re-raising
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        # best-effort temp file cleanup before re-raising
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
     shown = _mask_secret(value) if _is_secret(entry.name) else value
     status_console.print(f"[green]Set [bold]{entry.name}[/bold] = '{shown}'[/green]")

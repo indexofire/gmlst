@@ -29,6 +29,7 @@ from gmlst.database.cache import DatabaseCache
 from gmlst.fasta_io import utc_now_iso, write_wrapped_sequence
 from gmlst.novel.service import (
     build_custom_scheme_metadata,
+    max_novel_st_number,
     merge_custom_scheme_update_metadata,
 )
 from gmlst.schema_versions import SCHEME_OP_V1
@@ -344,6 +345,20 @@ def _remove_from_local_catalog(cache: DatabaseCache, scheme_name: str) -> bool:
     return True
 
 
+def _max_novel_st_in_profile_file(profile_file: Path) -> int:
+    """Return the highest ``N<int>`` ST recorded in an existing profile TSV."""
+    if not profile_file.is_file():
+        return 0
+    st_ids: list[str] = []
+    with profile_file.open(encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            st = (row.get("ST") or "").strip()
+            if st:
+                st_ids.append(st)
+    return max_novel_st_number(st_ids)
+
+
 @click.command(
     "update-custom",
     context_settings=HELP_SETTINGS,
@@ -398,47 +413,47 @@ def cmd_update_custom(
         sys.exit(1)
 
     scheme_dir = cache.scheme_dir(scheme, provider="local")
-    if not scheme_dir.exists():
-        err_console.print(f"[red]Error:[/red] Custom scheme '{scheme}' not found.")
-        sys.exit(1)
 
-    # Load existing metadata
-    meta = cache.get_scheme_metadata(scheme, "local")
-    if not meta:
-        err_console.print(
-            f"[red]Error:[/red] Scheme metadata not found for '{scheme}'."
-        )
-        sys.exit(1)
-    loci = meta.get("loci", [])
-
-    # Read new novel data
-    reader = NovelDataReader(data_dir)
-    novel_alleles, novel_profiles = reader.read_all()
-
-    if not novel_alleles and not novel_profiles:
-        _exit_no_novel_data(show_expected_hint=False)
-
-    # Validate against scheme
-    errors = reader.validate_against_scheme(novel_alleles, novel_profiles, loci)
-    _exit_validation_errors(errors)
-
-    # Get current allele numbers for each locus
-    last_allele_nums = meta.get("last_allele_number", {})
-    current_st_num = 0
-    for st_str in meta.get("novel_profiles", []):
-        try:
-            num = int(st_str.replace("N", ""))
-            current_st_num = max(current_st_num, num)
-        except ValueError:
-            # non-numeric ST suffix (e.g. "N-old") — skip
-            pass
-
-    status_console.print(f"Updating [cyan]{scheme}[/cyan]...")
-
-    # Renumber new alleles and append to .tfa files under local catalog lock
+    # Read metadata, renumber, and append under the local catalog lock so
+    # concurrent updates cannot race on allele or ST counters.
     allele_mapping: dict[tuple[str, str], str] = {}
 
     with _locked_local_catalog(cache):
+        if not scheme_dir.exists():
+            err_console.print(f"[red]Error:[/red] Custom scheme '{scheme}' not found.")
+            sys.exit(1)
+
+        meta = cache.get_scheme_metadata(scheme, "local")
+        if not meta:
+            err_console.print(
+                f"[red]Error:[/red] Scheme metadata not found for '{scheme}'."
+            )
+            sys.exit(1)
+        loci = meta.get("loci", [])
+
+        # Read new novel data
+        reader = NovelDataReader(data_dir)
+        novel_alleles, novel_profiles = reader.read_all()
+
+        if not novel_alleles and not novel_profiles:
+            _exit_no_novel_data(show_expected_hint=False)
+
+        # Validate against scheme
+        errors = reader.validate_against_scheme(novel_alleles, novel_profiles, loci)
+        _exit_validation_errors(errors)
+
+        status_console.print(f"Updating [cyan]{scheme}[/cyan]...")
+
+        # Copy current allele numbers for each locus and compute max existing ST
+        last_allele_nums = dict(meta.get("last_allele_number", {}))
+        profile_file = scheme_dir / f"{scheme}.txt"
+        existing_max_st = max(
+            max_novel_st_number(meta.get("novel_profiles", [])),
+            _max_novel_st_in_profile_file(profile_file),
+        )
+        assigned_so_far = existing_max_st
+        batch_st_mapping: dict[tuple[str, tuple[str, ...]], str] = {}
+
         for locus in loci:
             if locus not in novel_alleles:
                 continue
@@ -457,28 +472,33 @@ def cmd_update_custom(
 
             # Append to .tfa file
             tfa_file = scheme_dir / f"{locus}.tfa"
-            with open(tfa_file, "a") as f:
+            with tfa_file.open("a", encoding="utf-8") as f:
                 for allele in novel_alleles[locus]:
                     samples_str = " ".join(allele.samples)
                     f.write(f">{locus}_{allele.allele_id} sample={samples_str}\n")
                     write_wrapped_sequence(f, allele.sequence)
 
-        # Renumber new profiles and append
-        profile_file = scheme_dir / f"{scheme}.txt"
-
-        with open(profile_file, "a") as f:
+        # Renumber new profiles and append; preserve shared STs for identical
+        # profiles within the same batch while preventing collisions.
+        with profile_file.open("a", encoding="utf-8") as f:
             for profile in novel_profiles:
-                current_st_num += 1
-                st = f"N{current_st_num}"
+                mapped_alleles = [
+                    allele_mapping.get((locus, allele), allele)
+                    for locus in loci
+                    for allele in (profile.allele_calls.get(locus, "-"),)
+                ]
+                batch_key = (profile.st, tuple(mapped_alleles))
+                if profile.st and batch_key in batch_st_mapping:
+                    st = batch_st_mapping[batch_key]
+                else:
+                    assigned_so_far = max(existing_max_st, assigned_so_far) + 1
+                    st = f"N{assigned_so_far}"
+                    if profile.st:
+                        batch_st_mapping[batch_key] = st
 
-                # Replace allele IDs using mapping
-                parts = [st]
-                for locus in loci:
-                    allele = profile.allele_calls.get(locus, "-")
-                    allele = allele_mapping.get((locus, allele), allele)
-                    parts.append(allele)
+                f.write("\t".join([st, *mapped_alleles]) + "\n")
 
-                f.write("\t".join(parts) + "\n")
+        current_st_num = max(existing_max_st, assigned_so_far)
 
         # Update metadata
         meta = merge_custom_scheme_update_metadata(

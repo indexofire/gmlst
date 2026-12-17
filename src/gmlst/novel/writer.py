@@ -9,9 +9,35 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import re
 from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
+
+_VALID_LOCUS_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SEQ_STRIP_RE = re.compile(r"[\s-]+")
+_SAMPLE_UNSAFE_RE = re.compile(r"[\r\n\t ]")
+_TSV_UNSAFE_RE = re.compile(r"[\r\n\t]")
+
+
+def _is_valid_locus(locus: str) -> bool:
+    """Return True when *locus* is a safe single-component identifier."""
+    return (
+        bool(locus)
+        and locus != "."
+        and ".." not in locus
+        and _VALID_LOCUS_RE.fullmatch(locus) is not None
+    )
+
+
+def _sanitize_sample(sample: str) -> str:
+    """Replace characters that break FASTA headers or TSV columns with ``_``."""
+    return _SAMPLE_UNSAFE_RE.sub("_", sample)
+
+
+def _sanitize_tsv_cell(value: str) -> str:
+    """Replace characters that break TSV rows or columns with ``_``."""
+    return _TSV_UNSAFE_RE.sub("_", value)
 
 
 class NovelAlleleWriter:
@@ -36,7 +62,7 @@ class NovelAlleleWriter:
         # Track seen sequences for dedup: {(locus, seq_hash): allele_id}
         self._seen_sequences: dict[tuple[str, str], str] = {}
 
-        # Track samples per allele for header: {allele_id: [samples]}
+        # Track samples per allele for header: {full_id: [samples]}
         self._allele_samples: dict[str, list[str]] = defaultdict(list)
 
         # Buffer for writing: {locus: [(allele_id, sample, sequence), ...]}
@@ -60,23 +86,29 @@ class NovelAlleleWriter:
         """
         # Locus names become filenames ({locus}_novel.fasta); reject values
         # that could escape the output directory (e.g. from untrusted JSON).
-        if not locus or "/" in locus or "\\" in locus or locus in (".", ".."):
+        if not _is_valid_locus(locus):
             return None
-        if not sequence:
+        if not sample or not sample.strip():
+            return None
+        clean_sample = _sanitize_sample(sample)
+        if not clean_sample:
             return None
 
-        # Normalize sequence
-        sequence = sequence.upper().replace("-", "").replace(" ", "")
+        # Normalize sequence before checking emptiness (e.g. "---" or "   ").
+        sequence = _SEQ_STRIP_RE.sub("", sequence.upper()) if sequence else ""
+        if not sequence:
+            return None
 
         # Check for duplicate sequence
         seq_hash = hashlib.md5(sequence.encode()).hexdigest()[:16]
         key = (locus, seq_hash)
 
         if key in self._seen_sequences:
-            # Existing allele, just add sample
+            # Existing allele, just add sample and return bare nX ID
             allele_id = self._seen_sequences[key]
-            if sample not in self._allele_samples[allele_id]:
-                self._allele_samples[allele_id].append(sample)
+            full_id = f"{locus}_{allele_id}"
+            if clean_sample not in self._allele_samples[full_id]:
+                self._allele_samples[full_id].append(clean_sample)
             return allele_id
 
         # New allele, assign number
@@ -84,9 +116,9 @@ class NovelAlleleWriter:
         allele_id = f"n{self._counters[locus]}"
         full_id = f"{locus}_{allele_id}"
 
-        self._seen_sequences[key] = full_id
-        self._allele_samples[full_id].append(sample)
-        self._buffer[locus].append((allele_id, sample, sequence))
+        self._seen_sequences[key] = allele_id
+        self._allele_samples[full_id].append(clean_sample)
+        self._buffer[locus].append((allele_id, clean_sample, sequence))
 
         return allele_id
 
@@ -96,7 +128,7 @@ class NovelAlleleWriter:
         Returns:
             Mapping of locus to written file path
         """
-        written_files = {}
+        written_files: dict[str, Path] = {}
 
         for locus, entries in self._buffer.items():
             if not entries:
@@ -104,11 +136,11 @@ class NovelAlleleWriter:
 
             filepath = self.output_dir / f"{locus}_novel.fasta"
 
-            with open(filepath, "w") as f:
+            with filepath.open("w", encoding="utf-8") as f:
                 for allele_id, _sample, sequence in entries:
                     full_id = f"{locus}_{allele_id}"
                     samples = self._allele_samples[full_id]
-                    sample_str = " ".join(samples)
+                    sample_str = " ".join(_sanitize_sample(s) for s in samples)
 
                     f.write(f">{full_id} sample={sample_str}\n")
                     # Write sequence in 60-char lines
@@ -181,13 +213,24 @@ class NovelProfileWriter:
         Returns:
             Assigned ST (e.g., "N1", "N2") or None if incomplete/invalid
         """
+        if not sample or not sample.strip():
+            return None
+        clean_sample = _sanitize_sample(sample)
+        if not clean_sample:
+            return None
+
         # Check completeness: all loci must have a value
-        profile_key = []
+        profile_key: list[str] = []
+        sanitized_calls: dict[str, str] = {}
         for locus in self.loci:
-            allele = allele_calls.get(locus, "-")
-            if allele in ("-", "", None):
+            raw_allele = allele_calls.get(locus, "-")
+            if raw_allele in ("-", "", None) or not str(raw_allele).strip():
                 # Missing locus - skip this profile
                 return None
+            allele = _sanitize_tsv_cell(str(raw_allele))
+            if allele in ("-", ""):
+                return None
+            sanitized_calls[locus] = allele
             profile_key.append(allele)
 
         profile_tuple = tuple(profile_key)
@@ -195,14 +238,14 @@ class NovelProfileWriter:
         # Check for duplicate profile
         if profile_tuple in self._seen_profiles:
             st = self._seen_profiles[profile_tuple]
-            self._buffer.append((st, sample, allele_calls))
+            self._buffer.append((st, clean_sample, sanitized_calls))
             return st
 
         # New profile, assign ST number
         self._st_counter += 1
         st = f"N{self._st_counter}"
         self._seen_profiles[profile_tuple] = st
-        self._buffer.append((st, sample, allele_calls))
+        self._buffer.append((st, clean_sample, sanitized_calls))
 
         return st
 
@@ -220,12 +263,16 @@ class NovelProfileWriter:
         file_exists = filepath.exists()
         with filepath.open("a") as f:
             if not file_exists:
-                header = "ST\tsample\t" + "\t".join(self.loci) + "\n"
-                f.write(header)
+                header_cells = [
+                    "ST",
+                    "sample",
+                    *(_sanitize_tsv_cell(locus) for locus in self.loci),
+                ]
+                f.write("\t".join(header_cells) + "\n")
             for st, sample, allele_calls in self._buffer:
-                row = [st, sample]
+                row = [_sanitize_tsv_cell(st), _sanitize_sample(sample)]
                 for locus in self.loci:
-                    row.append(allele_calls.get(locus, "-"))
+                    row.append(_sanitize_tsv_cell(allele_calls.get(locus, "-")))
                 f.write("\t".join(row) + "\n")
 
         self._buffer.clear()

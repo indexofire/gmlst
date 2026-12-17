@@ -11,7 +11,7 @@ def test_novel_allele_fasta_roundtrip_preserves_multiple_samples(
 ) -> None:
     writer = NovelAlleleWriter(tmp_path)
     assert writer.add_novel_allele("dnaN", "isoA", "ATGCATGC") == "n1"
-    assert writer.add_novel_allele("dnaN", "isoB", "ATGCATGC") == "dnaN_n1"
+    assert writer.add_novel_allele("dnaN", "isoB", "ATGCATGC") == "n1"
     writer.write()
 
     alleles_by_locus, profiles = NovelDataReader(tmp_path).read_all()
