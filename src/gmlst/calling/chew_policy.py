@@ -62,6 +62,7 @@ def classify_chew_style_calls(
     cds_genes: Sequence[Any] | None = None,
     sample_path: Path | None = None,
     enforce_cds_gate: bool = True,
+    verified_cds_loci: set[str] | None = None,
     inferred_hashes_out: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Classify every locus call into a chewBBACA-style category code."""
@@ -82,6 +83,7 @@ def classify_chew_style_calls(
             cds_index=cds_index,
             sample_contigs=sample_contigs,
             enforce_cds_gate=enforce_cds_gate,
+            verified_cds_loci=verified_cds_loci,
             inferred_hashes_out=inferred_hashes_out,
         )
     return classified
@@ -119,6 +121,7 @@ def _classify_locus(
     cds_index: CdsIntervalIndex | None,
     sample_contigs: LazySampleContigs | None,
     enforce_cds_gate: bool,
+    verified_cds_loci: set[str] | None,
     inferred_hashes_out: dict[str, str] | None,
 ) -> str:
     if call.multiple_hits:
@@ -132,6 +135,8 @@ def _classify_locus(
         and (
             not enforce_cds_gate
             or cds_dna_hashes is None
+            or (verified_cds_loci is not None and locus in verified_cds_loci)
+            or (cds_index is not None and cds_index.has_exact_span(call))
             or _passes_cds_gate(
                 locus=locus,
                 call=call,

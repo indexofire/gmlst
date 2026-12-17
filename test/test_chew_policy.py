@@ -616,3 +616,74 @@ def test_chew_inferred_assigner_no_cds_gate_extracts_contig_slice(
         assigned.append(res.chew_style_calls[locus])
 
     assert assigned == ["INF-2", "2", "INF-3"]
+
+
+def test_chew_cds_gate_fast_paths_skip_disk_allele_rescan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from gmlst.calling import chew_metadata
+
+    loc_span = "LOC_SPAN"
+    loc_ver = "LOC_VER"
+    f1 = _write_locus(tmp_path, loc_span)
+    f2 = _write_locus(tmp_path, loc_ver)
+    # Prime length stats cache first so only LazyAlleleHashMap would scan disk.
+    chew_metadata.load_chew_metadata({loc_span: f1, loc_ver: f2})
+
+    def fail_lookup(*_args, **_kwargs):
+        raise AssertionError("disk allele lookup should be bypassed by CDS fast path")
+
+    monkeypatch.setattr(chew_metadata, "lookup_allele_sequence", fail_lookup)
+
+    calls = {
+        loc_span: LocusCall(
+            locus=loc_span,
+            allele_id="1",
+            call_type="exact",
+            confidence=1.0,
+            best_match=AlleleMatch(
+                locus=loc_span,
+                allele_id="1",
+                identity=100.0,
+                coverage=1.0,
+                strand="+",
+                query_contig="ctg1",
+                query_start=10,
+                query_end=19,
+                allele_length=9,
+                allele_start=0,
+                allele_end=9,
+            ),
+        ),
+        loc_ver: LocusCall(
+            locus=loc_ver,
+            allele_id="1",
+            call_type="exact",
+            confidence=1.0,
+            best_match=AlleleMatch(
+                locus=loc_ver,
+                allele_id="1",
+                identity=100.0,
+                coverage=1.0,
+                allele_length=9,
+                allele_start=0,
+                allele_end=9,
+            ),
+        ),
+    }
+    genes = [
+        SimpleNamespace(
+            contig_id="ctg1", start=11, end=19, strand="+", sequence="ATGAAATAG"
+        )
+    ]
+
+    classes = classify_chew_style_calls(
+        locus_calls=calls,
+        allele_files={loc_span: f1, loc_ver: f2},
+        cds_dna_hashes=set(),
+        cds_genes=genes,
+        verified_cds_loci={loc_ver},
+    )
+    assert classes == {loc_span: "1", loc_ver: "1"}

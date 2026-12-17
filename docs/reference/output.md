@@ -105,8 +105,8 @@ gmlst typing mlst -s saureus_1 --minscore 50 --format json *.fna -o qc.json
 | `23*` | exact, same-allele multicopy | yes (uses `23`) | `*` stripped → equal to `23` (distance `0`) |
 | `~23` | closest or novel (`default` policy) | no | `~` stripped → compared as `23` |
 | `15?` | partial coverage | no | `?` stripped → compared as `15` |
-| `1,2` | conflicting multicopy | no | kept as distinct state (`+1` vs `1` or `2`) |
-| `23,23` | same-allele multicopy (`--count-same-copy`) | yes | kept as distinct state (`+1` vs `23`) |
+| `1,2` | conflicting multicopy | no | distinct state by default (`+1` vs `1`/`2`); missing with `--multicopy-as-missing` |
+| `23,23` | same-allele multicopy (`--count-same-copy`) | yes | distinct state by default (`+1` vs `23`); missing with `--multicopy-as-missing` |
 | `INF-689` / `689` | inferred novel allele (`--call-policy chewbbaca`) | no | `INF-` stripped → `INF-689 == 689` (distance `0`); distinct novel sequences get distinct IDs (`INF-690`) |
 | `NIPH` / `NIPHEM` | multicopy under `--call-policy chewbbaca` | no | missing token (skipped under default ignore-missing MST) |
 | `-` / `LNF` / `ASM` / `ALM` / `PLOT3` / `PLOT5` / `LOTSC` | missing / QC-filtered | no | missing token (skipped under default ignore-missing MST) |

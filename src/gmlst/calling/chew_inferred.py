@@ -49,6 +49,7 @@ class CdsIntervalIndex:
 
     def __init__(self, cds_genes: Sequence[Any]) -> None:
         by_contig: dict[str, list[tuple[int, int, str, str]]] = {}
+        self._exact_spans: set[tuple[str, int, int, str]] = set()
         for gene in cds_genes:
             contig = getattr(gene, "contig_id", None)
             start = getattr(gene, "start", None)
@@ -63,8 +64,11 @@ class CdsIntervalIndex:
             end0 = int(end)
             if end0 <= start0:
                 continue
-            by_contig.setdefault(str(contig), []).append(
-                (start0, end0, str(strand), str(seq).upper())
+            contig_str = str(contig)
+            strand_str = str(strand)
+            self._exact_spans.add((contig_str, start0, end0, strand_str))
+            by_contig.setdefault(contig_str, []).append(
+                (start0, end0, strand_str, str(seq).upper())
             )
 
         self._intervals: dict[str, list[tuple[int, int, str, str]]] = {}
@@ -81,6 +85,24 @@ class CdsIntervalIndex:
                     running = item[1]
                 max_ends.append(running)
             self._prefix_max_end[contig] = max_ends
+
+    def has_exact_span(self, call: LocusCall) -> bool:
+        """Return True if *call* aligns identically to a predicted CDS span."""
+        match = call.best_match
+        if (
+            match is None
+            or not match.query_contig
+            or match.query_start is None
+            or match.query_end is None
+            or match.strand not in {"+", "-"}
+        ):
+            return False
+        return (
+            match.query_contig,
+            match.query_start,
+            match.query_end,
+            match.strand,
+        ) in self._exact_spans
 
     def find_best_match(
         self,

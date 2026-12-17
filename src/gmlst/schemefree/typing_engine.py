@@ -171,9 +171,10 @@ class SchemeFreeTyper:
             or self.gene_predictor.training_info_bytes is not None
         ):
             return
-        fasta_samples = [
-            s for s in sample_inputs if s.input_type == "fasta" and s.path.is_file()
-        ]
+        fasta_samples = sorted(
+            (s for s in sample_inputs if s.input_type == "fasta" and s.path.is_file()),
+            key=lambda s: s.sample_id,
+        )
         if not fasta_samples:
             return
         rep_path: Path | None = None
@@ -382,16 +383,16 @@ class SchemeFreeTyper:
         if on_progress is not None:
             on_progress("clustering", 1, 1)
 
-        sample_loci: dict[str, dict[str, str]] = {
+        sample_loci_seqs: dict[str, dict[str, list[str]]] = {
             sample_id: {} for sample_id in sample_ids
         }
         for gene in all_genes:
             locus_id = assignments.get(gene.key)
             if locus_id is None:
                 continue
-            existing = sample_loci[gene.sample_id].get(locus_id)
-            if existing is None or len(gene.sequence) > len(existing):
-                sample_loci[gene.sample_id][locus_id] = gene.sequence
+            sample_loci_seqs[gene.sample_id].setdefault(locus_id, []).append(
+                gene.sequence
+            )
 
         total_loci_before_filter = len(set(assignments.values()))
         min_presence = self.config.clustering.min_presence
@@ -405,7 +406,7 @@ class SchemeFreeTyper:
             n_ok = len(successful_sample_ids)
             presence_counts: dict[str, int] = {}
             for sample_id in successful_sample_ids:
-                for locus_id in sample_loci[sample_id]:
+                for locus_id in sample_loci_seqs[sample_id]:
                     presence_counts[locus_id] = presence_counts.get(locus_id, 0) + 1
             retained_loci = {
                 locus_id
@@ -413,17 +414,23 @@ class SchemeFreeTyper:
                 if (count / n_ok) >= (min_presence - 1e-12)
             }
             for sample_id in successful_sample_ids:
-                sample_loci[sample_id] = {
-                    locus_id: seq
-                    for locus_id, seq in sample_loci[sample_id].items()
+                sample_loci_seqs[sample_id] = {
+                    locus_id: seqs
+                    for locus_id, seqs in sample_loci_seqs[sample_id].items()
                     if locus_id in retained_loci
                 }
 
         if on_progress is not None and successful_sample_ids:
             on_progress("typing", 0, len(successful_sample_ids))
         results: list[SampleProfile] = []
+        multicopy_same_count = 0
+        multicopy_conflict_count = 0
         for idx, sample_id in enumerate(successful_sample_ids, start=1):
-            profile = self.type_sample(sample_loci[sample_id], sample_id)
+            profile, same_mc, conflict_mc = self._type_sample_with_copies(
+                sample_loci_seqs[sample_id], sample_id
+            )
+            multicopy_same_count += same_mc
+            multicopy_conflict_count += conflict_mc
             results.append(profile)
             if on_progress is not None and (
                 idx == len(successful_sample_ids) or idx % 10 == 0
@@ -452,6 +459,8 @@ class SchemeFreeTyper:
             "loci_total_discovered": total_loci_before_filter,
             "loci_discovered": len(final_loci),
             "min_presence_applied": min_presence if min_presence_applied else 0.0,
+            "multicopy_same_calls": multicopy_same_count,
+            "multicopy_conflicting_calls": multicopy_conflict_count,
             "scheme_loci_anchored": len(final_loci & scheme_locus_ids),
             "novel_loci": len(final_loci - scheme_locus_ids),
             "seconds_assembly": round(assembly_seconds, 6),
@@ -659,6 +668,43 @@ class SchemeFreeTyper:
         self.locus_alleles[locus_id][allele_id] = seq_hash
 
         return allele_id
+
+    def _type_sample_with_copies(
+        self,
+        loci_seqs: dict[str, list[str]],
+        sample_id: str,
+    ) -> tuple[SampleProfile, int, int]:
+        """Type one sample keeping same-copy (``*``) and conflicting (``,``) calls."""
+        profile: dict[str, str] = {}
+        same_mc = 0
+        conflict_mc = 0
+        for locus_id, seqs in loci_seqs.items():
+            if len(seqs) == 1:
+                profile[locus_id] = self.type_sequence(seqs[0], locus_id, sample_id)
+                continue
+            allele_ids = [self.type_sequence(seq, locus_id, sample_id) for seq in seqs]
+            unique_ids = sorted(set(allele_ids), key=_locus_sort_key)
+            if len(unique_ids) == 1:
+                same_mc += 1
+                profile[locus_id] = f"{unique_ids[0]}*"
+            else:
+                conflict_mc += 1
+                profile[locus_id] = ",".join(unique_ids)
+
+        self.profiles[sample_id] = {
+            "sample_id": sample_id,
+            "profile": profile,
+            "loci_count": len(profile),
+        }
+        return (
+            SampleProfile(
+                sample_id=sample_id,
+                profile=profile,
+                loci_count=len(profile),
+            ),
+            same_mc,
+            conflict_mc,
+        )
 
     def type_sample(
         self,

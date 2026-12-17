@@ -138,6 +138,12 @@ def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
     help="Count asymmetric missing-token mismatches.",
 )
 @click.option(
+    "--multicopy-as-missing/--no-multicopy-as-missing",
+    default=False,
+    show_default=True,
+    help="Treat comma-separated multicopy calls (e.g. 1,2) as missing (NIPH-like).",
+)
+@click.option(
     "--aggregate-profiles/--no-aggregate-profiles",
     default=True,
     show_default=True,
@@ -159,6 +165,7 @@ def cmd_visual_mst(
     output_path: Path | None,
     output_format: str,
     include_missing: bool,
+    multicopy_as_missing: bool,
     aggregate_profiles: bool,
     method: MstMethod,
 ) -> None:
@@ -171,6 +178,7 @@ def cmd_visual_mst(
     nodes, edges, metadata_fields = build_mst_from_tsv(
         tsv_text,
         include_missing=include_missing,
+        multicopy_as_missing=multicopy_as_missing,
         aggregate_profiles=aggregate_profiles,
         metadata_text=metadata_text,
         method=method,
@@ -268,6 +276,12 @@ def cmd_visual_mst(
     help="Count asymmetric missing-token mismatches.",
 )
 @click.option(
+    "--multicopy-as-missing/--no-multicopy-as-missing",
+    default=False,
+    show_default=True,
+    help="Treat comma-separated multicopy calls (e.g. 1,2) as missing (NIPH-like).",
+)
+@click.option(
     "--aggregate-profiles/--no-aggregate-profiles",
     default=True,
     show_default=True,
@@ -282,6 +296,7 @@ def cmd_visual_matrix(
     output_path: Path | None,
     output_format: str,
     include_missing: bool,
+    multicopy_as_missing: bool,
     aggregate_profiles: bool,
 ) -> None:
     """Generate a full pairwise allele distance matrix payload."""
@@ -293,6 +308,7 @@ def cmd_visual_matrix(
     labels, matrix, nodes, metadata_fields = build_distance_matrix_from_tsv(
         tsv_text,
         include_missing=include_missing,
+        multicopy_as_missing=multicopy_as_missing,
         aggregate_profiles=aggregate_profiles,
         metadata_text=metadata_text,
         force_large=is_force_large(ctx),
@@ -525,6 +541,12 @@ def cmd_visual_compare(
     show_default=True,
     help="Count asymmetric missing-token mismatches.",
 )
+@click.option(
+    "--multicopy-as-missing/--no-multicopy-as-missing",
+    default=False,
+    show_default=True,
+    help="Treat comma-separated multicopy calls (e.g. 1,2) as missing (NIPH-like).",
+)
 @click.pass_context
 @cli_catch_value_errors
 def cmd_visual_locus_diff(
@@ -536,6 +558,7 @@ def cmd_visual_locus_diff(
     output_path: Path | None,
     output_format: str,
     include_missing: bool,
+    multicopy_as_missing: bool,
 ) -> None:
     """Generate pairwise locus diff payload for two sample labels."""
     tsv_text = read_input_text(input_path, label="input")
@@ -548,6 +571,7 @@ def cmd_visual_locus_diff(
         left_label=left_label,
         right_label=right_label,
         include_missing=include_missing,
+        multicopy_as_missing=multicopy_as_missing,
         metadata_text=metadata_text,
     )
     if output_format.lower() == "json":

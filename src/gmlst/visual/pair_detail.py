@@ -102,6 +102,7 @@ def build_pair_detail_from_tsv(
     left_label: str,
     right_label: str,
     include_missing: bool = False,
+    multicopy_as_missing: bool = False,
     aggregate_profiles: bool = True,
     metadata_text: str | None = None,
     scheme_id: str = "",
@@ -123,6 +124,7 @@ def build_pair_detail_from_tsv(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
         extra_metadata_fields=extra_meta_fields,
+        multicopy_as_missing=multicopy_as_missing,
     )
     if aggregate_profiles:
         nodes, _breakdowns = _aggregate_profiles(nodes)

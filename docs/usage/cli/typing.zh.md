@@ -135,7 +135,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --call-policy chewbbaca --cds-coordin
 - 推断新等位基因按每个位点从 `max_known_allele_id + 1` 起做批次唯一编号：某新 CDS 序列首次出现记为 `INF-<new_id>`，同批次后续样本出现完全相同序列记为 `<new_id>`，不同新序列依次记为 `INF-<new_id + 1>`，彻底避免 MST/暴发聚类中的假碰撞。默认开启 `--chew-cds-gate`，非精确命中按坐标匹配预测 CDS 并基于 `mode_len ± 20%` 判定 `ASM`/`ALM`；使用 `--no-chew-cds-gate` 可关闭 CDS 门控。
 - **多拷贝位点进入 `gmlst visual` MST 时的处理规则**：
   - `23*`（默认策略同等位基因多拷贝）：自动去掉末尾 `*`，与单拷贝 `23` 距离为 **0**；
-  - `1,2`（冲突多拷贝）和 `23,23`（开启 `--count-same-copy`）：当作独立等位基因态比较，与单拷贝相比计 **+1** 差异；
+  - `1,2`（冲突多拷贝）和 `23,23`（开启 `--count-same-copy`）：默认当作独立等位基因态比较（与单拷贝计 **+1** 差异）；在 `gmlst visual mst` / `matrix` / `locus-diff` 中加上 `--multicopy-as-missing`（或 API 传 `multicopy_as_missing: true`）即可将其按 `NIPH`/缺失处理；
   - `NIPH` / `NIPHEM`（`--call-policy chewbbaca`）：视为缺失标记，默认忽略缺失（距离 **0**），可避免短读长组装折叠导致旁系同源位点产生假 +1 差异。
 - 对大型 cgMLST 方案，使用 `-b kma` 或默认 `minimap2` 时通常建议显式提高 `-t`。
 

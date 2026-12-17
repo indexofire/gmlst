@@ -55,6 +55,9 @@ def api_mst() -> tuple[Any, int]:
             validate_tsv_scale(metadata_text)
         method = _parse_text(payload, "method") or "grapetree_classic"
         include_missing = _parse_bool(payload, "include_missing", default=False)
+        multicopy_as_missing = _parse_bool(
+            payload, "multicopy_as_missing", default=False
+        )
         aggregate_profiles = _parse_bool(
             payload,
             "aggregate_profiles",
@@ -72,6 +75,7 @@ def api_mst() -> tuple[Any, int]:
         nodes, edges, metadata_fields = build_mst_from_tsv(
             tsv_text,
             include_missing=include_missing,
+            multicopy_as_missing=multicopy_as_missing,
             aggregate_profiles=aggregate_profiles,
             metadata_text=metadata_text,
             method=method,
@@ -139,6 +143,9 @@ def api_distance_matrix() -> tuple[Any, int]:
         if metadata_text:
             validate_tsv_scale(metadata_text)
         include_missing = _parse_bool(payload, "include_missing", default=False)
+        multicopy_as_missing = _parse_bool(
+            payload, "multicopy_as_missing", default=False
+        )
         aggregate_profiles = _parse_bool(
             payload,
             "aggregate_profiles",
@@ -152,6 +159,7 @@ def api_distance_matrix() -> tuple[Any, int]:
         labels, matrix, nodes, metadata_fields = build_distance_matrix_from_tsv(
             tsv_text,
             include_missing=include_missing,
+            multicopy_as_missing=multicopy_as_missing,
             aggregate_profiles=aggregate_profiles,
             metadata_text=metadata_text,
         )
@@ -203,11 +211,15 @@ def api_locus_diff() -> tuple[Any, int]:
         left_label = _parse_text(payload, "left_label")
         right_label = _parse_text(payload, "right_label")
         include_missing = _parse_bool(payload, "include_missing", default=False)
+        multicopy_as_missing = _parse_bool(
+            payload, "multicopy_as_missing", default=False
+        )
         diff = build_locus_diff_from_tsv(
             tsv_text,
             left_label=left_label,
             right_label=right_label,
             include_missing=include_missing,
+            multicopy_as_missing=multicopy_as_missing,
             metadata_text=metadata_text,
         )
     except ValueError as exc:
@@ -311,6 +323,9 @@ def api_pair_detail() -> tuple[Any, int]:
         left_label = _parse_text(payload, "left_label")
         right_label = _parse_text(payload, "right_label")
         include_missing = _parse_bool(payload, "include_missing", default=False)
+        multicopy_as_missing = _parse_bool(
+            payload, "multicopy_as_missing", default=False
+        )
         aggregate_profiles = _parse_bool(
             payload,
             "aggregate_profiles",
@@ -324,6 +339,7 @@ def api_pair_detail() -> tuple[Any, int]:
             left_label=left_label,
             right_label=right_label,
             include_missing=include_missing,
+            multicopy_as_missing=multicopy_as_missing,
             aggregate_profiles=aggregate_profiles,
             metadata_text=metadata_text,
             scheme_id=scheme_id,

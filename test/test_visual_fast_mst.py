@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -353,3 +354,89 @@ def test_fast_mst_matches_slow_path_for_v2_and_edmonds(
         (n["id"], n["label"], n["members"]) for n in nodes_slow
     ]
     assert edges_fast == edges_slow
+
+
+def test_multicopy_as_missing_matches_niph_across_slow_fast_matrix_and_cli(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from click.testing import CliRunner
+
+    from gmlst.cli import main
+    from gmlst.visual.mst import (
+        build_distance_matrix_from_tsv,
+        build_locus_diff_from_tsv,
+    )
+
+    tsv = "\n".join(
+        [
+            "FILE\tSCHEME\tST\tl1\tl2\tl3",
+            "s1\tdemo\t-\t1\t2*\t3",
+            "s2\tdemo\t-\t1,2\t2\t3",
+            "s3\tdemo\t-\t1\t2\t4",
+        ]
+    )
+
+    # Default: "1,2" vs "1" counts as +1 difference (s1 vs s2 distance = 1)
+    _, mat_default, _, _ = build_distance_matrix_from_tsv(
+        tsv, include_missing=False, aggregate_profiles=False
+    )
+    assert mat_default[0][1] == 1
+
+    # With multicopy_as_missing=True: "1,2" acts like NIPH (missing -> distance 0),
+    # while "2*" still normalizes to "2" (distance 0).
+    _, mat_mc, _, _ = build_distance_matrix_from_tsv(
+        tsv,
+        include_missing=False,
+        multicopy_as_missing=True,
+        aggregate_profiles=False,
+    )
+    assert mat_mc[0][1] == 0
+    assert mat_mc[0][2] == 1
+
+    # Slow and fast MST agree with multicopy_as_missing=True
+    nodes_s, edges_s, _ = build_mst_from_tsv(
+        tsv,
+        include_missing=False,
+        multicopy_as_missing=True,
+        aggregate_profiles=False,
+    )
+    nodes_f, edges_f, _ = build_fast_mst(
+        tsv,
+        include_missing=False,
+        multicopy_as_missing=True,
+        aggregate_profiles=False,
+    )
+    assert edges_s == edges_f
+    assert sorted(int(e["weight"]) for e in edges_s) == [0, 1]
+
+    # Locus diff reports distance 0 between s1 and s2 when multicopy_as_missing=True
+    diff = build_locus_diff_from_tsv(
+        tsv,
+        left_label="s1",
+        right_label="s2",
+        include_missing=False,
+        multicopy_as_missing=True,
+    )
+    assert diff["distance"] == 0
+
+    # CLI flag --multicopy-as-missing works end-to-end
+    tsv_path = tmp_path / "mc.tsv"
+    tsv_path.write_text(tsv)
+    res = CliRunner().invoke(
+        main,
+        [
+            "visual",
+            "mst",
+            "--input",
+            str(tsv_path),
+            "--no-aggregate-profiles",
+            "--multicopy-as-missing",
+            "--format",
+            "json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)["data"]
+    assert sorted(int(e["weight"]) for e in payload["edges"]) == [0, 1]

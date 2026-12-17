@@ -547,3 +547,72 @@ def test_paired_fastq_sample_input_passes_mate_path_to_assembler(
     assert len(results) == 1
     assert seen["r1"] == r1
     assert seen["r2"] == r2
+
+
+def test_tgmlst_detects_same_copy_and_conflicting_multicopy_loci(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from gmlst.schemefree.io_handler import profiles_to_tsv
+
+    s1 = tmp_path / "s1.fna"
+    s2 = tmp_path / "s2.fna"
+    s1.write_text(">c1\nATCG\n")
+    s2.write_text(">c1\nATCG\n")
+
+    typer = SchemeFreeTyper()
+
+    def fake_predict(_path: Path, sample_id: str):
+        if sample_id == "s1":
+            return [
+                PredictedGene("s1", "g1", "ATGAAA" * 10),
+                PredictedGene("s1", "g2", "ATGAAA" * 10),  # same copy
+            ]
+        return [
+            PredictedGene("s2", "g1", "ATGAAA" * 10),
+            PredictedGene("s2", "g2", "ATGAAG" * 10),  # conflicting copy
+        ]
+
+    monkeypatch.setattr(typer.gene_predictor, "predict", fake_predict)
+    monkeypatch.setattr(
+        typer.cluster_engine,
+        "cluster_genes",
+        lambda genes: {g.key: "locus_1" for g in genes},
+    )
+
+    results = typer.type_sample_files([s1, s2])
+    assert results[0].profile["locus_1"] == "locus_1_1*"
+    assert results[1].profile["locus_1"] == "locus_1_1,locus_1_2"
+    assert typer.last_run_stats["multicopy_same_calls"] == 1
+    assert typer.last_run_stats["multicopy_conflicting_calls"] == 1
+
+    tsv = profiles_to_tsv([r.to_dict() for r in results])
+    lines = tsv.splitlines()
+    assert lines[0] == "FILE\tSCHEME\tST\tlocus_1"
+    assert lines[1] == "s1\ttgmlst\t-\t1*"
+    assert lines[2] == "s2\ttgmlst\t-\t1,2"
+
+
+def test_shared_training_selects_representative_independent_of_input_order(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import gmlst.schemefree.typing_engine as te_mod
+    from gmlst.readers.sample import SampleInput
+
+    fa_a = tmp_path / "alpha.fna"
+    fa_b = tmp_path / "beta.fna"
+    fa_a.write_text(">c1\n" + "A" * 25_000 + "\n")
+    fa_b.write_text(">c1\n" + "C" * 25_000 + "\n")
+
+    picked: list[str] = []
+
+    def fake_train(path: Path) -> bytes:
+        picked.append(path.name)
+        return b"dummy-trn"
+
+    monkeypatch.setattr(te_mod, "train_pyrodigal_bytes", fake_train)
+
+    for order in ([fa_a, fa_b], [fa_b, fa_a]):
+        typer = SchemeFreeTyper()
+        typer._prepare_shared_training([SampleInput.from_path(p) for p in order])
+
+    assert picked == ["alpha.fna", "alpha.fna"]

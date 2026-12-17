@@ -206,9 +206,20 @@ def _resolved_allele_count(profile: tuple[str, ...]) -> int:
     return sum(0 if is_missing(value) else 1 for value in profile)
 
 
-def normalize_allele(value: str | None) -> str:
-    """Strip call decorations (~, ?, *, INF- prefix) leaving the bare allele id."""
+def normalize_allele(
+    value: str | None,
+    *,
+    multicopy_as_missing: bool = False,
+) -> str:
+    """Strip call decorations (~, ?, *, INF- prefix) leaving the bare allele id.
+
+    When *multicopy_as_missing* is True, comma-separated multi-allele calls
+    (e.g. ``1,2`` or ``23,23``) normalize to ``""`` so they behave like
+    chewBBACA ``NIPH``/``NIPHEM`` missing tokens in distance calculations.
+    """
     cleaned = (value or "").strip()
+    if multicopy_as_missing and "," in cleaned:
+        return ""
     if cleaned.startswith("~"):
         cleaned = cleaned[1:]
     if cleaned.endswith("?"):
@@ -443,6 +454,7 @@ def _parse_rows(
     *,
     metadata_by_sample: dict[str, dict[str, str]],
     extra_metadata_fields: list[str],
+    multicopy_as_missing: bool = False,
 ) -> tuple[list[MstNode], list[str], list[str]]:
     delimiter = _sniff_delimiter(tsv_text)
     reader = csv.DictReader(io.StringIO(tsv_text), delimiter=delimiter)
@@ -482,7 +494,13 @@ def _parse_rows(
         sample = (row.get(sample_key) or "").strip()
         if not sample:
             continue
-        profile = tuple(normalize_allele(row.get(locus, "")) for locus in loci)
+        profile = tuple(
+            normalize_allele(
+                row.get(locus, ""),
+                multicopy_as_missing=multicopy_as_missing,
+            )
+            for locus in loci
+        )
         metadata = {
             field: (row.get(field) or "").strip()
             for field in metadata_fields

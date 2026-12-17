@@ -59,19 +59,21 @@ class MMseqsClusterEngine:
 
         # Exact DNA pre-deduplication: identical gene sequences always belong
         # to the same cluster and collapse N-genome redundancy by 3x-15x before
-        # MMseqs2 touches disk or k-mer tables.
+        # MMseqs2 touches disk or k-mer tables. Canonical sorting makes the
+        # MMseqs2 input FASTA byte-identical regardless of CLI sample order.
         seq_to_keys: dict[str, list[str]] = {}
-        unique_genes: list[PredictedGene] = []
         for gene in genes:
             seq = gene.sequence.upper()
-            bucket = seq_to_keys.get(seq)
-            if bucket is None:
-                seq_to_keys[seq] = [gene.key]
-                unique_genes.append(gene)
-            else:
-                bucket.append(gene.key)
+            seq_to_keys.setdefault(seq, []).append(gene.key)
 
-        rep_to_members = {group[0]: group for group in seq_to_keys.values()}
+        ordered_unique: list[tuple[str, str]] = []
+        rep_to_members: dict[str, list[str]] = {}
+        for seq in sorted(seq_to_keys, key=lambda s: (-len(s), s)):
+            members = sorted(seq_to_keys[seq])
+            rep_key = members[0]
+            ordered_unique.append((rep_key, seq))
+            rep_to_members[rep_key] = members
+
         mmseqs_subcmd = (
             "easy-cluster" if self.method == "sensitive" else "easy-linclust"
         )
@@ -82,7 +84,7 @@ class MMseqsClusterEngine:
             result_prefix = temp_path / "clusters"
             tmp_dir = temp_path / "tmp"
 
-            self._write_genes_fasta(unique_genes, input_fasta)
+            self._write_unique_fasta(ordered_unique, input_fasta)
 
             cmd = [
                 self.mmseqs_bin,
@@ -130,6 +132,11 @@ class MMseqsClusterEngine:
         with path.open("w", encoding="utf-8") as handle:
             for gene in genes:
                 handle.write(f">{gene.key}\n{gene.sequence}\n")
+
+    def _write_unique_fasta(self, records: list[tuple[str, str]], path: Path) -> None:
+        with path.open("w", encoding="utf-8") as handle:
+            for key, seq in records:
+                handle.write(f">{key}\n{seq}\n")
 
     def _parse_cluster_tsv(
         self,

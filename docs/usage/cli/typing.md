@@ -223,6 +223,6 @@ JSON output is the best choice when you need structured per-locus metadata, incl
 - When conflicting multicopy loci are present, `ST` is reported as `-` so the final profile is not overcalled.
 - **How `gmlst visual` MST handles multicopy tokens**:
   - `23*` (same-allele multicopy under `--call-policy default`): trailing `*` is stripped to `23`, so it has **distance 0** against single-copy `23`.
-  - `1,2` (conflicting multicopy) and `23,23` (`--count-same-copy`): treated as distinct allele states (not missing), so `1,2` vs `1` or `23,23` vs `23` counts as **+1 difference** in MST.
+  - `1,2` (conflicting multicopy) and `23,23` (`--count-same-copy`): treated as distinct allele states by default (`+1` vs single copy); pass `--multicopy-as-missing` to `gmlst visual mst` / `matrix` / `locus-diff` (or `multicopy_as_missing: true` on `/api/*`) to treat comma-separated multicopy calls as `NIPH`-like missing tokens.
   - `NIPH` / `NIPHEM` (`--call-policy chewbbaca`): treated as missing tokens (skipped with distance 0 under default pairwise-ignore-missing MST). For outbreak MSTs where assembly collapse of paralogs may occur, `--call-policy chewbbaca` avoids artificial `+1` distances from `1,2` vs `1`.
 - A practical review pattern is a fast first pass, followed by a targeted `blastn` rerun with `--count-same-copy` for flagged samples.

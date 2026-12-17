@@ -91,6 +91,8 @@ def _register_token(
     by_raw: dict[str, int],
     by_normalised: dict[str, int],
     raw: str,
+    *,
+    multicopy_as_missing: bool = False,
 ) -> int:
     """Return the code for *raw*, adding it to the locus tables on first use.
 
@@ -101,7 +103,7 @@ def _register_token(
     if is_missing(token):
         by_raw[raw] = 0
         return 0
-    normalised = normalize_allele(token)
+    normalised = normalize_allele(token, multicopy_as_missing=multicopy_as_missing)
     # Decoration-only calls ("~", "?", ...) normalise to an empty token and
     # count as missing everywhere else in the pipeline; keep them code 0 so
     # aggregation and distances match the string-based path.
@@ -125,6 +127,8 @@ def _register_token(
 def parse_packed_table(
     tsv_text: str,
     metadata_text: str | None,
+    *,
+    multicopy_as_missing: bool = False,
 ) -> PackedTable:
     """Parse profile TSV text into integer codes without keeping strings."""
     if not tsv_text.strip():
@@ -225,6 +229,7 @@ def parse_packed_table(
                     mappings[locus],
                     normalised_maps[locus],
                     raw,
+                    multicopy_as_missing=multicopy_as_missing,
                 )
             columns[locus].append(code)
 
@@ -529,6 +534,7 @@ def build_fast_mst(
     *,
     metadata_text: str | None = None,
     include_missing: bool = False,
+    multicopy_as_missing: bool = False,
     aggregate_profiles: bool = True,
     max_nodes: int | None = None,
     method: str = "grapetree_classic",
@@ -537,7 +543,11 @@ def build_fast_mst(
     if method not in ("grapetree_classic", "grapetree_v2", "edmonds"):
         raise ValueError(f"Unsupported fast MST method: {method!r}")
 
-    table = parse_packed_table(tsv_text, metadata_text)
+    table = parse_packed_table(
+        tsv_text,
+        metadata_text,
+        multicopy_as_missing=multicopy_as_missing,
+    )
     groups = _group_profiles(table)
     group_keys = list(groups.keys())
     group_members = [groups[key] for key in group_keys]

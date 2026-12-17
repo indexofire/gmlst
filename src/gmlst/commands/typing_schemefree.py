@@ -44,6 +44,15 @@ from gmlst.schemefree import (
 from gmlst.utils import setup_logging
 
 
+def _strip_locus_prefix(locus: str, token: str) -> str:
+    prefix = f"{locus}_"
+    if token.startswith(prefix):
+        suffix = token[len(prefix) :]
+        if suffix.isdigit() or (suffix.endswith("*") and suffix[:-1].isdigit()):
+            return suffix
+    return token
+
+
 def _normalize_allele_call(locus: str, call: object) -> str:
     """Normalize one allele call to the schemefree JSON string form.
 
@@ -62,13 +71,13 @@ def _normalize_allele_call(locus: str, call: object) -> str:
     if call_str.isdigit():
         return call_str
 
-    prefix = f"{locus}_"
-    if call_str.startswith(prefix):
-        suffix = call_str[len(prefix) :]
-        if suffix.isdigit():
-            return suffix
+    if "," in call_str:
+        parts = [
+            _strip_locus_prefix(locus, part.strip()) for part in call_str.split(",")
+        ]
+        return ",".join(parts)
 
-    return call_str
+    return _strip_locus_prefix(locus, call_str)
 
 
 def _normalize_profile_dicts(

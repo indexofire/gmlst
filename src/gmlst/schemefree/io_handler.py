@@ -19,6 +19,15 @@ def _locus_sort_key(locus_id: str) -> tuple[int, str]:
     return (_trailing_int(locus_id), locus_id)
 
 
+def _strip_locus_prefix(locus: str, token: str) -> str:
+    prefix = f"{locus}_"
+    if token.startswith(prefix):
+        suffix = token[len(prefix) :]
+        if suffix.isdigit() or (suffix.endswith("*") and suffix[:-1].isdigit()):
+            return suffix
+    return token
+
+
 def _normalize_allele_call(locus: str, call: Any, *, missing: str = "0") -> str:
     if call is None:
         return missing
@@ -31,13 +40,13 @@ def _normalize_allele_call(locus: str, call: Any, *, missing: str = "0") -> str:
     if call_str.isdigit():
         return call_str
 
-    prefix = f"{locus}_"
-    if call_str.startswith(prefix):
-        suffix = call_str[len(prefix) :]
-        if suffix.isdigit():
-            return suffix
+    if "," in call_str:
+        parts = [
+            _strip_locus_prefix(locus, part.strip()) for part in call_str.split(",")
+        ]
+        return ",".join(parts)
 
-    return call_str
+    return _strip_locus_prefix(locus, call_str)
 
 
 def _normalize_profile_calls(profile: dict[str, Any]) -> dict[str, str]:

@@ -124,6 +124,22 @@ def _finalize_sample_result(
             hash_inferred_sequence(seq) for seq in chew_cds_sequences if seq
         }
 
+    chew_verified_cds_loci: set[str] | None = None
+    if ctx.normalized_policy == "chewbbaca" and exact_matches:
+        # Only non-clustered resolve_exact_cds_matches_impl produces exact
+        # matches without query_contig/sequence (already proved to be CDS hits);
+        # clustered Stage-0/1 matches carry match.sequence and check in memory.
+        chew_verified_cds_loci = {
+            locus
+            for locus, em in exact_matches.items()
+            if em.query_contig is None
+            and em.sequence is None
+            and (lc := locus_calls.get(locus)) is not None
+            and lc.call_type == "exact"
+            and not lc.multiple_hits
+            and lc.allele_id == em.allele_id
+        }
+
     chew_inferred_hashes: dict[str, str] | None = (
         {} if ctx.normalized_policy == "chewbbaca" else None
     )
@@ -140,6 +156,7 @@ def _finalize_sample_result(
                 else None
             ),
             enforce_cds_gate=ctx.chew_cds_gate,
+            verified_cds_loci=chew_verified_cds_loci,
             inferred_hashes_out=chew_inferred_hashes,
         )
         if ctx.normalized_policy == "chewbbaca"

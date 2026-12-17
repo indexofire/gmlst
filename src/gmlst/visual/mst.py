@@ -70,6 +70,7 @@ def build_mst_from_tsv(
     *,
     metadata_text: str | None = None,
     include_missing: bool = False,
+    multicopy_as_missing: bool = False,
     aggregate_profiles: bool = True,
     method: MstMethod = "grapetree_classic",
     force_large: bool = False,
@@ -120,6 +121,7 @@ def build_mst_from_tsv(
             tsv_text,
             metadata_text=metadata_text,
             include_missing=include_missing,
+            multicopy_as_missing=multicopy_as_missing,
             aggregate_profiles=aggregate_profiles,
             max_nodes=None if force_large else MAX_MST_NODES.get(method),
             method=method,
@@ -130,6 +132,7 @@ def build_mst_from_tsv(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
         extra_metadata_fields=extra_metadata_fields,
+        multicopy_as_missing=multicopy_as_missing,
     )
     meta_breakdowns = None
     if aggregate_profiles:
@@ -184,6 +187,7 @@ def build_distance_matrix_from_tsv(
     tsv_text: str,
     *,
     include_missing: bool,
+    multicopy_as_missing: bool = False,
     aggregate_profiles: bool = True,
     metadata_text: str | None = None,
     force_large: bool = False,
@@ -201,6 +205,7 @@ def build_distance_matrix_from_tsv(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
         extra_metadata_fields=extra_metadata_fields,
+        multicopy_as_missing=multicopy_as_missing,
     )
     meta_breakdowns = None
     if aggregate_profiles:
@@ -251,6 +256,7 @@ def build_locus_diff_from_tsv(
     left_label: str,
     right_label: str,
     include_missing: bool,
+    multicopy_as_missing: bool = False,
     metadata_text: str | None = None,
 ) -> dict[str, Any]:
     """Compare two samples locus by locus.
@@ -300,7 +306,13 @@ def build_locus_diff_from_tsv(
             return
         if sample in profiles:
             raise ValueError(f"Duplicate sample ID: {sample!r}")
-        profiles[sample] = tuple(normalize_allele(row.get(locus, "")) for locus in loci)
+        profiles[sample] = tuple(
+            normalize_allele(
+                row.get(locus, ""),
+                multicopy_as_missing=multicopy_as_missing,
+            )
+            for locus in loci
+        )
 
     for row in peek:
         consume(row)
