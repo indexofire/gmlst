@@ -125,7 +125,7 @@ def _prepare_prefilter_index(
     representative_aln: AlignmentResult | None,
     index_path: Path | None,
     tmp: Path,
-) -> tuple[Path, Path | None]:
+) -> tuple[Path | None, Path | None]:
     """Build a per-sample candidate index or fall back to the persistent full index."""
     if candidate_fastas:
         sample_index_dir = tmp / "idx"

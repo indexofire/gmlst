@@ -17,6 +17,7 @@ import threading
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
+from typing import overload
 
 from gmlst.fasta_io import iter_fasta_records
 from gmlst.scheme_load_cache import memoized, register_memo
@@ -102,11 +103,20 @@ class LazyAlleleSequenceMap(Mapping[tuple[str, str], str]):
         self._allele_files = allele_files
         self._iter_records_fn = iter_records_fn
 
-    def get(
+    @overload
+    def get(self, key: tuple[str, str]) -> str | None: ...
+
+    @overload
+    def get(self, key: tuple[str, str], default: str) -> str: ...
+
+    @overload
+    def get[T](self, key: tuple[str, str], default: T) -> str | T: ...
+
+    def get[T](
         self,
         key: tuple[str, str],
-        default: str | None = None,
-    ) -> str | None:
+        default: T | None = None,
+    ) -> str | T | None:
         locus, allele_id = key
         seq = lookup_allele_sequence(
             self._allele_files,
@@ -141,11 +151,20 @@ class LazyAlleleHashMap(Mapping[tuple[str, str], str]):
         self._allele_files = allele_files
         self._iter_records_fn = iter_records_fn
 
-    def get(
+    @overload
+    def get(self, key: tuple[str, str]) -> str | None: ...
+
+    @overload
+    def get(self, key: tuple[str, str], default: str) -> str: ...
+
+    @overload
+    def get[T](self, key: tuple[str, str], default: T) -> str | T: ...
+
+    def get[T](
         self,
         key: tuple[str, str],
-        default: str | None = None,
-    ) -> str | None:
+        default: T | None = None,
+    ) -> str | T | None:
         locus, allele_id = key
         seq = lookup_allele_sequence(
             self._allele_files,

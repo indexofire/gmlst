@@ -16,8 +16,12 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from gmlst.readers.fasta import FastaReader
+
+if TYPE_CHECKING:
+    from pyrodigal import TrainingInfo
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +130,7 @@ class ProdigalPredictor:
         self.prodigal_bin = prodigal_bin
         self.enable_fallback = enable_fallback
         self.timeout_sec = timeout_sec
-        self._cached_training_info: object | None = None
+        self._cached_training_info: TrainingInfo | None = None
 
     def predict(self, sample_path: Path, sample_id: str) -> list[PredictedGene]:
         """Predict genes for a sample, applying enabled fallbacks on failure.
@@ -201,9 +205,13 @@ class ProdigalPredictor:
             )
             return self._parse_predicted_genes(genes_fna, sample_id)
 
-    def _load_training_info(self) -> object | None:
+    def _load_training_info(self) -> TrainingInfo | None:
         if self._cached_training_info is not None:
             return self._cached_training_info
+        if pyrodigal is None:
+            if self.training_info_bytes is None and self.training_file is None:
+                return None
+            raise ImportError("pyrodigal is required for pyrodigal gene prediction")
         if self.training_info_bytes is not None:
             info = pyrodigal.TrainingInfo.load(io.BytesIO(self.training_info_bytes))
             self._cached_training_info = info

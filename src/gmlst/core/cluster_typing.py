@@ -300,6 +300,9 @@ def run_clustered_alignment_phase_impl(
             remaining_loci,
             "fasta",
         )
+    # Aligner.align always returns AlignmentResult; stage1_aligner is Any so
+    # pyright cannot narrow stage1_aln from AlignmentResult | None on its own.
+    assert stage1_aln is not None
 
     stage1_exact, stage2_loci = resolve_stage1_exact_matches(
         stage1_aln=stage1_aln,

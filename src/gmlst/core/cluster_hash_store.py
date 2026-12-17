@@ -17,6 +17,7 @@ import struct
 import tempfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import overload
 
 _BINARY_MAGIC_V2 = b"GMLSTCH2"
 _HEADER_V2_STRUCT = struct.Struct("<IIIQQ")
@@ -181,11 +182,20 @@ class MmapLocusHashTable(Mapping[bytes, tuple[str, ...]]):
                 return pos
         return -1
 
-    def get(
+    @overload
+    def get(self, key: bytes) -> tuple[str, ...] | None: ...
+
+    @overload
+    def get(self, key: bytes, default: tuple[str, ...]) -> tuple[str, ...]: ...
+
+    @overload
+    def get[T](self, key: bytes, default: T) -> tuple[str, ...] | T: ...
+
+    def get[T](
         self,
         key: bytes,
-        default: tuple[str, ...] | None = None,
-    ) -> tuple[str, ...] | None:
+        default: T | None = None,
+    ) -> tuple[str, ...] | T | None:
         pos = self._find_pos(key)
         if pos < 0:
             return default
@@ -248,11 +258,22 @@ class MmapClusterHashStore(Mapping[str, Mapping[bytes, tuple[str, ...]]]):
     def __del__(self) -> None:
         self.close()
 
+    @overload
+    def get(self, key: str) -> Mapping[bytes, tuple[str, ...]] | None: ...
+
+    @overload
     def get(
+        self, key: str, default: Mapping[bytes, tuple[str, ...]]
+    ) -> Mapping[bytes, tuple[str, ...]]: ...
+
+    @overload
+    def get[T](self, key: str, default: T) -> Mapping[bytes, tuple[str, ...]] | T: ...
+
+    def get[T](
         self,
         key: str,
-        default: Mapping[bytes, tuple[str, ...]] | None = None,
-    ) -> Mapping[bytes, tuple[str, ...]] | None:
+        default: T | None = None,
+    ) -> Mapping[bytes, tuple[str, ...]] | T | None:
         return self._tables.get(key, default)
 
     def __getitem__(self, key: str) -> Mapping[bytes, tuple[str, ...]]:
