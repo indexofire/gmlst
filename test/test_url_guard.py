@@ -14,12 +14,26 @@ from gmlst.database.url_guard import UrlGuardError, assert_public_url
 # ---------------------------------------------------------------------------
 
 
-def test_assert_public_url_allows_https() -> None:
+def test_assert_public_url_allows_https(monkeypatch: pytest.MonkeyPatch) -> None:
     # Should not raise. PubMLST is the canonical public BIGSdb instance.
+    monkeypatch.setattr(
+        "gmlst.database.url_guard.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("129.67.24.16", 0))
+        ],
+    )
     assert_public_url("https://rest.pubmlst.org/db")
 
 
-def test_assert_public_url_allows_http_public() -> None:
+def test_assert_public_url_allows_http_public(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "gmlst.database.url_guard.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))
+        ],
+    )
     assert_public_url("http://example.com/")
 
 

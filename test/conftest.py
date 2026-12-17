@@ -92,6 +92,24 @@ class DummySample:
         self.mate_path = mate_path
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Keep HOME, XDG data/config, and GMLST_CACHE_DIR inside a temp directory."""
+    env_root = tmp_path_factory.mktemp("gmlst_env")
+    home = env_root / "home"
+    xdg_data = home / ".local" / "share"
+    xdg_config = home / ".config"
+    cache_dir = env_root / "cache"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    monkeypatch.setenv("GMLST_CACHE_DIR", str(cache_dir))
+
+
 @pytest.fixture
 def tmp_sample(tmp_path: Path) -> Path:
     """Create a minimal FASTA sample file."""

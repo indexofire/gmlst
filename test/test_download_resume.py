@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+import socket
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import gmlst.database.download as dl
+
+
+@pytest.fixture(autouse=True)
+def _mock_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve example.com without live DNS in offline sandboxes."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        if host == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "gmlst.database.url_guard.socket.getaddrinfo", _fake_getaddrinfo
+    )
 
 
 def test_download_file_preserves_partial_for_explicit_aria2c(
