@@ -11,9 +11,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from gmlst import core as _core
 from gmlst.aligners.base import AlleleMatch
 
-from . import cds as _cds
 from . import exact_hash as _exact_hash
 
 logger = logging.getLogger(__name__)
@@ -28,9 +28,9 @@ def load_or_build_exact_hash_indexes_impl(
     return _exact_hash.load_or_build_exact_hash_indexes_impl(
         allele_files=allele_files,
         allele_sequences=allele_sequences,
-        scheme_precomputed_dir_fn=_exact_hash.scheme_precomputed_dir_impl,
-        allele_files_fingerprint_fn=_exact_hash.allele_files_fingerprint_impl,
-        build_allele_hash_index_fn=_exact_hash.build_allele_hash_index_impl,
+        scheme_precomputed_dir_fn=_core._scheme_precomputed_dir,
+        allele_files_fingerprint_fn=_core._allele_files_fingerprint,
+        build_allele_hash_index_fn=_core._build_allele_hash_index,
         logger=logger,
     )
 
@@ -52,7 +52,7 @@ def resolve_exact_cds_matches_impl(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
-        load_or_build_sample_cds_hashes_fn=load_or_build_sample_cds_hashes_impl,
+        load_or_build_sample_cds_hashes_fn=_core._load_or_build_sample_cds_hashes,
         allele_match_cls=AlleleMatch,
     )
 
@@ -70,7 +70,7 @@ def predict_cds_sequences_impl(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
-        predict_cds_genes_fn=_cds.predict_cds_genes_impl,
+        predict_cds_genes_fn=_core._predict_cds_genes,
     )
 
 
@@ -89,7 +89,7 @@ def load_or_build_sample_cds_hashes_impl(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
-        load_or_build_sample_cds_data_fn=load_or_build_sample_cds_data_impl,
+        load_or_build_sample_cds_data_fn=_core._load_or_build_sample_cds_data,
     )
 
 
@@ -108,7 +108,7 @@ def load_or_build_sample_cds_sequences_impl(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
-        load_or_build_sample_cds_data_fn=load_or_build_sample_cds_data_impl,
+        load_or_build_sample_cds_data_fn=_core._load_or_build_sample_cds_data,
     )
 
 
@@ -127,9 +127,9 @@ def load_or_build_sample_cds_data_impl(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
-        predict_cds_sequences_fn=predict_cds_sequences_impl,
-        hash_cds_fn=hash_cds_impl,
-        sample_cds_cache_config_fn=_exact_hash.sample_cds_cache_config_impl,
+        predict_cds_sequences_fn=_core._predict_cds_sequences,
+        hash_cds_fn=_core._hash_cds,
+        sample_cds_cache_config_fn=_core._sample_cds_cache_config,
         logger=logger,
     )
 

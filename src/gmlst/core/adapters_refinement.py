@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from gmlst import core as _core
 from gmlst.aligners.base import AlignmentResult
@@ -33,7 +34,7 @@ def write_merged_fasta_impl(fasta_paths: list[Path], out_path: Path) -> None:
 
 def align_targeted_loci_impl(
     *,
-    aligner,
+    aligner: Any,
     sample_source: Path | tuple[Path, Path],
     sample_id: str,
     sample_input_type: str,
@@ -155,7 +156,7 @@ def confirm_loci_with_tuned_aligner_impl(
 
 def align_evidence_fallback_loci_impl(
     *,
-    fallback_aligner,
+    fallback_aligner: Any,
     fallback_backend: str,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
@@ -194,10 +195,10 @@ def apply_post_alignment_refinements_impl(
     *,
     locus_calls: dict[str, LocusCall],
     aln: AlignmentResult,
-    aligner,
+    aligner: Any,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     mode_overrides: CgmlstModeOverrides,
     use_minimap2_hash_prefilter: bool,
     scheme_type: str,
@@ -280,14 +281,33 @@ def apply_post_alignment_refinements_impl(
     )
 
 
+def _exact_allele_id_set(call: LocusCall) -> set[str]:
+    ids = set(call.allele_ids)
+    if call.allele_id is not None:
+        ids.add(call.allele_id)
+    return ids
+
+
 def merge_fallback_calls_impl(
     base_calls: dict[str, LocusCall],
     fallback_calls: dict[str, LocusCall],
 ) -> None:
-    """Overwrite *base_calls* entries where the fallback call ranks higher."""
+    """Overwrite *base_calls* entries where the fallback call ranks higher.
+
+    Preserves multi-copy exact paralog calls when a fallback/confirmation
+    aligner reports only a subset of the same exact allele IDs.
+    """
     for locus, fallback_call in fallback_calls.items():
         base_call = base_calls.get(locus)
-        if base_call is None or _ranking._call_rank(
-            fallback_call
-        ) > _ranking._call_rank(base_call):
+        if base_call is None:
+            base_calls[locus] = fallback_call
+            continue
+        if (
+            base_call.call_type == "exact"
+            and fallback_call.call_type == "exact"
+            and base_call.multiple_hits
+            and _exact_allele_id_set(fallback_call) <= _exact_allele_id_set(base_call)
+        ):
+            continue
+        if _ranking._call_rank(fallback_call) > _ranking._call_rank(base_call):
             base_calls[locus] = fallback_call

@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from logging import Logger
 from pathlib import Path
+from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
 from gmlst.calling.allele import LocusCall
@@ -22,7 +23,7 @@ def _write_merged_fasta_impl(fasta_paths: list[Path], out_path: Path) -> None:
 
 def _align_targeted_loci_impl(
     *,
-    aligner,
+    aligner: Any,
     sample_source: Path | tuple[Path, Path],
     sample_id: str,
     sample_input_type: str,
@@ -32,14 +33,16 @@ def _align_targeted_loci_impl(
     write_merged_fasta_fn: Callable[[list[Path], Path], None],
     merge_fasta_for_fasta: bool = True,
     force_build_index: bool = False,
+    locus_fastas: list[tuple[str, Path]] | None = None,
 ) -> tuple[AlignmentResult, float]:
+    backend = str(getattr(aligner, "name", "minimap2"))
     if not loci or not targeted_fastas:
         return (
             AlignmentResult(
                 sample_id=sample_id,
                 matches=[],
                 failed_loci=[],
-                backend=aligner.name,
+                backend=backend,
                 runtime_seconds=0.0,
             ),
             0.0,
@@ -47,7 +50,7 @@ def _align_targeted_loci_impl(
 
     return align_targeted_fastas_chunked(
         aligner=aligner,
-        backend=getattr(aligner, "name", "minimap2"),
+        backend=backend,
         sample_source=sample_source,
         sample_id=sample_id,
         sample_input_type=sample_input_type,
@@ -57,6 +60,7 @@ def _align_targeted_loci_impl(
         write_merged_fasta_fn=write_merged_fasta_fn,
         merge_fasta_for_fasta=merge_fasta_for_fasta,
         force_build_index=force_build_index,
+        locus_fastas=locus_fastas,
     )
 
 

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from logging import Logger
 from pathlib import Path
+from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
 from gmlst.calling.allele import LocusCall
@@ -12,25 +15,78 @@ from gmlst.core_config import candidate_max_alleles_per_locus
 from gmlst.database.cache import DatabaseCache
 from gmlst.readers.sample import SampleInput
 
+# Only KMA -mem_mode strict confirmation extends to wgMLST (matching
+# pipeline_setup.py where kma_fastq_mem_mode already includes wgMLST).
+_KMA_MEM_CONFIRM_SCHEME_TYPES = frozenset({"cgmlst", "wgmlst"})
+_VALID_FALLBACK_BACKENDS = frozenset({"none", "blastn", "kma", "nucmer"})
+
+
+def _resolve_env_int_override(
+    env_var: str,
+    mode_value: int | None,
+    env_fn: Callable[[], int],
+) -> int:
+    """Resolve an int setting where an explicitly set valid env var wins.
+
+    Precedence: explicit valid env var (including ``"0"``) > *mode_value*
+    preset > default returned by *env_fn*.
+    """
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip():
+        try:
+            int(raw.strip())
+        except ValueError:
+            # Invoke env_fn so its standard warning is emitted, then preserve
+            # the mode preset when available.
+            fallback_default = env_fn()
+            return mode_value if mode_value is not None else fallback_default
+        return env_fn()
+    if mode_value is not None:
+        return mode_value
+    return env_fn()
+
+
+def _resolve_env_backend_override(
+    env_var: str,
+    mode_value: str | None,
+    env_fn: Callable[[], str],
+) -> str:
+    """Resolve a fallback-backend setting where an explicit valid env var wins.
+
+    Precedence: explicit valid env var (including ``"none"``) > *mode_value*
+    preset > default returned by *env_fn*.
+    """
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip():
+        if raw.strip().lower() in _VALID_FALLBACK_BACKENDS:
+            return env_fn()
+        fallback_default = env_fn()
+        return mode_value if mode_value is not None else fallback_default
+    if mode_value is not None:
+        return mode_value
+    return env_fn()
+
 
 def refine_minimap2_hash_prefilter(
     *,
     locus_calls: dict[str, LocusCall],
     aln: AlignmentResult,
-    aligner,
+    aligner: Any,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     mode_overrides: CgmlstModeOverrides,
     use_minimap2_hash_prefilter: bool,
     backend: str,
     min_identity: float,
     min_coverage: float,
     effective_min_depth: float,
-    align_targeted_loci_fn,
-    recompute_all_loci_with_additional_alignment_fn,
-    select_candidate_locus_fastas_fn,
-    minimap2_hash_refine_max_loci_fn,
+    align_targeted_loci_fn: Callable[..., tuple[AlignmentResult, float]],
+    recompute_all_loci_with_additional_alignment_fn: Callable[
+        ..., dict[str, LocusCall]
+    ],
+    select_candidate_locus_fastas_fn: Callable[[dict[str, Path], set[str]], list[Path]],
+    minimap2_hash_refine_max_loci_fn: Callable[[], int],
     logger: Logger,
     min_join_overlap: int = 10,
 ) -> dict[str, LocusCall]:
@@ -42,10 +98,10 @@ def refine_minimap2_hash_prefilter(
         unresolved_loci = [
             locus for locus, call in locus_calls.items() if call.call_type == "missing"
         ]
-        refine_limit = (
-            mode_overrides.minimap2_hash_refine_max_loci
-            if mode_overrides.minimap2_hash_refine_max_loci is not None
-            else minimap2_hash_refine_max_loci_fn()
+        refine_limit = _resolve_env_int_override(
+            "GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI",
+            mode_overrides.minimap2_hash_refine_max_loci,
+            minimap2_hash_refine_max_loci_fn,
         )
         if (
             refine_limit > 0
@@ -90,21 +146,21 @@ def refine_kma_fastq_mem_strict(
     backend: str,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     kma_fastq_mem_mode: bool,
     threads: int,
     count_same_copy: bool,
     min_identity: float,
     min_coverage: float,
     effective_min_depth: float,
-    kma_fastq_mem_confirm_max_loci_fn,
-    call_rank_fn,
-    confirm_loci_with_tuned_aligner_fn,
+    kma_fastq_mem_confirm_max_loci_fn: Callable[[], int],
+    call_rank_fn: Callable[[LocusCall], tuple[Any, ...]],
+    confirm_loci_with_tuned_aligner_fn: Callable[..., None],
     logger: Logger,
     min_join_overlap: int = 10,
 ) -> None:
     if (
-        scheme_type == "cgmlst"
+        scheme_type in _KMA_MEM_CONFIRM_SCHEME_TYPES
         and backend == "kma"
         and sample.input_type == "fastq"
         and kma_fastq_mem_mode
@@ -156,7 +212,7 @@ def refine_bsr_minimap2_confirmation(
     backend: str,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     mode_overrides: CgmlstModeOverrides,
     minimap2_representative_main_alignment: bool,
     threads: int,
@@ -164,24 +220,20 @@ def refine_bsr_minimap2_confirmation(
     min_identity: float,
     min_coverage: float,
     effective_min_depth: float,
-    minimap2_bsr_confirm_max_loci_fn,
-    low_confidence_loci_fn,
-    ultrafast_confirmation_rank_fn,
-    call_rank_fn,
-    confirm_loci_with_tuned_aligner_fn,
+    minimap2_bsr_confirm_max_loci_fn: Callable[[], int],
+    low_confidence_loci_fn: Callable[[dict[str, LocusCall]], set[str]],
+    ultrafast_confirmation_rank_fn: Callable[[LocusCall], tuple[Any, ...]],
+    call_rank_fn: Callable[[LocusCall], tuple[Any, ...]],
+    confirm_loci_with_tuned_aligner_fn: Callable[..., None],
     logger: Logger,
     min_join_overlap: int = 10,
-) -> None:
-    bsr_confirm_max_loci_env = minimap2_bsr_confirm_max_loci_fn()
-    bsr_confirm_max_loci = (
-        bsr_confirm_max_loci_env
-        if bsr_confirm_max_loci_env > 0
-        else (
-            mode_overrides.minimap2_bsr_confirm_max_loci
-            if mode_overrides.minimap2_bsr_confirm_max_loci is not None
-            else 0
-        )
+) -> set[str]:
+    bsr_confirm_max_loci = _resolve_env_int_override(
+        "GMLST_CGMLST_MINIMAP2_BSR_CONFIRM_MAX_LOCI",
+        mode_overrides.minimap2_bsr_confirm_max_loci,
+        minimap2_bsr_confirm_max_loci_fn,
     )
+    confirmed_loci: set[str] = set()
     if (
         scheme_type == "cgmlst"
         and backend == "minimap2"
@@ -232,12 +284,14 @@ def refine_bsr_minimap2_confirmation(
                 min_depth=effective_min_depth,
                 min_join_overlap=min_join_overlap,
             )
+            confirmed_loci = set(confirm_loci)
         else:
             logger.info(
                 "Skipping BSR-like minimap2 confirmation for %s: "
                 "no low-confidence loci",
                 sample.path.name,
             )
+    return confirmed_loci
 
 
 def refine_ultrafast_second_pass(
@@ -247,7 +301,7 @@ def refine_ultrafast_second_pass(
     backend: str,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     minimap2_representative_main_alignment: bool,
     ultrafast_second_pass_max_loci: int | None,
     threads: int,
@@ -255,11 +309,12 @@ def refine_ultrafast_second_pass(
     min_identity: float,
     min_coverage: float,
     effective_min_depth: float,
-    adaptive_ultrafast_second_pass_budget_fn,
-    ultrafast_second_pass_rank_fn,
-    confirm_loci_with_tuned_aligner_fn,
+    adaptive_ultrafast_second_pass_budget_fn: Callable[[dict[str, LocusCall]], int],
+    ultrafast_second_pass_rank_fn: Callable[[LocusCall], tuple[Any, ...]],
+    confirm_loci_with_tuned_aligner_fn: Callable[..., None],
     logger: Logger,
     min_join_overlap: int = 10,
+    already_confirmed_loci: set[str] | frozenset[str] | None = None,
 ) -> None:
     if (
         scheme_type == "cgmlst"
@@ -268,13 +323,19 @@ def refine_ultrafast_second_pass(
         and minimap2_representative_main_alignment
         and ultrafast_second_pass_max_loci != 0
     ):
+        excluded = already_confirmed_loci or frozenset()
+        eligible_calls = {
+            locus: call for locus, call in locus_calls.items() if locus not in excluded
+        }
         second_pass_budget = ultrafast_second_pass_max_loci
         if second_pass_budget is None:
-            second_pass_budget = adaptive_ultrafast_second_pass_budget_fn(locus_calls)
+            second_pass_budget = adaptive_ultrafast_second_pass_budget_fn(
+                eligible_calls
+            )
         second_pass_loci = sorted(
             (
                 locus
-                for locus, call in locus_calls.items()
+                for locus, call in eligible_calls.items()
                 if call.call_type in {"partial", "closest"}
             ),
             key=lambda locus: ultrafast_second_pass_rank_fn(locus_calls[locus]),
@@ -313,11 +374,11 @@ def refine_ultrafast_second_pass(
 
 def _align_blastn_clustered_reps(
     *,
-    fallback_aligner,
+    fallback_aligner: Any,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
     loci: list[str],
-    cluster_index,
+    cluster_index: Any,
     count_same_copy: bool,
 ) -> tuple[AlignmentResult, float] | None:
     """Align *loci* via BLASTN on clustered reps with exact-hash promotion."""
@@ -334,7 +395,9 @@ def _align_blastn_clustered_reps(
     reps_fasta = cluster_index.index_dir / "alleles.fasta"
     if not reps_fasta.is_file():
         return None
-    offsets = load_or_build_rep_offsets(reps_fasta)
+    offsets = load_or_build_rep_offsets(
+        reps_fasta, known_loci=getattr(cluster_index, "locus_lengths", None)
+    )
     if not offsets:
         return None
 
@@ -378,7 +441,7 @@ def refine_evidence_fallback(
     backend: str,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     mode_overrides: CgmlstModeOverrides,
     threads: int,
     count_same_copy: bool,
@@ -390,22 +453,24 @@ def refine_evidence_fallback(
     provider: str,
     allele_fastas: list[Path],
     force_reindex: bool,
-    cgmlst_evidence_fallback_backend_fn,
-    cgmlst_evidence_fallback_max_loci_fn,
-    low_confidence_loci_fn,
-    get_aligner_fn,
-    align_evidence_fallback_loci_fn,
-    merge_calls_from_alignment_fn,
+    cgmlst_evidence_fallback_backend_fn: Callable[[], str],
+    cgmlst_evidence_fallback_max_loci_fn: Callable[[], int],
+    low_confidence_loci_fn: Callable[[dict[str, LocusCall]], set[str]],
+    get_aligner_fn: Callable[..., Any],
+    align_evidence_fallback_loci_fn: Callable[
+        ..., tuple[AlignmentResult, float] | None
+    ],
+    merge_calls_from_alignment_fn: Callable[..., None],
     logger: Logger,
     min_join_overlap: int = 10,
     use_cluster_index: bool = False,
     cluster_index: object | None = None,
     cgmlst_mode: str = "fast",
 ) -> None:
-    fallback_backend = (
-        mode_overrides.evidence_fallback_backend
-        if mode_overrides.evidence_fallback_backend is not None
-        else cgmlst_evidence_fallback_backend_fn()
+    fallback_backend = _resolve_env_backend_override(
+        "GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND",
+        mode_overrides.evidence_fallback_backend,
+        cgmlst_evidence_fallback_backend_fn,
     )
     if (
         scheme_type == "cgmlst"
@@ -413,7 +478,7 @@ def refine_evidence_fallback(
         and fallback_backend != "none"
         and fallback_backend != backend
     ):
-        low_conf_loci = low_confidence_loci_fn(locus_calls)
+        low_conf_loci: set[str] | list[str] = low_confidence_loci_fn(locus_calls)
         if use_cluster_index:
             # Stage 2 already ran CIGAR minimap2 on unresolved loci;
             # only rescue genuinely missing/partial loci with BLASTN fallback.
@@ -422,10 +487,10 @@ def refine_evidence_fallback(
                 for loc in low_conf_loci
                 if locus_calls[loc].call_type in {"missing", "partial"}
             ]
-        max_loci = (
-            mode_overrides.evidence_fallback_max_loci
-            if mode_overrides.evidence_fallback_max_loci is not None
-            else cgmlst_evidence_fallback_max_loci_fn()
+        max_loci = _resolve_env_int_override(
+            "GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI",
+            mode_overrides.evidence_fallback_max_loci,
+            cgmlst_evidence_fallback_max_loci_fn,
         )
         if low_conf_loci and (max_loci <= 0 or len(low_conf_loci) <= max_loci):
             fallback_aligner = get_aligner_fn(
@@ -492,19 +557,22 @@ def refine_capped_non_exact_loci(
     *,
     locus_calls: dict[str, LocusCall],
     aln: AlignmentResult,
-    aligner,
+    aligner: Any,
     sample: SampleInput,
     sample_source: Path | tuple[Path, Path],
-    scheme,
+    scheme: Any,
     backend: str,
     min_identity: float,
     min_coverage: float,
     effective_min_depth: float,
-    align_targeted_loci_fn,
-    merge_calls_from_alignment_fn,
-    select_candidate_locus_fastas_fn,
+    align_targeted_loci_fn: Callable[..., tuple[AlignmentResult, float]],
+    merge_calls_from_alignment_fn: Callable[..., None],
+    select_candidate_locus_fastas_fn: Callable[[dict[str, Path], set[str]], list[Path]],
     logger: Logger,
     min_join_overlap: int = 10,
+    confirm_loci_with_tuned_aligner_fn: Callable[..., None] | None = None,
+    threads: int | None = None,
+    count_same_copy: bool | None = None,
 ) -> None:
     """Re-align non-exact loci with FULL alleles when candidate cap is enabled."""
     candidate_max = candidate_max_alleles_per_locus()
@@ -514,10 +582,54 @@ def refine_capped_non_exact_loci(
     non_exact_loci = sorted(
         locus
         for locus, call in locus_calls.items()
-        if call.call_type in ("closest", "partial")
+        if call.call_type in ("closest", "partial", "novel")
     )
     if not non_exact_loci:
         return
+
+    if not getattr(aligner, "fasta_emit_cigar", True):
+        effective_threads = (
+            threads if threads is not None else int(getattr(aligner, "threads", 1))
+        )
+        effective_count_same_copy = (
+            count_same_copy
+            if count_same_copy is not None
+            else bool(getattr(aligner, "count_same_copy", False))
+        )
+        if confirm_loci_with_tuned_aligner_fn is not None:
+            confirm_loci_with_tuned_aligner_fn(
+                base_calls=locus_calls,
+                backend="minimap2",
+                aligner_kwargs={
+                    "threads": effective_threads,
+                    "count_same_copy": effective_count_same_copy,
+                    "fasta_emit_cigar": True,
+                    "fasta_speed_profile": "fast",
+                },
+                sample=sample,
+                sample_source=sample_source,
+                candidate_loci=non_exact_loci,
+                allele_files=scheme.allele_files,
+                temp_prefix="gmlst_stage2_",
+                log_template=(
+                    "Stage 2 refinement (full alleles, CIGAR) completed in %.3fs "
+                    "for %s (%d non-exact loci)"
+                ),
+                min_identity=min_identity,
+                min_coverage=min_coverage,
+                min_depth=effective_min_depth,
+                min_join_overlap=min_join_overlap,
+            )
+            return
+        from gmlst.aligners import get_aligner
+
+        aligner = get_aligner(
+            "minimap2",
+            threads=effective_threads,
+            count_same_copy=effective_count_same_copy,
+            fasta_emit_cigar=True,
+            fasta_speed_profile="fast",
+        )
 
     refine_fastas = select_candidate_locus_fastas_fn(
         scheme.allele_files,

@@ -51,22 +51,25 @@ def prefilter_assembly_candidates(
     if stride <= 0:
         raise ValueError("stride must be positive")
 
-    kmer_index: dict[int, set[tuple[str, str]]] = defaultdict(set)
-    for (locus, allele_id), sequence in allele_sequences.items():
+    kmer_index: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    for key, sequence in allele_sequences.items():
         unique_kmers = set(
             _iter_canonical_kmer_codes(sequence.upper(), k, stride=stride)
         )
         if not unique_kmers:
             continue
         for kmer in unique_kmers:
-            kmer_index[kmer].add((locus, allele_id))
+            kmer_index[kmer].append(key)
 
     per_locus_scores: dict[str, dict[str, float]] = defaultdict(dict)
 
     for sequence in assembly_sequences:
         seen_per_contig: set[int] = set()
         kmer_index_get = kmer_index.get
-        for kmer in _iter_canonical_kmer_codes(sequence.upper(), k, stride=stride):
+        # Query assembly at stride=1 while allele indexing uses *stride* so
+        # exact alleles at shifted offsets or on the reverse complement never
+        # fall into a disjoint modulo phase.
+        for kmer in _iter_canonical_kmer_codes(sequence.upper(), k, stride=1):
             if kmer in seen_per_contig:
                 continue
             seen_per_contig.add(kmer)
@@ -92,14 +95,14 @@ def prefilter_assembly_candidates(
 def _iter_canonical_kmer_codes(seq: str, k: int, stride: int = 1) -> Iterable[int]:
     if len(seq) < k:
         return
-    seq_bytes = seq.encode("ascii")
+    seq_bytes = seq.encode("ascii", errors="replace")
     mask = (1 << (2 * k)) - 1
     rc_shift = 2 * (k - 1)
     fwd_code = 0
     rc_code = 0
     valid = 0
 
-    for idx, base in enumerate(seq_bytes):
+    for base in seq_bytes:
         bits = _BASE_BITS.get(base)
         if bits is None:
             fwd_code = 0
@@ -110,7 +113,7 @@ def _iter_canonical_kmer_codes(seq: str, k: int, stride: int = 1) -> Iterable[in
         fwd_code = ((fwd_code << 2) | bits) & mask
         rc_code = (rc_code >> 2) | ((bits ^ 0b11) << rc_shift)
         valid += 1
-        if valid >= k and (idx - k + 1) % stride == 0:
+        if valid >= k and (valid - k) % stride == 0:
             yield fwd_code if fwd_code <= rc_code else rc_code
 
 

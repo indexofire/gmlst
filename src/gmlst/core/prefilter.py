@@ -8,8 +8,11 @@ table that shapes the fast/ultrafast/balanced pipeline profiles.
 
 from __future__ import annotations
 
+import logging
 import math
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
 from gmlst.core.types import CgmlstModeOverrides
@@ -48,7 +51,7 @@ def flatten_allele_sequences_impl(
 def representative_alleles_impl(
     allele_sequences: dict[tuple[str, str], str],
     *,
-    allele_order_key_fn,
+    allele_order_key_fn: Callable[[str], tuple[int, int | str]],
 ) -> dict[tuple[str, str], str]:
     """Keep only the lowest-ordered allele per locus from a flat map."""
     representatives: dict[tuple[str, str], str] = {}
@@ -83,7 +86,7 @@ def select_candidate_locus_fastas_impl(
 
 def minimap2_representative_prefilter_candidates_impl(
     *,
-    aligner,
+    aligner: Any,
     sample_path: Path,
     loci: list[str],
     representatives: dict[tuple[str, str], str],
@@ -121,12 +124,28 @@ def minimap2_representative_prefilter_candidates_impl(
     )
 
 
+def _fast_cgmlst_mode_overrides() -> CgmlstModeOverrides:
+    return CgmlstModeOverrides(
+        exact_hash_prefilter=True,
+        minimap2_hash_prefilter=True,
+        minimap2_hash_locus_top_n=None,
+        minimap2_hash_refine_max_loci=500,
+        minimap2_fasta_emit_cigar=True,
+        minimap2_fasta_speed_profile="default",
+        minimap2_representative_main_alignment=False,
+        minimap2_bsr_confirm_max_loci=None,
+        minimap2_ultrafast_second_pass_max_loci=None,
+        evidence_fallback_backend="blastn",
+        evidence_fallback_max_loci=500,
+    )
+
+
 def cgmlst_mode_overrides_impl(
     *,
     cgmlst_mode: str,
     scheme_type: str,
     backend: str,
-    logger,
+    logger: logging.Logger,
 ) -> CgmlstModeOverrides:
     """Build the pipeline overrides table for a cgMLST mode.
 
@@ -151,19 +170,7 @@ def cgmlst_mode_overrides_impl(
 
     mode = cgmlst_mode.strip().lower()
     if mode == "fast":
-        return CgmlstModeOverrides(
-            exact_hash_prefilter=True,
-            minimap2_hash_prefilter=True,
-            minimap2_hash_locus_top_n=None,
-            minimap2_hash_refine_max_loci=500,
-            minimap2_fasta_emit_cigar=True,
-            minimap2_fasta_speed_profile="default",
-            minimap2_representative_main_alignment=False,
-            minimap2_bsr_confirm_max_loci=None,
-            minimap2_ultrafast_second_pass_max_loci=None,
-            evidence_fallback_backend="blastn",
-            evidence_fallback_max_loci=500,
-        )
+        return _fast_cgmlst_mode_overrides()
     if mode == "ultrafast":
         return CgmlstModeOverrides(
             exact_hash_prefilter=True,
@@ -194,16 +201,4 @@ def cgmlst_mode_overrides_impl(
         )
 
     logger.warning("Unknown cgMLST mode %r; using 'fast'", cgmlst_mode)
-    return CgmlstModeOverrides(
-        exact_hash_prefilter=True,
-        minimap2_hash_prefilter=True,
-        minimap2_hash_locus_top_n=None,
-        minimap2_hash_refine_max_loci=500,
-        minimap2_fasta_emit_cigar=True,
-        minimap2_fasta_speed_profile="default",
-        minimap2_representative_main_alignment=False,
-        minimap2_bsr_confirm_max_loci=None,
-        minimap2_ultrafast_second_pass_max_loci=None,
-        evidence_fallback_backend="blastn",
-        evidence_fallback_max_loci=500,
-    )
+    return _fast_cgmlst_mode_overrides()

@@ -1381,7 +1381,12 @@ def test_load_or_build_sample_cds_hashes_reuses_cache(
         cds_closed_ends=False,
     )
 
-    assert first == second
+    expected_hashes = [
+        core._hash_cds("ATGAAATTT"),
+        core._hash_cds("ATGGGGTAA"),
+    ]
+    assert first == expected_hashes
+    assert second == expected_hashes
     cache_dir = tmp_path / "_sample_cds_hashes"
     assert any(cache_dir.glob("*.json"))
 

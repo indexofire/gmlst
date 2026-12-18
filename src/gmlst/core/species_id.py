@@ -24,9 +24,7 @@ from gmlst.kmer_prefilter import _iter_canonical_kmer_codes
 
 FINGERPRINT_K = 21
 FINGERPRINT_SAMPLE_RATE = 7
-FINGERPRINTS_FILENAME = "species_fingerprints.json"
 FINGERPRINTS_GZ_FILENAME = "species_fingerprints.json.gz"
-MAX_HASHES_PER_SPECIES = 5000
 BUNDLED_FINGERPRINTS_PATH = (
     Path(__file__).parent.parent / "data" / FINGERPRINTS_GZ_FILENAME
 )
@@ -132,18 +130,35 @@ def is_unique_detection(ranked: list[tuple[str, float]]) -> bool:
     return top_score >= DETECT_MARGIN_FACTOR * ranked[1][1]
 
 
+def _organism_alias_group(organism: str, preferences: list[Any]) -> set[str]:
+    """Return lowercase canonical organism plus all configured aliases."""
+    accepted = {organism.strip().lower()}
+    changed = True
+    while changed:
+        changed = False
+        for pref in preferences:
+            names = {str(pref.organism).strip().lower()} | {
+                str(alias).strip().lower() for alias in pref.aliases
+            }
+            if (names & accepted) and not names.issubset(accepted):
+                accepted |= names
+                changed = True
+    return accepted
+
+
 def schemes_for_organism(
     cache: DatabaseCache,
     organism: str,
     scheme_types: set[str],
 ) -> list[dict[str, Any]]:
-    """Return catalog rows whose organism matches *organism* exactly
+    """Return catalog rows whose organism matches *organism* or any curated alias
     (case-insensitive) and whose type is in *scheme_types*, sorted by
     locus count then scheme name. Blocked schemes are excluded."""
     from gmlst.database.cache import _load_blocked_schemes, is_scheme_blocked
     from gmlst.database.providers import AVAILABLE_PROVIDERS
+    from gmlst.database.scheme_prefs import load_scheme_preferences
 
-    target = organism.strip().lower()
+    accepted_names = _organism_alias_group(organism, load_scheme_preferences())
     types = {scheme_type.lower() for scheme_type in scheme_types}
     blocked = _load_blocked_schemes()
     rows: list[dict[str, Any]] = []
@@ -152,7 +167,7 @@ def schemes_for_organism(
         if not catalog:
             continue
         for item in catalog:
-            if str(item.get("organism", "")).strip().lower() != target:
+            if str(item.get("organism", "")).strip().lower() not in accepted_names:
                 continue
             if str(item.get("scheme_type", "")).lower() not in types:
                 continue
@@ -240,8 +255,8 @@ def build_fingerprints(
     Organisms in *exclude* (case-insensitive, canonical names) are skipped
     before any download, which lets callers build only missing entries.
 
-    Each organism is sketched from its smallest MLST-type scheme (falling
-    back to its smallest cgMLST scheme for cgMLST-only species); the
+    Each organism is sketched from its preferred/classic MLST scheme
+    (organisms with only cgMLST schemes are skipped); the
     source scheme is downloaded via ``cache.ensure_scheme`` when needed.
     Failures for one organism skip that organism without aborting the
     build. ``progress_cb(event, detail)`` observes the build: ``total``,

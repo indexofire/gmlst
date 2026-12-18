@@ -9,11 +9,14 @@ cgMLST exact-hash calling, chewBBACA-style policies, and scheme-free
 
 from __future__ import annotations
 
+import gzip
 import io
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -94,8 +97,18 @@ def create_pyrodigal_training_file(sample_path: Path, output_path: Path) -> Path
     training_info = finder.train(contigs[0], *contigs[1:])
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("wb") as handle:
-        training_info.dump(handle)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=output_path.parent, prefix=f"{output_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            training_info.dump(handle)
+        os.replace(tmp_name, output_path)
+    except BaseException:
+        with suppress(OSError):
+            # Temp file may already have been replaced or removed; keep original error.
+            os.unlink(tmp_name)
+        raise
     return output_path
 
 
@@ -143,7 +156,7 @@ class ProdigalPredictor:
         if self.tool == "pyrodigal":
             try:
                 return self._predict_with_pyrodigal(sample_path, sample_id)
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError) as exc:
                 if self.enable_fallback and self.mode.strip().lower() in {
                     "single",
                     "auto",
@@ -157,7 +170,7 @@ class ProdigalPredictor:
                             return self._predict_with_pyrodigal(
                                 sample_path, sample_id, "meta"
                             )
-                        except (RuntimeError, ValueError, OSError):
+                        except (RuntimeError, ValueError):
                             pass
                 if self.enable_fallback:
                     return self._predict_with_prodigal_cli(sample_path, sample_id)
@@ -168,11 +181,46 @@ class ProdigalPredictor:
                 raise
         return self._predict_with_prodigal_cli(sample_path, sample_id)
 
+    @staticmethod
+    def _is_gzip_file(path: Path) -> bool:
+        if path.suffix.lower() == ".gz":
+            return True
+        with path.open("rb") as handle:
+            return handle.read(2) == b"\x1f\x8b"
+
+    def _build_prodigal_cmd(
+        self,
+        *,
+        input_path: Path,
+        genes_fna: Path,
+        prodigal_mode: str,
+        training_file: Path | None,
+    ) -> list[str]:
+        cmd = [
+            self.prodigal_bin,
+            "-i",
+            str(input_path),
+            "-d",
+            str(genes_fna),
+            "-f",
+            "gff",
+            "-p",
+            prodigal_mode,
+            "-q",
+        ]
+        if self.closed_ends:
+            cmd.append("-c")
+        if prodigal_mode == "single" and training_file is not None:
+            cmd.extend(["-t", str(training_file)])
+        return cmd
+
     def _predict_with_prodigal_cli(
         self,
         sample_path: Path,
         sample_id: str,
     ) -> list[PredictedGene]:
+        if not sample_path.is_file():
+            raise FileNotFoundError(f"Sample FASTA not found: {sample_path}")
         if shutil.which(self.prodigal_bin) is None:
             if self.enable_fallback:
                 logger.warning(
@@ -183,26 +231,75 @@ class ProdigalPredictor:
                 return self._fallback_predict(sample_path, sample_id)
             raise ImportError("prodigal is required for schemefree gene prediction")
 
+        training_arg: Path | None = None
+        if self.training_file is not None:
+            if self.training_file.is_file():
+                training_arg = self.training_file
+            elif self.enable_fallback:
+                logger.warning(
+                    "Prodigal training file %s not found; running without -t.",
+                    self.training_file,
+                )
+            else:
+                raise FileNotFoundError(
+                    f"Prodigal training file not found: {self.training_file}"
+                )
+
+        normalized_mode = self.mode.strip().lower()
+        prodigal_mode = "single" if normalized_mode == "auto" else normalized_mode
+
         with tempfile.TemporaryDirectory(prefix="gmlst_prodigal_") as temp_dir:
-            genes_fna = Path(temp_dir) / "genes.fna"
-            subprocess.run(
-                [
-                    self.prodigal_bin,
-                    "-i",
-                    str(sample_path),
-                    "-d",
-                    str(genes_fna),
-                    "-f",
-                    "gff",
-                    "-p",
-                    "single" if self.mode.strip().lower() == "auto" else self.mode,
-                    "-q",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_sec,
+            temp_root = Path(temp_dir)
+            input_path = sample_path
+            if self._is_gzip_file(sample_path):
+                input_path = temp_root / "input.fna"
+                with (
+                    gzip.open(sample_path, "rb") as src,
+                    input_path.open("wb") as dst,
+                ):
+                    shutil.copyfileobj(src, dst)
+
+            genes_fna = temp_root / "genes.fna"
+            cmd = self._build_prodigal_cmd(
+                input_path=input_path,
+                genes_fna=genes_fna,
+                prodigal_mode=prodigal_mode,
+                training_file=training_arg,
             )
+            try:
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
+            except subprocess.CalledProcessError as exc:
+                combined = f"{exc.stderr or ''}\n{exc.stdout or ''}".lower()
+                short_seq_error = "20000" in combined or "meta" in combined
+                can_retry_meta = prodigal_mode == "single" and (
+                    normalized_mode == "auto"
+                    or (
+                        self.enable_fallback
+                        and normalized_mode == "single"
+                        and short_seq_error
+                    )
+                )
+                if not can_retry_meta:
+                    raise
+                meta_cmd = self._build_prodigal_cmd(
+                    input_path=input_path,
+                    genes_fna=genes_fna,
+                    prodigal_mode="meta",
+                    training_file=None,
+                )
+                subprocess.run(
+                    meta_cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
             return self._parse_predicted_genes(genes_fna, sample_id)
 
     def _load_training_info(self) -> TrainingInfo | None:
@@ -213,12 +310,33 @@ class ProdigalPredictor:
                 return None
             raise ImportError("pyrodigal is required for pyrodigal gene prediction")
         if self.training_info_bytes is not None:
-            info = pyrodigal.TrainingInfo.load(io.BytesIO(self.training_info_bytes))
+            try:
+                info = pyrodigal.TrainingInfo.load(io.BytesIO(self.training_info_bytes))
+            except (OSError, EOFError, ValueError) as exc:
+                if self.enable_fallback:
+                    logger.warning(
+                        "Failed to load in-memory Pyrodigal training data (%s); "
+                        "falling back to untrained prediction.",
+                        exc,
+                    )
+                    return None
+                raise
             self._cached_training_info = info
             return info
         if self.training_file is not None:
-            with self.training_file.open("rb") as handle:
-                info = pyrodigal.TrainingInfo.load(handle)
+            try:
+                with self.training_file.open("rb") as handle:
+                    info = pyrodigal.TrainingInfo.load(handle)
+            except (OSError, EOFError, ValueError) as exc:
+                if self.enable_fallback:
+                    logger.warning(
+                        "Failed to load Pyrodigal training file %s (%s); "
+                        "falling back to untrained prediction.",
+                        self.training_file,
+                        exc,
+                    )
+                    return None
+                raise
             self._cached_training_info = info
             return info
         return None
@@ -303,6 +421,10 @@ class ProdigalPredictor:
             partial_begin: bool | None = None
             partial_end: bool | None = None
             if len(header_parts) >= 4:
+                if contig_id:
+                    head, sep, tail = contig_id.rpartition("_")
+                    if sep == "_" and head and tail.isdigit():
+                        contig_id = head
                 with_start = header_parts[1]
                 with_end = header_parts[2]
                 with_strand = header_parts[3]

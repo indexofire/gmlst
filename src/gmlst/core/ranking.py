@@ -22,7 +22,7 @@ def _low_confidence_loci(locus_calls: dict[str, LocusCall]) -> set[str]:
     return low_conf
 
 
-def _call_rank(call: LocusCall) -> tuple[int, int, float]:
+def _call_rank(call: LocusCall) -> tuple[int, int, float, float, float]:
     priority = {
         "exact": 5,
         "closest": 4,
@@ -30,9 +30,24 @@ def _call_rank(call: LocusCall) -> tuple[int, int, float]:
         "partial": 2,
         "missing": 1,
     }
+    match = call.best_match
+    if match is not None:
+        identity = match.identity
+        coverage = match.coverage
+    elif call.call_type == "exact":
+        identity = 100.0
+        coverage = 1.0
+    else:
+        identity = 0.0
+        coverage = 0.0
+    # Do not penalize genuine multi-copy exact paralogs so single-hit fallback
+    # aligners cannot displace them.
+    single_hit_rank = 1 if (call.call_type == "exact" or not call.multiple_hits) else 0
     return (
         priority.get(call.call_type, 0),
-        0 if call.multiple_hits else 1,
+        single_hit_rank,
+        identity,
+        coverage,
         call.confidence,
     )
 

@@ -10,18 +10,19 @@ package can wire them via adapter modules without import cycles.
 from __future__ import annotations
 
 import csv
-import threading
+import logging
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from gmlst.readers.sample import SampleInput
-from gmlst.scheme_load_cache import register_memo
+from gmlst.scheme_load_cache import _MEMO_LOCK, register_memo
 
-_CdsCacheKey = tuple[str, int, int, str, str | None, bool]
+_TrainingStatKey = tuple[str, int | None, int | None] | None
+_CdsCacheKey = tuple[str, int, int, str, _TrainingStatKey, bool]
 _CDS_GENES_CACHE: OrderedDict[_CdsCacheKey, list[Any]] = OrderedDict()
 _CDS_GENES_CACHE_MAX = 8
-_CDS_GENES_LOCK = threading.Lock()
 register_memo("cds_genes", _CDS_GENES_CACHE)
 
 
@@ -30,16 +31,16 @@ def resolve_cgmlst_cds_training_file_impl(
     allele_files: dict[str, Path],
     sample_paths: list[Path],
     mode: str,
-    configured_training_file_fn,
-    scheme_precomputed_dir_fn,
-    logger,
+    configured_training_file_fn: Callable[[], Path | None],
+    scheme_precomputed_dir_fn: Callable[[dict[str, Path]], Path],
+    logger: logging.Logger,
 ) -> Path | None:
     """Resolve the Pyrodigal training file to use for CDS prediction.
 
     Resolution order:
     1. ``GMLST_CGMLST_CDS_TRAINING_FILE`` (via *configured_training_file_fn*)
     2. ``<scheme>/pre_computed/pyrodigal_training.trn`` next to the allele
-       files, if it already exists
+       files, if it already exists and is non-empty
     3. In ``"single"`` mode only: auto-create it by training on the first
        existing sample file; other modes return ``None`` on a miss.
 
@@ -50,10 +51,27 @@ def resolve_cgmlst_cds_training_file_impl(
     if configured is not None:
         target = configured
     else:
-        target = scheme_precomputed_dir_fn(allele_files) / "pyrodigal_training.trn"
+        if not allele_files:
+            return None
+        try:
+            target = scheme_precomputed_dir_fn(allele_files) / "pyrodigal_training.trn"
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Cannot resolve precomputed directory for Pyrodigal training file: %s",
+                exc,
+            )
+            return None
 
-    if target.exists() and target.is_file():
-        return target
+    try:
+        if target.exists() and target.is_file() and target.stat().st_size > 0:
+            return target
+    except OSError as exc:
+        logger.warning(
+            "Cannot access Pyrodigal training file at %s: %s",
+            target,
+            exc,
+        )
+        return None
     if mode != "single":
         return None
 
@@ -69,7 +87,7 @@ def resolve_cgmlst_cds_training_file_impl(
 
     try:
         create_pyrodigal_training_file(sample_path, target)
-    except Exception as exc:
+    except (ImportError, ValueError, RuntimeError, OSError) as exc:
         logger.warning(
             "Failed to auto-create Pyrodigal training file at %s: %s",
             target,
@@ -99,22 +117,27 @@ def predict_cds_genes_impl(
     try:
         resolved = sample_path.resolve()
         st = resolved.stat()
-        trn = (
-            str(cds_training_file.resolve()) if cds_training_file is not None else None
-        )
+        trn_key: _TrainingStatKey = None
+        if cds_training_file is not None:
+            resolved_trn = cds_training_file.resolve()
+            try:
+                trn_st = resolved_trn.stat()
+                trn_key = (str(resolved_trn), trn_st.st_size, trn_st.st_mtime_ns)
+            except OSError:
+                trn_key = (str(resolved_trn), None, None)
         cache_key = (
             str(resolved),
             st.st_size,
             st.st_mtime_ns,
             cds_prediction_mode,
-            trn,
+            trn_key,
             cds_closed_ends,
         )
     except OSError:
         cache_key = None
 
     if cache_key is not None:
-        with _CDS_GENES_LOCK:
+        with _MEMO_LOCK:
             cached = _CDS_GENES_CACHE.get(cache_key)
             if cached is not None:
                 _CDS_GENES_CACHE.move_to_end(cache_key)
@@ -131,7 +154,7 @@ def predict_cds_genes_impl(
     )
     genes = predictor.predict(sample_path, sample_path.stem)
     if cache_key is not None:
-        with _CDS_GENES_LOCK:
+        with _MEMO_LOCK:
             _CDS_GENES_CACHE[cache_key] = list(genes)
             _CDS_GENES_CACHE.move_to_end(cache_key)
             while len(_CDS_GENES_CACHE) > _CDS_GENES_CACHE_MAX:
@@ -146,8 +169,8 @@ def write_cds_coordinates_impl(
     prediction_mode: str,
     training_file: Path | None,
     closed_ends: bool,
-    predict_cds_genes_fn,
-    logger,
+    predict_cds_genes_fn: Callable[..., list[Any]],
+    logger: logging.Logger,
 ) -> None:
     """Write a TSV of predicted CDS coordinates for all FASTA-only samples.
 
