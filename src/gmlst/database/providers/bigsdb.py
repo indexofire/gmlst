@@ -76,7 +76,6 @@ def _load_mapping_json(filename: str) -> dict[str, Any]:
 _ORGANISM_MAPPINGS: dict[str, dict[str, str]] = _load_mapping_json(
     "organism_mapping.json"
 )
-_ORGANISM_MAPPING: dict[str, str] = _load_mapping_json("pasteur_organism_mapping.json")
 
 # Exact seqdef database pins for scheme bases whose PubMLST REST org hosts
 # several species-specific databases in arbitrary list order (org-level
@@ -218,9 +217,13 @@ class BigSdbProvider:
 
     def list_schemes(self, scheme_type: str = "mlst") -> list[SchemeInfo]:
         """Return all schemes of *scheme_type* available on this BIGSdb host."""
-        orgs: list[dict[str, Any]] = _get_json(  # type: ignore[assignment]  # root endpoint returns list at runtime
-            self._base_url, headers=self._auth_headers()
-        )
+        raw_orgs = _get_json(self._base_url, headers=self._auth_headers())
+        if not isinstance(raw_orgs, list):
+            raise ValueError(
+                f"[{self._name}] Unexpected root API response from {self._base_url}: "
+                f"expected list, got {type(raw_orgs).__name__}"
+            )
+        orgs: list[dict[str, Any]] = [org for org in raw_orgs if isinstance(org, dict)]
 
         # First pass: collect all schemes with their base names (sequential —
         # order matters for stable scheme numbering).
@@ -233,12 +236,13 @@ class BigSdbProvider:
 
         for index, (org, seqdef_info) in enumerate(seqdef_urls, 1):
             _log_catalog_progress("Fetching scheme lists", index, len(seqdef_urls))
-            seqdef_url = seqdef_info["url"]
-            db_desc = seqdef_info.get("description", "")
-            org_name = org.get("name", "")
-            organism_name = _extract_organism_name(db_desc) or org.get(
-                "description", org_name
-            )
+            seqdef_url = str(seqdef_info.get("url") or "")
+            if not seqdef_url:
+                continue
+            db_desc = str(seqdef_info.get("description") or "")
+            org_name = str(org.get("name") or "")
+            org_desc = str(org.get("description") or org_name)
+            organism_name = _extract_organism_name(db_desc) or org_desc
 
             # Apply organism name mapping if available for this provider
             provider_mappings = _ORGANISM_MAPPINGS.get(self._name, {})
@@ -255,15 +259,19 @@ class BigSdbProvider:
                     if auth_headers
                     else _fetch_schemes(seqdef_url)
                 )
-            except (RuntimeError, OSError) as exc:
+            except (RuntimeError, OSError, ValueError) as exc:
                 logger.warning("Could not fetch schemes for %s: %s", seqdef_url, exc)
                 continue
 
             for scheme_entry in schemes:
-                s_url = scheme_entry.get("scheme", "")
-                s_desc = scheme_entry.get("description", "")
-                s_type = _classify_scheme_type(s_desc)
-                compute_type = _compute_scheme_type(s_desc)
+                if not isinstance(scheme_entry, dict):
+                    continue
+                s_url = str(scheme_entry.get("scheme") or "")
+                s_desc = str(scheme_entry.get("description") or "")
+                display_name = f"{organism_name} {s_desc}".strip()
+                classify_text = display_name or s_desc
+                s_type = _classify_scheme_type(classify_text)
+                compute_type = _compute_scheme_type(classify_text)
 
                 if scheme_type != "all" and s_type != scheme_type:
                     continue
@@ -272,10 +280,11 @@ class BigSdbProvider:
                     {
                         "base_name": base_name,
                         "organism_name": organism_name,
+                        "display_name": display_name,
                         "s_desc": s_desc,
                         "s_type": s_type,
                         "compute_type": compute_type,
-                        "n_loci": scheme_entry.get("locus_count", 0),
+                        "n_loci": _safe_int(scheme_entry.get("locus_count"), 0),
                         "s_url": s_url,
                         "seqdef_url": seqdef_url,
                     }
@@ -321,7 +330,7 @@ class BigSdbProvider:
             results.append(
                 SchemeInfo(
                     scheme_name=scheme_name,
-                    display_name=f"{raw['organism_name']} {raw['s_desc']}".strip(),
+                    display_name=raw["display_name"],
                     organism=raw["organism_name"],
                     scheme_type=raw["s_type"],
                     compute_type=raw["compute_type"],
@@ -341,8 +350,12 @@ class BigSdbProvider:
         try:
             detail = _get_json(scheme_url, headers=self._auth_headers())
             if isinstance(detail, dict):
-                return int(detail.get("locus_count", len(detail.get("loci", []))))
-        except (OSError, ValueError, RuntimeError) as exc:
+                raw_count = detail.get("locus_count")
+                if raw_count is not None:
+                    return _safe_int(raw_count, 0)
+                raw_loci = detail.get("loci")
+                return len(raw_loci) if isinstance(raw_loci, list) else 0
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.warning("Failed to fetch locus count for %s: %s", scheme_url, exc)
         return 0
 
@@ -400,7 +413,8 @@ class BigSdbProvider:
                 restriction_msg,
                 self._api_key_env_var(),
             )
-        loci_urls: list[str] = scheme_detail.get("loci", [])
+        raw_loci = scheme_detail.get("loci")
+        loci_urls: list[str] = raw_loci if isinstance(raw_loci, list) else []
         if not loci_urls:
             raise ValueError(
                 f"No loci found in scheme '{scheme_url}' for '{scheme_name}'"
@@ -440,7 +454,7 @@ class BigSdbProvider:
             and len(loci_urls) <= self._LARGE_SCHEME_LOCI_THRESHOLD
         )
 
-        profiles_csv_url = scheme_detail.get("profiles_csv")
+        profiles_csv_url = str(scheme_detail.get("profiles_csv") or "").strip()
         profile_dest = dest_dir / f"{scheme_name}.txt"
         profile_tmp = dest_dir / f"{scheme_name}.txt.tmp"
         profile_future: concurrent.futures.Future[None] | None = None
@@ -455,20 +469,7 @@ class BigSdbProvider:
         if auth_headers:
             profile_kwargs["headers"] = auth_headers
 
-        if (
-            profiles_csv_url
-            and not _is_download_complete(profile_dest)
-            and parallel_profile
-        ):
-            logger.info("[%s] Downloading ST profile in parallel …", self._name)
-            profile_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            profile_future = profile_executor.submit(
-                _download_file,
-                profiles_csv_url,
-                profile_tmp,
-                **profile_kwargs,
-            )
-        elif not profiles_csv_url:
+        if not profiles_csv_url:
             logger.warning("[%s] No profiles_csv for '%s'", self._name, scheme_name)
 
         # Download allele FASTAs
@@ -480,42 +481,56 @@ class BigSdbProvider:
         )
         url_dest_pairs: list[tuple[str, Path]] = []
         for locus_url in loci_urls:
-            locus_name = locus_url.rstrip("/").split("/")[-1]
+            clean_locus_url = locus_url.rstrip("/")
+            locus_name = clean_locus_url.split("/")[-1]
             dest_file = dest_dir / f"{locus_name}.tfa"
             if _is_download_complete(dest_file):
                 logger.debug("Skipping %s (already exists)", locus_name)
                 continue
-            url_dest_pairs.append((f"{locus_url}/alleles_fasta", dest_file))
+            url_dest_pairs.append((f"{clean_locus_url}/alleles_fasta", dest_file))
 
         restriction_msg = self._extract_auth_restriction_message(scheme_detail)
         profile_promoted = False
         try:
-            if url_dest_pairs:
-                if restriction_msg:
-                    probe_url, probe_dest = url_dest_pairs[0]
-                    try:
-                        _probe_first_locus(
-                            probe_url,
-                            probe_dest,
-                            headers=auth_headers or None,
-                            min_interval=min_interval,
+            if url_dest_pairs and restriction_msg:
+                probe_url, probe_dest = url_dest_pairs[0]
+                try:
+                    _probe_first_locus(
+                        probe_url,
+                        probe_dest,
+                        headers=auth_headers or None,
+                        min_interval=min_interval,
+                    )
+                except _NonRetryableDownloadError as exc:
+                    if exc.status_code in (401, 403, 404):
+                        probe_dest.unlink(missing_ok=True)
+                        detail = (
+                            f": {exc.upstream_message}" if exc.upstream_message else ""
                         )
-                    except _NonRetryableDownloadError as exc:
-                        if exc.status_code in (401, 403, 404):
-                            probe_dest.unlink(missing_ok=True)
-                            detail = (
-                                f": {exc.upstream_message}"
-                                if exc.upstream_message
-                                else ""
-                            )
-                            raise RuntimeError(
-                                f"[{self._name}] Scheme '{scheme_name}' requires "
-                                "BIGSdb authentication and cannot be downloaded "
-                                f"anonymously: {restriction_msg} "
-                                f"(locus probe returned HTTP {exc.status_code}"
-                                f"{detail}). {self._api_key_setup_hint()}"
-                            ) from exc
-                        raise
+                        raise RuntimeError(
+                            f"[{self._name}] Scheme '{scheme_name}' requires "
+                            "BIGSdb authentication and cannot be downloaded "
+                            f"anonymously: {restriction_msg} "
+                            f"(locus probe returned HTTP {exc.status_code}"
+                            f"{detail}). {self._api_key_setup_hint()}"
+                        ) from exc
+                    raise
+
+            if (
+                profiles_csv_url
+                and not _is_download_complete(profile_dest)
+                and parallel_profile
+            ):
+                logger.info("[%s] Downloading ST profile in parallel …", self._name)
+                profile_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                profile_future = profile_executor.submit(
+                    _download_file,
+                    profiles_csv_url,
+                    profile_tmp,
+                    **profile_kwargs,
+                )
+
+            if url_dest_pairs:
                 logger.info(
                     "[%s] Downloading %d locus FASTA files "
                     "(tool=%s, connections=%d, interval=%.2fs) ...",
@@ -536,13 +551,30 @@ class BigSdbProvider:
                 if batch_size != 500:
                     batch_kwargs["batch_size"] = batch_size
                 download_required_files(url_dest_pairs, **batch_kwargs)
+
             if profile_future is not None:
-                profile_future.result()
+                try:
+                    profile_future.result()
+                except _NonRetryableDownloadError as exc:
+                    self._raise_if_profile_auth_error(exc, scheme_name)
+                    raise
+                if not profile_tmp.exists() or profile_tmp.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"[{self._name}] Empty ST profile download for '{scheme_name}'"
+                    )
                 profile_tmp.replace(profile_dest)
                 profile_promoted = True
             elif profiles_csv_url and not _is_download_complete(profile_dest):
                 logger.info("[%s] Downloading ST profile …", self._name)
-                _download_file(profiles_csv_url, profile_tmp, **profile_kwargs)
+                try:
+                    _download_file(profiles_csv_url, profile_tmp, **profile_kwargs)
+                except _NonRetryableDownloadError as exc:
+                    self._raise_if_profile_auth_error(exc, scheme_name)
+                    raise
+                if not profile_tmp.exists() or profile_tmp.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"[{self._name}] Empty ST profile download for '{scheme_name}'"
+                    )
                 profile_tmp.replace(profile_dest)
                 profile_promoted = True
             if (
@@ -583,13 +615,25 @@ class BigSdbProvider:
             },
             "profile_meta": {
                 "records": count_profile_rows(profile_dest),
-                "last_updated": str(scheme_detail.get("last_updated", "")),
-                "last_added": str(scheme_detail.get("last_added", "")),
+                "last_updated": str(scheme_detail.get("last_updated") or ""),
+                "last_added": str(scheme_detail.get("last_added") or ""),
             },
         }
         atomic_write_text(dest_dir / ".meta.json", json.dumps(meta, indent=2))
         _sweep_stale_temp_files(dest_dir)
         logger.info("[%s] Done → %s", self._name, dest_dir)
+
+    def _raise_if_profile_auth_error(
+        self, exc: _NonRetryableDownloadError, scheme_name: str
+    ) -> None:
+        if exc.status_code in (401, 403):
+            detail = f": {exc.upstream_message}" if exc.upstream_message else ""
+            raise RuntimeError(
+                f"[{self._name}] Authentication failed "
+                f"(HTTP {exc.status_code}) while downloading profiles for "
+                f"'{scheme_name}'{detail}. "
+                f"Check {self._api_key_env_var()}. {self._api_key_setup_hint()}"
+            ) from exc
 
     def update_scheme(
         self,
@@ -604,27 +648,38 @@ class BigSdbProvider:
 
         Compares each locus's remote ``records``/``last_updated`` (and the
         profile's) against the cached ``.meta.json``; only changed loci and
-        a changed ST profile are re-downloaded, via ``.tfa.tmp`` files that
-        replace the finals only after record counts verify. Metadata is
-        rewritten when anything changed or when the old meta lacks the
-        per-locus/per-profile counters.
+        a changed ST profile are re-downloaded, via temporary files that
+        replace the finals only after both locus record counts and profile
+        downloads succeed. Metadata is rewritten when anything changed or
+        when local metadata is missing per-locus/per-profile counters or
+        ``last_updated`` timestamps.
         """
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         meta_file = dest_dir / ".meta.json"
-        local_meta: dict[str, Any] = {}
-        if meta_file.exists():
-            local_meta = json.loads(meta_file.read_text())
+        local_meta = _read_local_meta(meta_file, self._name)
+
+        effective_extra: dict[str, Any] = {}
+        if local_meta.get("seqdef_url"):
+            effective_extra["seqdef_url"] = local_meta["seqdef_url"]
+        if local_meta.get("scheme_url"):
+            effective_extra["scheme_url"] = local_meta["scheme_url"]
+        if extra:
+            effective_extra.update({k: v for k, v in extra.items() if v})
 
         seqdef_url, scheme_url, scheme_detail = self._fetch_scheme_detail(
-            scheme_name, scheme_type, extra
+            scheme_name, scheme_type, effective_extra or None
         )
         loci_urls: list[str] = scheme_detail.get("loci", [])
 
-        old_locus_meta = local_meta.get("locus_meta", {})
+        raw_old_locus_meta = local_meta.get("locus_meta")
+        old_locus_meta = (
+            raw_old_locus_meta if isinstance(raw_old_locus_meta, dict) else {}
+        )
         new_locus_meta: dict[str, dict[str, str | int]] = {}
         changed_loci: list[str] = []
-        all_loci = [u.rstrip("/").split("/")[-1] for u in loci_urls]
+        locus_url_by_name: dict[str, str] = {}
+        all_loci: list[str] = []
 
         eff_tool, eff_conn, min_interval, batch_size = self._batch_politeness(
             len(loci_urls), download_tool, max_connections
@@ -633,16 +688,19 @@ class BigSdbProvider:
         restriction_msg = self._extract_auth_restriction_message(scheme_detail)
 
         for locus_url in loci_urls:
-            locus_name = locus_url.rstrip("/").split("/")[-1]
+            clean_locus_url = locus_url.rstrip("/")
+            locus_name = clean_locus_url.split("/")[-1]
+            all_loci.append(locus_name)
+            locus_url_by_name[locus_name] = clean_locus_url
             try:
                 allele_info = (
                     _get_json(
-                        f"{locus_url}/alleles",
+                        f"{clean_locus_url}/alleles",
                         headers=auth_headers,
                         min_interval=min_interval,
                     )
                     if min_interval > 0
-                    else _get_json(f"{locus_url}/alleles", headers=auth_headers)
+                    else _get_json(f"{clean_locus_url}/alleles", headers=auth_headers)
                 )
             except _NonRetryableDownloadError as exc:
                 detail = f": {exc.upstream_message}" if exc.upstream_message else ""
@@ -663,40 +721,82 @@ class BigSdbProvider:
                 raise
             if not isinstance(allele_info, dict):
                 raise ValueError(f"Unexpected locus response for '{locus_name}'")
-            records = int(allele_info.get("records", 0))
-            last_updated = str(allele_info.get("last_updated", ""))
+            records = _safe_int(allele_info.get("records"), 0)
+            last_updated = str(allele_info.get("last_updated") or "")
             new_locus_meta[locus_name] = {
                 "records": records,
                 "last_updated": last_updated,
             }
 
-            old = old_locus_meta.get(locus_name, {})
+            raw_old = old_locus_meta.get(locus_name)
+            old = raw_old if isinstance(raw_old, dict) else {}
             local_file = dest_dir / f"{locus_name}.tfa"
-            old_records = old.get("records", None)
-            old_last_updated = str(old.get("last_updated", ""))
+            old_records = old.get("records")
+            old_last_updated = str(old.get("last_updated") or "")
             if (
                 not local_file.exists()
                 or count_fasta_records(local_file) < records
-                or (old_records is not None and int(old_records) != records)
+                or (old_records is not None and _safe_int(old_records, -1) != records)
                 or (old_last_updated and old_last_updated != last_updated)
             ):
                 changed_loci.append(locus_name)
+
+        raw_local_loci = local_meta.get("loci")
+        old_loci_set = (
+            {str(loc) for loc in raw_local_loci if isinstance(loc, str)}
+            if isinstance(raw_local_loci, list)
+            else set()
+        )
+        removed_loci = sorted(old_loci_set - set(all_loci))
+
+        raw_old_profile_meta = local_meta.get("profile_meta")
+        old_profile_meta = (
+            raw_old_profile_meta if isinstance(raw_old_profile_meta, dict) else {}
+        )
+        new_profile_records = _safe_int(scheme_detail.get("records"), 0)
+        new_profile_meta: dict[str, str | int] = {
+            "records": new_profile_records,
+            "last_updated": str(scheme_detail.get("last_updated") or ""),
+            "last_added": str(scheme_detail.get("last_added") or ""),
+        }
+        profile_dest = dest_dir / f"{scheme_name}.txt"
+        local_profile_records = count_profile_rows(profile_dest)
+        old_profile_records = old_profile_meta.get("records")
+        old_profile_updated = str(old_profile_meta.get("last_updated") or "")
+        profiles_csv_url = str(scheme_detail.get("profiles_csv") or "").strip()
+        profile_changed = bool(profiles_csv_url) and (
+            not _is_download_complete(profile_dest)
+            or local_profile_records < new_profile_records
+            or (
+                old_profile_records is not None
+                and _safe_int(old_profile_records, -1) != new_profile_records
+            )
+            or (
+                bool(old_profile_updated)
+                and old_profile_updated != new_profile_meta["last_updated"]
+            )
+        )
 
         url_dest_pairs: list[tuple[str, Path]] = []
         for locus_name in changed_loci:
             tmp_file = dest_dir / f"{locus_name}.tfa.tmp"
             url_dest_pairs.append(
-                (f"{seqdef_url}/loci/{locus_name}/alleles_fasta", tmp_file)
+                (f"{locus_url_by_name[locus_name]}/alleles_fasta", tmp_file)
             )
+        tmp_profile = dest_dir / f"{scheme_name}.txt.tmp"
+        profile_staged = False
 
-        if url_dest_pairs:
-            logger.info(
-                "[%s] Updating %d/%d loci in parallel ...",
-                self._name,
-                len(url_dest_pairs),
-                len(all_loci),
-            )
-            try:
+        # Two-phase commit across BOTH loci and profile: download and verify
+        # every staged artifact before replacing any live file or pruning
+        # removed loci so a failed profile download never leaves torn state.
+        try:
+            if url_dest_pairs:
+                logger.info(
+                    "[%s] Updating %d/%d loci in parallel ...",
+                    self._name,
+                    len(url_dest_pairs),
+                    len(all_loci),
+                )
                 batch_kwargs: dict[str, Any] = {
                     "provider_name": self._name,
                     "download_tool": eff_tool,
@@ -709,9 +809,6 @@ class BigSdbProvider:
                     batch_kwargs["batch_size"] = batch_size
                 download_required_files(url_dest_pairs, **batch_kwargs)
 
-                # Two-phase commit: verify every downloaded locus before
-                # replacing any live .tfa file so a single truncated locus
-                # never leaves a torn update on disk.
                 for _, tmp_file in url_dest_pairs:
                     locus_name = tmp_file.name.removesuffix(".tfa.tmp")
                     expected = int(new_locus_meta[locus_name]["records"])
@@ -722,40 +819,8 @@ class BigSdbProvider:
                             f"{locus_name}: expected >= {expected} alleles, "
                             f"got {actual}"
                         )
-                for _, tmp_file in url_dest_pairs:
-                    final_file = tmp_file.with_suffix("")
-                    tmp_file.replace(final_file)
-            except BaseException:
-                for _, tmp_file in url_dest_pairs:
-                    tmp_file.unlink(missing_ok=True)
-                raise
 
-        old_profile_meta = local_meta.get("profile_meta", {})
-        new_profile_meta = {
-            "records": int(scheme_detail.get("records", 0)),
-            "last_updated": str(scheme_detail.get("last_updated", "")),
-            "last_added": str(scheme_detail.get("last_added", "")),
-        }
-        profile_dest = dest_dir / f"{scheme_name}.txt"
-        local_profile_records = count_profile_rows(profile_dest)
-        old_profile_records = old_profile_meta.get("records", None)
-        old_profile_updated = str(old_profile_meta.get("last_updated", ""))
-        profile_changed = (
-            not profile_dest.exists()
-            or local_profile_records < new_profile_meta["records"]
-            or (
-                old_profile_records is not None
-                and int(old_profile_records) != new_profile_meta["records"]
-            )
-            or (
-                old_profile_updated
-                and old_profile_updated != new_profile_meta["last_updated"]
-            )
-        )
-        profiles_csv_url = scheme_detail.get("profiles_csv")
-        if profile_changed and profiles_csv_url:
-            tmp_profile = dest_dir / f"{scheme_name}.txt.tmp"
-            try:
+            if profile_changed and profiles_csv_url:
                 upd_profile_kwargs: dict[str, Any] = {
                     "tool": eff_tool,
                     "max_connections": eff_conn,
@@ -763,16 +828,48 @@ class BigSdbProvider:
                 }
                 if min_interval > 0:
                     upd_profile_kwargs["min_interval"] = min_interval
-                _download_file(profiles_csv_url, tmp_profile, **upd_profile_kwargs)
-                tmp_profile.replace(profile_dest)
-            except BaseException:
-                tmp_profile.unlink(missing_ok=True)
-                raise
+                try:
+                    _download_file(profiles_csv_url, tmp_profile, **upd_profile_kwargs)
+                except _NonRetryableDownloadError as exc:
+                    self._raise_if_profile_auth_error(exc, scheme_name)
+                    raise
+                if not tmp_profile.exists() or tmp_profile.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"[{self._name}] Empty ST profile download for '{scheme_name}'"
+                    )
+                profile_staged = True
 
-        changed = bool(changed_loci or profile_changed)
-        needs_metadata_backfill = not isinstance(
-            local_meta.get("locus_meta", None), dict
-        ) or not isinstance(local_meta.get("profile_meta", None), dict)
+            for _, tmp_file in url_dest_pairs:
+                final_file = tmp_file.with_suffix("")
+                tmp_file.replace(final_file)
+            if profile_staged:
+                tmp_profile.replace(profile_dest)
+                profile_staged = False
+            for stale_locus in removed_loci:
+                try:
+                    _validate_scheme_identifier(stale_locus, "BIGSdb locus name")
+                except ValueError:
+                    continue
+                (dest_dir / f"{stale_locus}.tfa").unlink(missing_ok=True)
+        except BaseException:
+            for _, tmp_file in url_dest_pairs:
+                tmp_file.unlink(missing_ok=True)
+            tmp_profile.unlink(missing_ok=True)
+            raise
+
+        changed = bool(changed_loci or profile_changed or removed_loci)
+        missing_locus_timestamps = _has_missing_locus_timestamps(
+            old_locus_meta, new_locus_meta
+        )
+        missing_profile_timestamp = (
+            bool(new_profile_meta.get("last_updated")) and not old_profile_updated
+        )
+        needs_metadata_backfill = (
+            not isinstance(local_meta.get("locus_meta"), dict)
+            or not isinstance(local_meta.get("profile_meta"), dict)
+            or missing_locus_timestamps
+            or missing_profile_timestamp
+        )
         if changed or needs_metadata_backfill:
             now = utc_now_iso()
             updated_meta = {
@@ -781,7 +878,7 @@ class BigSdbProvider:
                 "scheme_type": scheme_type,
                 "seqdef_url": seqdef_url,
                 "scheme_url": scheme_url,
-                "downloaded_at": local_meta.get("downloaded_at", now),
+                "downloaded_at": str(local_meta.get("downloaded_at") or now),
                 "updated_at": now,
                 "loci": all_loci,
                 "locus_meta": new_locus_meta,
@@ -806,9 +903,13 @@ class BigSdbProvider:
 
         Handles suffixed scheme names (e.g., 'bcc_1' -> 'bcc').
         """
-        orgs: list[dict[str, Any]] = _get_json(  # type: ignore[assignment]  # root endpoint returns list at runtime
-            self._base_url, headers=self._auth_headers()
-        )
+        raw_orgs = _get_json(self._base_url, headers=self._auth_headers())
+        if not isinstance(raw_orgs, list):
+            raise ValueError(
+                f"[{self._name}] Unexpected root API response from {self._base_url}: "
+                f"expected list, got {type(raw_orgs).__name__}"
+            )
+        orgs: list[dict[str, Any]] = [org for org in raw_orgs if isinstance(org, dict)]
 
         # Remove suffix (_1, _2, etc.) if present
         base_scheme_name = scheme_name
@@ -823,8 +924,8 @@ class BigSdbProvider:
         candidates: list[tuple[int, str, str]] = []
 
         for org in orgs:
-            org_name = str(org.get("name", ""))
-            org_description = str(org.get("description", ""))
+            org_name = str(org.get("name") or "")
+            org_description = str(org.get("description") or "")
 
             mapped_organism = provider_mappings.get(org_name, "")
             mapped_base_name = (
@@ -833,9 +934,14 @@ class BigSdbProvider:
                 else ""
             )
 
-            for db in org.get("databases", []):
-                db_name: str = db.get("name", "")
-                href: str = db.get("href", "")
+            raw_dbs = org.get("databases")
+            if not isinstance(raw_dbs, list):
+                continue
+            for db in raw_dbs:
+                if not isinstance(db, dict):
+                    continue
+                db_name = str(db.get("name") or "")
+                href = str(db.get("href") or "")
                 if "seqdef" not in db_name:
                     continue
                 if alias_db is not None and db_name == alias_db:
@@ -865,20 +971,29 @@ class BigSdbProvider:
 
 
 def _resolve_scheme_url(
-    self, seqdef_url: str, scheme_name: str, scheme_type: str
+    provider: BigSdbProvider,
+    seqdef_url: str,
+    scheme_name: str,
+    scheme_type: str,
+    *,
+    organism_name: str = "",
 ) -> str:
     """Find the URL for the best-matching scheme within *seqdef_url*."""
-    auth_headers = self._auth_headers()
+    auth_headers = provider._auth_headers()
     schemes = (
         _fetch_schemes(seqdef_url, headers=auth_headers)
         if auth_headers
         else _fetch_schemes(seqdef_url)
     )
-    blocked = _load_blocked_schemes().get(self._name, set())
+    blocked = _load_blocked_schemes().get(provider._name, set())
     if blocked and schemes:
         schemes = [
-            entry for entry in schemes if str(entry.get("scheme", "")) not in blocked
+            entry for entry in schemes if str(entry.get("scheme") or "") not in blocked
         ]
+
+    def _classify_target(entry: dict[str, Any]) -> str:
+        desc = str(entry.get("description") or "")
+        return f"{organism_name} {desc}".strip() if organism_name else desc
 
     target_index: int | None = None
     if "_" in scheme_name:
@@ -890,28 +1005,26 @@ def _resolve_scheme_url(
         typed_schemes = [
             entry
             for entry in schemes
-            if _classify_scheme_type(entry.get("description", "").lower())
-            == scheme_type
+            if _classify_scheme_type(_classify_target(entry)) == scheme_type
         ]
         if 1 <= target_index <= len(typed_schemes):
             return str(typed_schemes[target_index - 1]["scheme"])
 
     for entry in schemes:
-        desc = entry.get("description", "").lower()
-        if _classify_scheme_type(desc) == scheme_type:
-            return entry["scheme"]
+        if _classify_scheme_type(_classify_target(entry)) == scheme_type:
+            return str(entry["scheme"])
 
     if schemes:
         logger.warning(
             "[%s] No scheme matching type '%s' for '%s', using first scheme: %s",
-            self._name,
+            provider._name,
             scheme_type,
             scheme_name,
             schemes[0].get("description", ""),
         )
-        return schemes[0]["scheme"]
+        return str(schemes[0]["scheme"])
 
-    raise ValueError(f"[{self._name}] No schemes found at {seqdef_url}/schemes")
+    raise ValueError(f"[{provider._name}] No schemes found at {seqdef_url}/schemes")
 
 
 # ---------------------------------------------------------------------------
@@ -937,19 +1050,71 @@ def _sweep_stale_temp_files(dest_dir: Path) -> None:
                 stale.unlink(missing_ok=True)
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Coerce *value* to ``int``, returning *default* on ``None``/bool/bad types."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _has_missing_locus_timestamps(
+    old_locus_meta: dict[str, Any],
+    new_locus_meta: dict[str, dict[str, str | int]],
+) -> bool:
+    for locus, entry in new_locus_meta.items():
+        if not entry.get("last_updated"):
+            continue
+        old_entry = old_locus_meta.get(locus)
+        old_updated = (
+            str(old_entry.get("last_updated") or "")
+            if isinstance(old_entry, dict)
+            else ""
+        )
+        if not old_updated:
+            return True
+    return False
+
+
+def _read_local_meta(meta_file: Path, provider_name: str) -> dict[str, Any]:
+    if not meta_file.exists():
+        return {}
+    try:
+        loaded = json.loads(meta_file.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "[%s] Failed to read metadata %s: %s", provider_name, meta_file, exc
+        )
+        return {}
+    if not isinstance(loaded, dict):
+        logger.warning(
+            "[%s] Ignoring non-object metadata in %s", provider_name, meta_file
+        )
+        return {}
+    return loaded
+
+
 def _find_seqdef_databases(org: dict[str, Any]) -> list[dict[str, Any]]:
     """Return all seqdef databases from an organism entry.
 
     Returns list of dicts with 'url', 'description' and 'name' keys.
     """
+    raw_dbs = org.get("databases")
+    if not isinstance(raw_dbs, list):
+        return []
     results = []
-    for db in org.get("databases", []):
-        if "seqdef" in db.get("name", ""):
+    for db in raw_dbs:
+        if not isinstance(db, dict):
+            continue
+        db_name = str(db.get("name") or "")
+        if "seqdef" in db_name:
             results.append(
                 {
-                    "url": db.get("href", ""),
-                    "description": db.get("description", ""),
-                    "name": db.get("name", ""),
+                    "url": str(db.get("href") or ""),
+                    "description": str(db.get("description") or ""),
+                    "name": db_name,
                 }
             )
     return results
@@ -1004,7 +1169,15 @@ def _fetch_schemes(
 ) -> list[dict[str, Any]]:
     """Return the list of scheme dicts from ``<seqdef>/schemes``."""
     data = _get_json(f"{seqdef_url}/schemes", headers=headers)
-    return data.get("schemes", [])  # type: ignore[union-attr]  # _fetch_schemes is only called on /schemes endpoints which return a dict
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Unexpected /schemes response from {seqdef_url}: "
+            f"expected object, got {type(data).__name__}"
+        )
+    raw_schemes = data.get("schemes")
+    if not isinstance(raw_schemes, list):
+        return []
+    return [entry for entry in raw_schemes if isinstance(entry, dict)]
 
 
 _NON_TYPING_KEYWORDS = [

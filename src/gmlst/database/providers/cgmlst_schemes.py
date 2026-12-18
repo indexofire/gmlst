@@ -6,11 +6,26 @@ locus counts) is snapshot here and consumed by
 build per-schema download URLs.
 """
 
+from __future__ import annotations
+
+from typing import TypedDict
+
+
+class CgmlstSchemeEntry(TypedDict):
+    """Schema metadata entry for one cgMLST.org scheme."""
+
+    name: str
+    schema_id: str
+    display: str
+    organism: str
+    loci: int
+
+
 # Hard-coded scheme list from cgMLST.org (as of 2026-07)
 # Source: https://www.cgmlst.org/ncs/1000
 # Download URL: https://www.cgmlst.org/ncs/schema/{schema_id}/alleles/
 # Note: schema_id no longer uses numeric suffixes (changed by cgMLST.org server)
-_CGMLST_SCHEMES = [
+_CGMLST_SCHEMES: list[CgmlstSchemeEntry] = [
     {
         "name": "Abaumannii",
         "schema_id": "Abaumannii",
@@ -168,8 +183,8 @@ _CGMLST_SCHEMES = [
     {
         "name": "Kpneumoniae",
         "schema_id": "Kpneumoniae_complex",
-        "display": "Klebsiella pneumoniae/variicola/quasipneumoniae cgMLST",
-        "organism": "Klebsiella pneumoniae/variicola/quasipneumoniae",
+        "display": "Klebsiella pneumoniae cgMLST",
+        "organism": "Klebsiella pneumoniae",
         "loci": 2358,
     },
     {
@@ -196,8 +211,8 @@ _CGMLST_SCHEMES = [
     {
         "name": "Mtuberculosis",
         "schema_id": "Mtuberculosis_complex",
-        "display": "Mycobacterium tuberculosis/bovis/africanum/canettii cgMLST",
-        "organism": "Mycobacterium tuberculosis/bovis/africanum/canettii",
+        "display": "Mycobacterium tuberculosis cgMLST",
+        "organism": "Mycobacterium tuberculosis",
         "loci": 2891,
     },
     {

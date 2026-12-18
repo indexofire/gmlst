@@ -11,8 +11,11 @@ used by different providers).
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -28,7 +31,7 @@ class SchemePreference:
         """Case-insensitive match against the organism or any alias."""
         needle = name.strip().lower()
         return needle == self.organism.strip().lower() or needle in {
-            alias.lower() for alias in self.aliases
+            alias.strip().lower() for alias in self.aliases
         }
 
     @property
@@ -56,20 +59,40 @@ def load_scheme_preferences(
         )
     try:
         payload = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to load scheme preferences from %s: %s", path, exc)
+        return []
+
+    if not isinstance(payload, dict):
+        logger.warning(
+            "Invalid scheme preferences format in %s: expected JSON object", path
+        )
+        return []
+
+    raw_entries = payload.get("entries", [])
+    if not isinstance(raw_entries, list):
+        logger.warning("Invalid scheme preferences entries in %s: expected list", path)
         return []
 
     preferences: list[SchemePreference] = []
-    for entry in payload.get("entries", []):
-        order = entry.get("order")
-        if not order:
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
             continue
+        order = entry.get("order")
+        if not isinstance(order, list) or not order:
+            continue
+        raw_aliases = entry.get("aliases", [])
+        aliases = (
+            frozenset(a for a in raw_aliases if isinstance(a, str))
+            if isinstance(raw_aliases, list)
+            else frozenset()
+        )
         preferences.append(
             SchemePreference(
-                organism=str(entry.get("organism", "")),
-                type=str(entry.get("type", "")).lower(),
+                organism=str(entry.get("organism") or ""),
+                type=str(entry.get("type") or "").lower(),
                 order=order,
-                aliases=frozenset(entry.get("aliases", [])),
+                aliases=aliases,
             )
         )
     return preferences

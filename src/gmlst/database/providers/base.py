@@ -52,15 +52,16 @@ class SchemeInfo:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SchemeInfo:
         """Build from a catalog-JSON scheme entry (unknown keys ignored)."""
+        raw_extra = data.get("extra")
         return cls(
-            scheme_name=str(data.get("scheme_name", "")),
-            display_name=str(data.get("display_name", "")),
-            organism=str(data.get("organism", "")),
-            scheme_type=str(data.get("scheme_type", "")),
-            compute_type=str(data.get("compute_type", "")),
-            n_loci=int(data.get("n_loci", 0) or 0),
-            provider=str(data.get("provider", "")),
-            extra=dict(data.get("extra") or {}),
+            scheme_name=str(data.get("scheme_name") or ""),
+            display_name=str(data.get("display_name") or ""),
+            organism=str(data.get("organism") or ""),
+            scheme_type=str(data.get("scheme_type") or ""),
+            compute_type=str(data.get("compute_type") or ""),
+            n_loci=int(data.get("n_loci") or 0),
+            provider=str(data.get("provider") or ""),
+            extra=dict(raw_extra) if isinstance(raw_extra, dict) else {},
         )
 
 
@@ -117,6 +118,7 @@ class Provider(Protocol):
         scheme_type: str = "mlst",
         download_tool: DownloadTool = "auto",
         max_connections: int | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> bool:
         """Update *scheme_name* in place if remote data changed.
 
@@ -211,11 +213,10 @@ def generate_scheme_base_name(organism_name: str) -> str:
         'Campylobacter jejuni/coli' -> 'campylobacter'
         'Klebsiella pneumoniae' -> 'kpneumoniae'
     """
-    if not organism_name:
-        return "unknown"
-
     # Normalize: lowercase and remove extra spaces
-    name = organism_name.lower().strip()
+    name = organism_name.lower().strip() if organism_name else ""
+    if not name:
+        return "unknown"
 
     # Handle 'spp.' or 'sp.' cases (genus only)
     if (
