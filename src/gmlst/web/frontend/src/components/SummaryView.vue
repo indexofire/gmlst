@@ -42,7 +42,11 @@ export default {
       </div>
       <div v-if="summary.outliers.length" class="summary-section summary-section-warn">
         <h3>{{ t("summary.outliersTitle") }}</h3>
-        <div v-for="o in summary.outliers" :key="o.source" class="summary-outlier-row">
+        <div
+          v-for="(o, idx) in summary.outliers"
+          :key="`${o.source}-${o.target}-${o.weight}-${idx}`"
+          class="summary-outlier-row"
+        >
           <strong>{{ o.source }} ↔ {{ o.target }}</strong>
           <span class="summary-outlier-w">{{ t("summary.weightEq", { weight: o.weight }) }}</span>
         </div>

@@ -70,7 +70,11 @@ export default {
       </div>
       <div v-if="stats.outliers.length" class="stats-card stats-card-warning">
         <h3>{{ t("stats.outlierAlerts") }}</h3>
-        <div v-for="o in stats.outliers" :key="o.source + o.target" class="stats-outlier">
+        <div
+          v-for="(o, idx) in stats.outliers"
+          :key="`${o.source}-${o.target}-${o.weight}-${idx}`"
+          class="stats-outlier"
+        >
           <span class="stats-outlier-pair">{{ o.source }} ↔ {{ o.target }}</span>
           <span class="stats-outlier-w">w={{ o.weight }}</span>
         </div>

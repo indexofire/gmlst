@@ -37,6 +37,32 @@ async function postJson(endpoint, payload, signal) {
 }
 
 /**
+ * Parse an optional non-negative integer cluster threshold.
+ * Rejects empty/blank strings, null, undefined, booleans, and non-finite or
+ * negative values so cleared inputs omit `cluster_threshold` and fall back to
+ * the backend default instead of coercing to 0.
+ *
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+export function parseClusterThreshold(value) {
+  if (value === undefined || value === null || typeof value === "boolean") {
+    return null;
+  }
+  if (typeof value === "string" && value.trim() === "") {
+    return null;
+  }
+  if (typeof value === "object") {
+    return null;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
+  return Math.floor(parsed);
+}
+
+/**
  * Build a minimum spanning tree from profile TSV.
  * @param {object} params
  * @returns {Promise<object>}
@@ -59,8 +85,9 @@ export async function fetchMst({
   if (method) {
     payload.method = method;
   }
-  if (Number.isFinite(Number(clusterThreshold)) && Number(clusterThreshold) >= 0) {
-    payload.cluster_threshold = Math.floor(Number(clusterThreshold));
+  const parsedThreshold = parseClusterThreshold(clusterThreshold);
+  if (parsedThreshold !== null) {
+    payload.cluster_threshold = parsedThreshold;
   }
   return postJson("/api/mst", payload, signal);
 }
@@ -84,12 +111,9 @@ export async function fetchDistanceMatrix({
     include_missing: includeMissing,
     aggregate_profiles: aggregateProfiles,
   };
-  if (
-    clusterThreshold !== undefined &&
-    Number.isFinite(Number(clusterThreshold)) &&
-    Number(clusterThreshold) >= 0
-  ) {
-    payload.cluster_threshold = Math.floor(Number(clusterThreshold));
+  const parsedThreshold = parseClusterThreshold(clusterThreshold);
+  if (parsedThreshold !== null) {
+    payload.cluster_threshold = parsedThreshold;
   }
   return postJson("/api/distance-matrix", payload, signal);
 }

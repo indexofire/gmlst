@@ -198,7 +198,8 @@ export default {
       return kind;
     },
     async onFastaFileChange(event) {
-      const file = event.target.files?.[0];
+      const input = event.target;
+      const file = input?.files?.[0];
       if (!file) return;
       this.fastaError = "";
       try {
@@ -207,6 +208,10 @@ export default {
         this.showFastaLoader = false;
       } catch (err) {
         this.fastaError = err.message || this.t("pair.fastaReadError");
+      } finally {
+        if (input) {
+          input.value = "";
+        }
       }
     },
     applyPastedFasta() {

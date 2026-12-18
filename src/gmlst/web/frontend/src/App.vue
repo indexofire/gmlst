@@ -92,6 +92,7 @@ import {
   fetchCompareLoci,
   fetchAvailableSchemes,
   fetchPairDetail,
+  parseClusterThreshold,
 } from "./mstApi.js";
 import { parseSessionState } from "./sessionPersistence.js";
 import { buildGraphStats } from "./mstStats.js";
@@ -491,7 +492,13 @@ export default {
         new Set(
           this.tableRows
             .map((row) => row.cluster_id)
-            .filter((clusterId) => clusterId !== undefined && clusterId !== null && clusterId !== ""),
+            .filter(
+              (clusterId) =>
+                clusterId !== undefined &&
+                clusterId !== null &&
+                clusterId !== "" &&
+                String(clusterId) !== "-1",
+            ),
         ),
       ).sort((left, right) => String(left).localeCompare(String(right), undefined, { numeric: true }));
       return clusterIds.map((clusterId) => ({
@@ -501,12 +508,18 @@ export default {
     },
     statsData() {
       const graph = this.currentRenderedGraph || this.graphSource;
+      const clusters = Array.isArray(this.graphSource?.cluster_summary)
+        ? this.graphSource.cluster_summary
+        : this.clusterSummary;
+      const metadataFields = Array.isArray(this.graphSource?.metadata_fields)
+        ? this.graphSource.metadata_fields
+        : this.metadataFields;
       return buildGraphStats(
         graph?.nodes,
         graph?.edges,
         {
-          clusterCount: this.clusterSummary.length,
-          metadataFields: this.metadataFields,
+          clusterCount: clusters.length,
+          metadataFields,
         },
       );
     },
@@ -968,6 +981,13 @@ export default {
     this._locusDiffAbort = null;
     this._pairDetailAbort = null;
     this._suppressUrlSync = false;
+    this._fitScale = null;
+    this._datasetRevision = 0;
+    this._graphInputKey = "";
+    this._graphBaseInputKey = "";
+    this._matrixInputKey = "";
+    this._matrixBaseInputKey = "";
+    this._heatmapInputKey = "";
     this.initTheme();
     this.loadAvailableSchemes();
     if (window.innerWidth <= 700) {
@@ -1177,12 +1197,18 @@ export default {
       this.debouncedRedraw();
     },
     initTheme() {
-      const saved = localStorage.getItem("gmlst-theme");
+      let saved = null;
+      try {
+        saved = localStorage.getItem("gmlst-theme");
+      } catch {
+        saved = null;
+      }
       if (saved === "light" || saved === "dark") {
         this.theme = saved;
         document.documentElement.setAttribute("data-theme", saved);
       } else {
         this.theme = "auto";
+        document.documentElement.removeAttribute("data-theme");
       }
     },
     toggleMultiSelect(nodeId) {
@@ -1300,10 +1326,18 @@ export default {
       this.theme = next;
       if (next === "auto") {
         document.documentElement.removeAttribute("data-theme");
-        localStorage.removeItem("gmlst-theme");
+        try {
+          localStorage.removeItem("gmlst-theme");
+        } catch {
+          // Ignore storage access / private mode errors
+        }
       } else {
         document.documentElement.setAttribute("data-theme", next);
-        localStorage.setItem("gmlst-theme", next);
+        try {
+          localStorage.setItem("gmlst-theme", next);
+        } catch {
+          // Ignore storage quota / private mode errors
+        }
       }
       this.syncViewStateToUrl();
       if (this.hasGraphData) {
@@ -1454,6 +1488,7 @@ export default {
       }
       if (this.analysisView !== "graph") {
         this.detachCanvasListeners();
+        this.graphGroup = null;
         this._gesture = endGesture();
         this.dragging = false;
         this.dragStart = null;
@@ -1532,10 +1567,121 @@ export default {
         this.buildMst(viewId);
       }
     },
+    _abortPendingAnalysisRequests() {
+      if (this._buildAbort) {
+        this._buildAbort.abort();
+        this._buildAbort = null;
+      }
+      if (this._locusDiffAbort) {
+        this._locusDiffAbort.abort();
+        this._locusDiffAbort = null;
+      }
+      if (this._pairDetailAbort) {
+        this._pairDetailAbort.abort();
+        this._pairDetailAbort = null;
+      }
+    },
+    _currentBuildSignature(kind) {
+      const rev = this._datasetRevision || 0;
+      const base = `${rev}|${Boolean(this.aggregateProfiles)}`;
+      if (kind === "heatmap") {
+        return base;
+      }
+      const parsedThreshold = parseClusterThreshold(this.clusterThreshold);
+      const thresholdKey = parsedThreshold === null ? "default" : String(parsedThreshold);
+      return `${base}|${Boolean(this.includeMissing)}|${thresholdKey}`;
+    },
+    _clearCrossViewArtifacts({ keepGraph = false, keepMatrix = false, keepHeatmap = false } = {}) {
+      if (!keepGraph) {
+        this.graphData = null;
+        this.currentLayout = null;
+        this.currentRenderedGraph = null;
+        this.currentEdgeWeightGraph = null;
+        this.currentCollapseSourceGraph = null;
+        this.legendItems = [];
+        this.hasFittedCamera = false;
+        this._graphInputKey = "";
+        this._graphBaseInputKey = "";
+        this.clearSvg();
+      }
+      if (!keepMatrix) {
+        this.distanceMatrix = [];
+        this.matrixLabels = [];
+        this.matrixTableRows = [];
+        this._matrixInputKey = "";
+        this._matrixBaseInputKey = "";
+      }
+      if (!keepHeatmap) {
+        this.heatmapLabels = [];
+        this.heatmapTableRows = [];
+        this.heatmapLoci = [];
+        this.heatmapCells = [];
+        this.heatmapLocusQuery = "";
+        this._heatmapInputKey = "";
+      }
+    },
+    _invalidateDatasetArtifacts() {
+      this.stopTimeline();
+      if (this._pendingNodeClick) {
+        window.clearTimeout(this._pendingNodeClick);
+        this._pendingNodeClick = null;
+      }
+      this._abortPendingAnalysisRequests();
+      this.buildJob = createJobState();
+      this.locusDiffJob = createJobState();
+      this.pairDetailJob = createJobState();
+      this.buildError = "";
+      this.lastData = null;
+      this._clearCrossViewArtifacts();
+      this.tableRows = [];
+      this.tableQuery = "";
+      this.tableSelectionOnly = false;
+      this.clusterSummary = [];
+      this.clusterFilter = "";
+      this.metadataFields = [];
+      this.suggestedColorFields = [];
+      this.compareLeftLabel = "";
+      this.compareRightLabel = "";
+      this.locusDiff = null;
+      this.pairDetail = null;
+      this.pairDetailOpen = false;
+      this.manualRootId = null;
+      this.nodePositionOverrides = {};
+      this.collapsedNodes = {};
+      this.collapseThreshold = 0;
+      this.maxWeight = "";
+      this.edgeWeightThreshold = 0;
+      this.edgeWeightMax = 0;
+      this.longBranchMode = "normal";
+      this.longBranchThreshold = 0;
+      this.viewFilterMode = "all";
+      this.hiddenNodeIds = {};
+      this.customNodeColors = {};
+      this.nodeColorPickerTarget = null;
+      this.nodeSearchQuery = "";
+      this.nodeSearchActive = false;
+      this.timelineField = "";
+      this.timelineValue = 0;
+      this.hiddenNonTreeEdges = 0;
+      this.inspectedItem = null;
+      this.pinnedInspection = false;
+      this.multiSelectedNodeIds = [];
+      this.legendSelectValue = "";
+      this.hiddenLegendValues = {};
+      this.hoveredLegendValue = null;
+      this.summary = { nodes: "-", edges: "-", metaFields: "-" };
+      this.statsMeta = null;
+    },
     onTsvInput(event) {
+      const nextValue = event.target.value;
+      const changed = nextValue !== this.tsvText;
       this.tsvFromFile = false;
       this.tsvFileName = "";
-      this.tsvText = event.target.value;
+      this.tsvText = nextValue;
+      if (changed) {
+        this._datasetRevision = (this._datasetRevision || 0) + 1;
+        this._invalidateDatasetArtifacts();
+      }
       if (this.isDemoAlleleFasta) {
         this.alleleFastaText = "";
         this.alleleFastaFileName = "";
@@ -1543,19 +1689,32 @@ export default {
       }
     },
     onMetadataInput(event) {
+      const nextValue = event.target.value;
+      const changed = nextValue !== this.metadataText;
       this.metadataFromFile = false;
       this.metadataFileName = "";
-      this.metadataText = event.target.value;
+      this.metadataText = nextValue;
+      if (changed) {
+        this._datasetRevision = (this._datasetRevision || 0) + 1;
+        this._invalidateDatasetArtifacts();
+      }
     },
     async onFileChange(event) {
-      const file = event.target.files?.[0];
+      const input = event.target;
+      const file = input?.files?.[0];
       if (!file) {
         return;
       }
       try {
-        this.tsvText = await readFileWithSizeCheck(file);
+        const text = await readFileWithSizeCheck(file);
+        const changed = text !== this.tsvText;
+        this.tsvText = text;
         this.tsvFromFile = true;
         this.tsvFileName = file.name;
+        if (changed) {
+          this._datasetRevision = (this._datasetRevision || 0) + 1;
+          this._invalidateDatasetArtifacts();
+        }
         if (this.isDemoAlleleFasta) {
           this.alleleFastaText = "";
           this.alleleFastaFileName = "";
@@ -1564,10 +1723,15 @@ export default {
         this.setStatusKey("ok", "status.profileLoaded");
       } catch (error) {
         this.setStatus("error", error.message);
+      } finally {
+        if (input) {
+          input.value = "";
+        }
       }
     },
     async onAlleleFastaFileChange(event) {
-      const file = event.target.files?.[0];
+      const input = event.target;
+      const file = input?.files?.[0];
       if (!file) return;
       try {
         const text = await readFileWithSizeCheck(file);
@@ -1575,6 +1739,10 @@ export default {
         this.setStatusKey("ok", "status.fastaLoaded", { name: file.name });
       } catch (error) {
         this.setStatus("error", error.message);
+      } finally {
+        if (input) {
+          input.value = "";
+        }
       }
     },
     async loadAvailableSchemes() {
@@ -1586,21 +1754,33 @@ export default {
       }
     },
     async onMetadataFileChange(event) {
-      const file = event.target.files?.[0];
+      const input = event.target;
+      const file = input?.files?.[0];
       if (!file) {
         return;
       }
       try {
-        this.metadataText = await readFileWithSizeCheck(file);
+        const text = await readFileWithSizeCheck(file);
+        const changed = text !== this.metadataText;
+        this.metadataText = text;
         this.metadataFromFile = true;
         this.metadataFileName = file.name;
+        if (changed) {
+          this._datasetRevision = (this._datasetRevision || 0) + 1;
+          this._invalidateDatasetArtifacts();
+        }
         this.setStatusKey("ok", "status.metadataLoaded");
       } catch (error) {
         this.setStatus("error", error.message);
+      } finally {
+        if (input) {
+          input.value = "";
+        }
       }
     },
     async onSessionFileChange(event) {
-      const file = event.target.files?.[0];
+      const input = event.target;
+      const file = input?.files?.[0];
       if (!file) {
         return;
       }
@@ -1610,6 +1790,10 @@ export default {
         this.setStatusKey("ok", "status.sessionRestored");
       } catch (error) {
         this.setStatusKey("error", "status.sessionLoadFailed", { error: error.message });
+      } finally {
+        if (input) {
+          input.value = "";
+        }
       }
     },
     nodeLabelText(node) {
@@ -1670,6 +1854,8 @@ export default {
       };
     },
     async loadDemoDataset() {
+      this._datasetRevision = (this._datasetRevision || 0) + 1;
+      this._invalidateDatasetArtifacts();
       this.tsvText = DEMO_PROFILE_TSV;
       this.tsvFromFile = false;
       this.tsvFileName = "";
@@ -1736,6 +1922,7 @@ export default {
     },
     clearSvg() {
       this._graphBounds = null;
+      this._fitScale = null;
       const svg = this.$refs.svg;
       if (!svg) {
         this.graphGroup = null;
@@ -1960,7 +2147,12 @@ export default {
       };
     },
     fitView() {
+      const svg = this.$refs.svg;
+      if (!svg) {
+        return;
+      }
       if (!this.graphGroup) {
+        this._fitScale = 1;
         this.view.scale = 1;
         this.view.tx = 0;
         this.view.ty = 0;
@@ -1986,14 +2178,11 @@ export default {
           }
         : this.graphGroup.getBBox();
       if (!bbox.width || !bbox.height) {
+        this._fitScale = 1;
         this.view.scale = 1;
         this.view.tx = 0;
         this.view.ty = 0;
         this.applyViewTransform();
-        return;
-      }
-      const svg = this.$refs.svg;
-      if (!svg) {
         return;
       }
       const vb = svg.viewBox.baseVal;
@@ -2007,6 +2196,7 @@ export default {
       const scale = Math.min(scaleX, scaleY, 2.2);
       const cx = bbox.x + bbox.width / 2;
       const cy = bbox.y + bbox.height / 2;
+      this._fitScale = scale;
       this.view.scale = scale;
       this.view.tx = svgW / 2 - cx * scale;
       this.view.ty = (svgH + paddingTop - paddingBottom) / 2 - cy * scale;
@@ -2290,6 +2480,7 @@ export default {
         window.clearTimeout(this._pendingNodeClick);
         this._pendingNodeClick = null;
       }
+      this._abortPendingAnalysisRequests();
       this._suppressUrlSync = true;
       try {
         const restored = parseSessionState(payload);
@@ -2297,6 +2488,13 @@ export default {
         Object.assign(this, restored);
         this.buildError = "";
         this.buildJob = createJobState();
+        this.locusDiffJob = createJobState();
+        this.pairDetailJob = createJobState();
+        this.pairDetail = null;
+        this.pairDetailOpen = false;
+        this.alleleFastaText = "";
+        this.alleleFastaFileName = "";
+        this.isDemoAlleleFasta = false;
         this.multiSelectedNodeIds = [];
         this.inspectedItem = null;
         this.pinnedInspection = false;
@@ -2304,7 +2502,40 @@ export default {
         this.nodeColorPickerTarget = null;
         this.compareResultsSummary = null;
         this.compareResultRows = [];
+        this.compareStatusFilter = "";
+        this.heatmapLocusQuery = "";
+        this.hiddenNonTreeEdges = 0;
+        this.edgeWeightMax = 0;
+        this.legendItems = [];
         this.hasFittedCamera = false;
+        this._fitScale = null;
+        this._datasetRevision = (this._datasetRevision || 0) + 1;
+        const baseSig = this._currentBuildSignature("heatmap");
+        const fullSig = this._currentBuildSignature("mst");
+        this._graphInputKey = Array.isArray(this.graphData?.nodes) ? fullSig : "";
+        this._graphBaseInputKey = Array.isArray(this.graphData?.nodes) ? baseSig : "";
+        this._matrixInputKey = this.distanceMatrix.length ? fullSig : "";
+        this._matrixBaseInputKey = this.distanceMatrix.length ? baseSig : "";
+        this._heatmapInputKey = this.heatmapLoci.length ? baseSig : "";
+        this.summary = { nodes: "-", edges: "-", metaFields: "-" };
+        this.statsMeta = null;
+        if (Array.isArray(this.graphData?.nodes) && this.graphData.nodes.length) {
+          this.updateSummary(
+            this.graphData.nodes.length,
+            (this.graphData.edges || []).length,
+            this.graphData.sample_count || this.graphData.nodes.length,
+          );
+        } else if (this.distanceMatrix.length > 0) {
+          this.updateSummary(this.matrixLabels.length, "-", this.matrixLabels.length);
+          this.statsMeta = { kind: "matrix", size: this.matrixLabels.length };
+        } else if (this.heatmapLoci.length > 0) {
+          this.updateSummary(this.heatmapLabels.length, "-", this.heatmapLabels.length);
+          this.statsMeta = {
+            kind: "heatmap",
+            samples: this.heatmapLabels.length,
+            loci: this.heatmapLoci.length,
+          };
+        }
         // Restored sessions carry the full inputs; keep multi-megabyte text out
         // of the textareas (see the note on tsvFromFile).
         this.tsvFromFile = this.tsvText.length > 50_000;
@@ -2331,7 +2562,9 @@ export default {
       if (this.lastData) {
         this.$nextTick(() => {
           this.redrawFromLastData();
-          this.$nextTick(() => this.fitView());
+          if (this.analysisView === "graph") {
+            this.$nextTick(() => this.fitView());
+          }
         });
       } else {
         this.clearSvg();
@@ -3171,12 +3404,18 @@ export default {
         colorMap,
         finalGraph,
         edgeWeightGraph,
+        maxEdgeWeight,
       } = prepared;
       this.currentLayout = fullLayoutData;
       this.currentCollapseSourceGraph = {
         nodes: activeGraph.nodes,
         edges: visibleEdges,
       };
+      this.edgeWeightMax = maxEdgeWeight;
+      if (this.edgeWeightThreshold > maxEdgeWeight) {
+        this.edgeWeightThreshold = 0;
+        this.maxWeight = "";
+      }
       const visibleNodeIds = new Set(finalGraph.nodes.map((node) => node.id));
       if (shouldRefreshLayoutInspection(this.inspectedItem, this.tooltip.visible, visibleNodeIds)) {
         this.refreshInspectionSummary(fullLayoutData);
@@ -3207,6 +3446,10 @@ export default {
     },
     _createGraphScaffold() {
       const svg = this.$refs.svg;
+      if (!svg) {
+        this.graphGroup = null;
+        return null;
+      }
       this.graphGroup = d3.select(svg).append("g").node();
       this._cam = {
         scale: Number(this.view.scale) || 1,
@@ -4348,7 +4591,14 @@ export default {
             0,
           )
         : 0;
-      const { svg, graph, ...scaffold } = this._createGraphScaffold();
+      if (this.analysisView !== "graph" || !this.$refs.svg) {
+        return;
+      }
+      const scaffoldResult = this._createGraphScaffold();
+      if (!scaffoldResult) {
+        return;
+      }
+      const { svg, graph, ...scaffold } = scaffoldResult;
       const context = this._buildRenderContext(prepared, scaffold);
       this._renderEdgeGroup(graph, finalGraph, context);
       this._renderEdgeLabels(graph, finalGraph, context);
@@ -4419,6 +4669,14 @@ export default {
         window.clearTimeout(this._pendingNodeClick);
         this._pendingNodeClick = null;
       }
+      if (this._locusDiffAbort) {
+        this._locusDiffAbort.abort();
+        this._locusDiffAbort = null;
+      }
+      if (this._pairDetailAbort) {
+        this._pairDetailAbort.abort();
+        this._pairDetailAbort = null;
+      }
       this.analysisView = view;
       this.lastData = data;
       this.currentRenderedGraph = null;
@@ -4427,21 +4685,32 @@ export default {
       this.currentLayout = null;
       this.metadataFields = data.metadata_fields || [];
       this.tableRows = data.table_rows || [];
+      this.tableQuery = "";
+      this.tableSelectionOnly = false;
       this.clusterFilter = "";
+      this.heatmapLocusQuery = "";
       this.compareLeftLabel = "";
       this.compareRightLabel = "";
       this.locusDiff = null;
+      this.locusDiffJob = createJobState();
       this.pairDetail = null;
       this.pairDetailOpen = false;
       this.pairDetailJob = createJobState();
       if (Array.isArray(data.suggested_color_fields)) {
         this.suggestedColorFields = data.suggested_color_fields;
       }
-      // Node ids and category values are dataset-specific: never carry
-      // collapse/hide/colour/search state across a new result.
+      // Node ids, thresholds, and category values are dataset-specific:
+      // never carry collapse/hide/colour/filter/search state across a new result.
       this.manualRootId = null;
       this.nodePositionOverrides = {};
       this.collapsedNodes = {};
+      this.collapseThreshold = 0;
+      this.maxWeight = "";
+      this.edgeWeightThreshold = 0;
+      this.edgeWeightMax = 0;
+      this.longBranchMode = "normal";
+      this.longBranchThreshold = 0;
+      this.viewFilterMode = "all";
       this.hiddenNodeIds = {};
       this.customNodeColors = {};
       this.nodeColorPickerTarget = null;
@@ -4481,6 +4750,8 @@ export default {
       if (this.isBuilding) return;
       const resolvedView =
         typeof targetView === "string" && targetView ? targetView : "graph";
+      const baseSig = this._currentBuildSignature("heatmap");
+      const fullSig = this._currentBuildSignature("mst");
       this.buildJob = startJob(this.buildJob);
       const reqId = this.buildJob.requestId;
       if (this._buildAbort) this._buildAbort.abort();
@@ -4499,7 +4770,12 @@ export default {
         if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, resolvedView);
+        const keepMatrix = Boolean(this._matrixInputKey && this._matrixInputKey === fullSig);
+        const keepHeatmap = Boolean(this._heatmapInputKey && this._heatmapInputKey === baseSig);
+        this._clearCrossViewArtifacts({ keepGraph: true, keepMatrix, keepHeatmap });
         this.graphData = data;
+        this._graphInputKey = fullSig;
+        this._graphBaseInputKey = baseSig;
         this.hasFittedCamera = false;
         if (this.edgeLengthModeAuto) {
           this.edgeLengthMode = this._autoEdgeLengthMode(data);
@@ -4542,6 +4818,13 @@ export default {
           this.redrawFromLastData();
           await this.$nextTick();
           this.fitView();
+        } else {
+          this.redrawFromLastData();
+          this.updateSummary(
+            (data.nodes || []).length,
+            (data.edges || []).length,
+            data.sample_count || (data.nodes || []).length,
+          );
         }
         this.buildError = "";
         this.buildJob = finishJob(this.buildJob, reqId);
@@ -4560,6 +4843,8 @@ export default {
     },
     async buildDistanceMatrix() {
       if (this.isBuilding) return;
+      const baseSig = this._currentBuildSignature("heatmap");
+      const fullSig = this._currentBuildSignature("matrix");
       this.buildJob = startJob(this.buildJob);
       const reqId = this.buildJob.requestId;
       if (this._buildAbort) this._buildAbort.abort();
@@ -4577,10 +4862,15 @@ export default {
         if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, "matrix");
+        const keepGraph = Boolean(this._graphInputKey && this._graphInputKey === fullSig);
+        const keepHeatmap = Boolean(this._heatmapInputKey && this._heatmapInputKey === baseSig);
+        this._clearCrossViewArtifacts({ keepGraph, keepMatrix: true, keepHeatmap });
         this.clusterSummary = data.cluster_summary || [];
         this.distanceMatrix = data.matrix || [];
         this.matrixLabels = data.labels || [];
         this.matrixTableRows = data.table_rows || [];
+        this._matrixInputKey = fullSig;
+        this._matrixBaseInputKey = baseSig;
         this.clearSvg();
         this.updateSummary(this.matrixLabels.length, "-", this.matrixLabels.length);
         this.statsMeta = { kind: "matrix", size: this.matrixLabels.length };
@@ -4598,6 +4888,7 @@ export default {
     },
     async buildAlleleHeatmap() {
       if (this.isBuilding) return;
+      const baseSig = this._currentBuildSignature("heatmap");
       this.buildJob = startJob(this.buildJob);
       const reqId = this.buildJob.requestId;
       if (this._buildAbort) this._buildAbort.abort();
@@ -4613,11 +4904,16 @@ export default {
         if (this.buildJob.requestId !== reqId) return;
 
         this._resetViewState(data, "heatmap");
+        const keepGraph = Boolean(this._graphBaseInputKey && this._graphBaseInputKey === baseSig);
+        const keepMatrix = Boolean(this._matrixBaseInputKey && this._matrixBaseInputKey === baseSig);
+        this._clearCrossViewArtifacts({ keepGraph, keepMatrix, keepHeatmap: true });
+        this.clusterSummary = [];
         this.heatmapLabels = data.labels || [];
         this.heatmapTableRows = data.table_rows || [];
         this.heatmapLoci = data.loci || [];
         this.heatmapCells = data.cells || [];
         this.heatmapLocusQuery = "";
+        this._heatmapInputKey = baseSig;
         this.clearSvg();
         this.updateSummary(this.heatmapLabels.length, "-", this.heatmapLabels.length);
         this.statsMeta = {
@@ -4642,22 +4938,18 @@ export default {
         return;
       }
       this.stopTimeline();
-      if (this._buildAbort) {
-        this._buildAbort.abort();
-        this._buildAbort = null;
-      }
-      if (this._locusDiffAbort) {
-        this._locusDiffAbort.abort();
-        this._locusDiffAbort = null;
-      }
-      if (this._pairDetailAbort) {
-        this._pairDetailAbort.abort();
-        this._pairDetailAbort = null;
-      }
+      this._abortPendingAnalysisRequests();
       if (this._pendingNodeClick) {
         window.clearTimeout(this._pendingNodeClick);
         this._pendingNodeClick = null;
       }
+      this._datasetRevision = (this._datasetRevision || 0) + 1;
+      this._graphInputKey = "";
+      this._graphBaseInputKey = "";
+      this._matrixInputKey = "";
+      this._matrixBaseInputKey = "";
+      this._heatmapInputKey = "";
+      this._fitScale = null;
       this.buildJob = createJobState();
       this.locusDiffJob = createJobState();
       this.pairDetailJob = createJobState();
@@ -4674,6 +4966,9 @@ export default {
       this.pairDetailOpen = false;
       this.compareLeftTsv = "";
       this.compareRightTsv = "";
+      this.compareLeftLabel = "";
+      this.compareRightLabel = "";
+      this.locusDiff = null;
       this.lastData = null;
       this.graphData = null;
       this.distanceMatrix = [];
@@ -4683,19 +4978,33 @@ export default {
       this.heatmapTableRows = [];
       this.heatmapLoci = [];
       this.heatmapCells = [];
+      this.heatmapLocusQuery = "";
       this.compareResultsSummary = null;
       this.compareResultRows = [];
       this.compareStatusFilter = "";
       this.clusterSummary = [];
+      this.clusterFilter = "";
       this.tableRows = [];
+      this.tableQuery = "";
+      this.tableSelectionOnly = false;
       this.metadataFields = [];
       this.suggestedColorFields = [];
+      this.colorBy = "";
+      this.shapeBy = "";
+      this.nodeLabelField = "";
       this.currentLayout = null;
       this.currentRenderedGraph = null;
       this.currentEdgeWeightGraph = null;
       this.currentCollapseSourceGraph = null;
       this.legendItems = [];
       this.collapsedNodes = {};
+      this.collapseThreshold = 0;
+      this.maxWeight = "";
+      this.edgeWeightThreshold = 0;
+      this.edgeWeightMax = 0;
+      this.longBranchMode = "normal";
+      this.longBranchThreshold = 0;
+      this.viewFilterMode = "all";
       this.hiddenNodeIds = {};
       this.customNodeColors = {};
       this.nodeColorPickerTarget = null;
@@ -4791,6 +5100,13 @@ export default {
         this._applySemanticZoomLOD();
       }, 120);
     },
+    _minZoomScale() {
+      const fitScale = Number(this._fitScale);
+      const floor = Number.isFinite(fitScale) && fitScale > 0
+        ? Math.min(0.02, fitScale * 0.5)
+        : 0.02;
+      return Math.max(0.001, floor);
+    },
     handleWheel(event) {
       event.preventDefault();
       if (!this.graphGroup) {
@@ -4804,7 +5120,8 @@ export default {
       const svgPoint = point ? this.clientPointToSvg(point, true) : null;
       const multiplier = event.deltaY < 0 ? 1.12 : 0.89;
       const oldScale = this._cam.scale || this.view.scale || 1;
-      const newScale = Math.min(8, Math.max(0.15, oldScale * multiplier));
+      const minScale = Math.min(this._minZoomScale(), oldScale);
+      const newScale = Math.min(8, Math.max(minScale, oldScale * multiplier));
       if (svgPoint && newScale !== oldScale) {
         const scaleRatio = newScale / oldScale;
         this._cam.tx = svgPoint.x - (svgPoint.x - this._cam.tx) * scaleRatio;
@@ -4820,6 +5137,7 @@ export default {
       this._scheduleZoomSettle();
     },
     zoomIn() {
+      if (!this.graphGroup) return;
       const oldScale = this._cam.scale || this.view.scale || 1;
       const newScale = Math.min(8, oldScale * 1.25);
       if (newScale === oldScale) return;
@@ -4831,8 +5149,10 @@ export default {
       this.applyViewTransform();
     },
     zoomOut() {
+      if (!this.graphGroup) return;
       const oldScale = this._cam.scale || this.view.scale || 1;
-      const newScale = Math.max(0.15, oldScale * 0.8);
+      const minScale = Math.min(this._minZoomScale(), oldScale);
+      const newScale = Math.max(minScale, oldScale * 0.8);
       if (newScale === oldScale) return;
       const cx = 700, cy = 450;
       const ratio = newScale / oldScale;
@@ -4961,10 +5281,12 @@ export default {
         const t0 = event.touches[0], t1 = event.touches[1];
         const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
         const ratio = dist / (pinch.dist || 1);
-        const newScale = Math.min(8, Math.max(0.15, pinch.scale * ratio));
+        const baseScale = pinch.scale || 1;
+        const minScale = Math.min(this._minZoomScale(), baseScale);
+        const newScale = Math.min(8, Math.max(minScale, baseScale * ratio));
         const svgPoint = this.clientPointToSvg({ x: pinch.cx, y: pinch.cy }, true);
         if (svgPoint) {
-          const scaleRatio = newScale / pinch.scale;
+          const scaleRatio = newScale / baseScale;
           this._cam.tx = svgPoint.x - (svgPoint.x - pinch.tx) * scaleRatio;
           this._cam.ty = svgPoint.y - (svgPoint.y - pinch.ty) * scaleRatio;
         }
@@ -5015,10 +5337,29 @@ export default {
     },
     exportSvg() {
       const svg = this.$refs.svg;
-      const raw = new XMLSerializer().serializeToString(svg);
-      const content = `<?xml version="1.0" encoding="UTF-8"?>\n${raw}`;
-      this._downloadBlob("gmlst_mst.svg", new Blob([content], { type: "image/svg+xml;charset=utf-8" }));
-      this.setStatusKey("ok", "status.svgExported");
+      if (!svg) {
+        this.setStatus(
+          "error",
+          this.locale === "zh"
+            ? "请先构建拓扑图再导出 SVG"
+            : "Build a graph before exporting SVG",
+        );
+        return;
+      }
+      try {
+        const raw = new XMLSerializer().serializeToString(svg);
+        const content = `<?xml version="1.0" encoding="UTF-8"?>\n${raw}`;
+        this._downloadBlob("gmlst_mst.svg", new Blob([content], { type: "image/svg+xml;charset=utf-8" }));
+        this.setStatusKey("ok", "status.svgExported");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "";
+        this.setStatus(
+          "error",
+          this.locale === "zh"
+            ? `SVG 导出失败${detail ? `：${detail}` : ""}`
+            : `SVG export failed${detail ? `: ${detail}` : ""}`,
+        );
+      }
     },
     async exportPng(scale = 2) {
       const svg = this.$refs.svg;
@@ -5026,32 +5367,64 @@ export default {
         this.setStatusKey("error", "status.needGraphPng");
         return;
       }
-      const bbox = svg.getBoundingClientRect();
-      const width = Math.ceil(bbox.width);
-      const height = Math.ceil(bbox.height);
-      const raw = new XMLSerializer().serializeToString(svg);
-      const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`;
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = svgUrl;
-      });
-      const canvas = document.createElement("canvas");
-      canvas.width = width * scale;
-      canvas.height = height * scale;
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = getComputedStyle(document.documentElement)
-        .getPropertyValue("--graph-bg")
-        .trim() || "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob((blob) => {
-        if (blob) {
-          this._downloadBlob("gmlst_mst.png", blob);
-          this.setStatusKey("ok", "status.pngExported");
+      const pngErrorMsg = (detail) =>
+        this.locale === "zh"
+          ? `PNG 导出失败${detail ? `：${detail}` : ""}`
+          : `PNG export failed${detail ? `: ${detail}` : ""}`;
+      try {
+        const bbox = svg.getBoundingClientRect();
+        const safeScale = Number.isFinite(Number(scale)) && Number(scale) > 0 ? Number(scale) : 2;
+        const width = Math.ceil(bbox.width);
+        const height = Math.ceil(bbox.height);
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+          this.setStatus(
+            "error",
+            pngErrorMsg(this.locale === "zh" ? "画布尺寸无效" : "invalid canvas dimensions"),
+          );
+          return;
         }
-      }, "image/png");
+        const raw = new XMLSerializer().serializeToString(svg);
+        const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`;
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error(
+            this.locale === "zh" ? "无法渲染 SVG 图像" : "could not render SVG image",
+          ));
+          img.src = svgUrl;
+        });
+        const canvas = document.createElement("canvas");
+        canvas.width = width * safeScale;
+        canvas.height = height * safeScale;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          this.setStatus(
+            "error",
+            pngErrorMsg(this.locale === "zh" ? "无法初始化画布上下文" : "canvas context unavailable"),
+          );
+          return;
+        }
+        ctx.fillStyle = getComputedStyle(document.documentElement)
+          .getPropertyValue("--graph-bg")
+          .trim() || "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((resolve) => {
+          canvas.toBlob(resolve, "image/png");
+        });
+        if (!blob) {
+          this.setStatus(
+            "error",
+            pngErrorMsg(this.locale === "zh" ? "无法生成图像数据" : "could not encode image"),
+          );
+          return;
+        }
+        this._downloadBlob("gmlst_mst.png", blob);
+        this.setStatusKey("ok", "status.pngExported");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "";
+        this.setStatus("error", pngErrorMsg(detail));
+      }
     },
     downloadJson(filename, payload) {
       this._downloadBlob(
