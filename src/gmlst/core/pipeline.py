@@ -25,7 +25,7 @@ from gmlst.core.pipeline_prefilter import (
     _run_prefilter_phase,
 )
 from gmlst.core.pipeline_setup import _setup_typing_config
-from gmlst.core.types import TypingContext
+from gmlst.core.types import CGMLST_SCHEME_TYPES, TypingContext
 from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
@@ -247,9 +247,10 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
     """Run the full alignment, calling, and ST lookup flow for one sample."""
     core_mod: Any = ctx.core
     sample = ctx.sample
-    scheme = ctx.scheme
+    scheme: Any = ctx.scheme
     backend = ctx.backend
-    aligner = ctx.aligner
+    aligner: Any = ctx.aligner
+    cache: Any = ctx.cache
     index_path = ctx.index_path
 
     assert sample is not None
@@ -283,6 +284,50 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
             write_merged_fasta_fn=core_mod._write_merged_fasta,
             cgmlst_refine_missing_cap=core_mod._minimap2_hash_refine_max_loci(),
         )
+    elif (
+        sample.input_type == "fastq"
+        and backend == "kma"
+        and ctx.scheme_type in CGMLST_SCHEME_TYPES
+        and getattr(aligner, "supports_clustered_fastq", False)
+        and core_mod._cluster_index_mode() != "off"
+    ):
+        exact_matches = {}
+        cluster_index = ctx.cluster_index
+        if cluster_index is None:
+            cluster_index = core_mod._load_or_build_cluster_index(
+                allele_files=scheme.allele_files,
+                index_dir=cache.index_dir(
+                    ctx.scheme_name, "clustered", provider=ctx.provider
+                ),
+                force_reindex=ctx.force_reindex,
+            )
+        kma_fastq_index = index_path
+        if (
+            kma_fastq_index is None
+            or not (kma_fastq_index / "modal_reps.fasta").is_file()
+        ):
+            from gmlst.aligners._kma_fastq_clustered import (
+                ensure_kma_cgmlst_fastq_index,
+            )
+
+            kma_fastq_index = ensure_kma_cgmlst_fastq_index(
+                allele_files=scheme.allele_files,
+                index_dir=cache.index_dir(
+                    ctx.scheme_name, "kma_cgmlst", provider=ctx.provider
+                ),
+                aligner=aligner,
+                force_reindex=ctx.force_reindex,
+            )
+        aln = aligner.align_fastq_clustered(
+            sample_source,
+            kma_fastq_index,
+            cluster_index,
+            scheme.loci,
+        )
+        # Clustered KMA FASTQ runs on the compact modal DB without mem_mode and
+        # already performs Pass-2 clustered-rep rescue; skip full-.tfa confirm.
+        if ctx.kma_fastq_mem_mode:
+            ctx = ctx.evolve(kma_fastq_mem_mode=False)
     else:
         exact_matches = (
             _resolve_exact_matches(ctx, core_mod, sample) if is_single_fasta else {}

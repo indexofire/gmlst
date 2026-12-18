@@ -18,6 +18,7 @@ from gmlst.utils import temp_dir
 
 DEFAULT_MINIMAP2_CHUNK_BYTES = 128 * 1024 * 1024  # 128 MiB
 DEFAULT_BLASTN_CHUNK_BYTES = 48 * 1024 * 1024  # 48 MiB
+DEFAULT_KMA_CHUNK_BYTES = 48 * 1024 * 1024  # 48 MiB (~260 MiB KMA index RAM)
 DEFAULT_OTHER_CHUNK_BYTES = 128 * 1024 * 1024
 
 
@@ -25,6 +26,8 @@ def chunk_budget_for_backend(backend: str) -> int:
     """Return the per-chunk FASTA byte budget for *backend*."""
     if backend == "blastn":
         return DEFAULT_BLASTN_CHUNK_BYTES
+    if backend == "kma":
+        return DEFAULT_KMA_CHUNK_BYTES
     if backend == "minimap2":
         return DEFAULT_MINIMAP2_CHUNK_BYTES
     return DEFAULT_OTHER_CHUNK_BYTES

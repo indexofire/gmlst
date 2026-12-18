@@ -311,6 +311,33 @@ def resolve_stage1_exact_matches(
 
         for frag in locus_frags:
             if (
+                backend == "kma"
+                and frag.query_contig is None
+                and frag.sequence
+                and "-" not in frag.sequence
+            ):
+                seq_oriented = frag.sequence.upper()
+                hit_ids = locus_table.get(
+                    xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
+                )
+                if hit_ids is not None:
+                    matched_intervals.add(("kma_consensus", 0, len(seq_oriented)))
+                    for aid in hit_ids:
+                        if aid not in matched_alleles:
+                            matched_alleles[aid] = AlleleMatch(
+                                locus=locus,
+                                allele_id=aid,
+                                identity=100.0,
+                                coverage=1.0,
+                                strand=frag.strand or "+",
+                                alignment_length=len(seq_oriented),
+                                score=100.0,
+                                depth=frag.depth,
+                                sequence=seq_oriented,
+                                copy_count=1,
+                            )
+                continue
+            if (
                 frag.query_contig is None
                 or frag.query_start is None
                 or frag.query_end is None

@@ -282,7 +282,7 @@ def run_clustered_alignment_phase_impl(
                 if n_written > 0:
                     s1_index_path = (
                         s1_idx_dir
-                        if backend in {"minimap2", "nucmer"}
+                        if backend in {"minimap2", "nucmer", "kma"}
                         else (s1_idx_dir / "alleles")
                     )
                     stage1_aln = stage1_aligner.align(
@@ -295,7 +295,7 @@ def run_clustered_alignment_phase_impl(
     if stage1_aln is None:
         stage1_index_path = (
             cluster_index.index_dir
-            if backend in {"minimap2", "nucmer"}
+            if backend in {"minimap2", "nucmer", "kma"}
             else (cluster_index.index_dir / "alleles")
         )
         stage1_aln = stage1_aligner.align(

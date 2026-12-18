@@ -11,6 +11,7 @@ Supports raw FASTQ reads (single-end and paired-end) as well as assemblies:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import shutil
 import subprocess
@@ -34,6 +35,8 @@ from gmlst._gseek_parsers import parse_kma_res_fast, split_cached
 from gmlst.aligners._fasta_shred import max_allele_length_cached, shred_fasta_if_needed
 from gmlst.aligners._kma_consensus import (
     _filter_low_ratio_secondary_hits,
+    _lookup_fsa_for_match,
+    _read_fsa_sequences,
     refine_kma_matches,
 )
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
@@ -127,12 +130,58 @@ def _check_kma_index_memory_guard(allele_fastas: list[Path]) -> None:
         )
 
 
+def _attach_fasta_fsa_sequences(
+    matches: list[AlleleMatch], res_path: Path | None
+) -> list[AlleleMatch]:
+    """Attach gap-stripped uppercase ``.fsa`` consensus sequences to FASTA hits."""
+    if not matches or res_path is None:
+        return matches
+    fsa_path = res_path.with_suffix(".fsa")
+    if not fsa_path.is_file():
+        return matches
+    needed_headers = {
+        f"{m.locus}{sep}{m.allele_id}" for m in matches for sep in ("_", "-")
+    }
+    fsa_seqs = _read_fsa_sequences(fsa_path, needed_headers=needed_headers)
+    if not fsa_seqs:
+        return matches
+    updated: list[AlleleMatch] = []
+    for match in matches:
+        raw = _lookup_fsa_for_match(fsa_seqs, match.locus, match.allele_id)
+        if raw and raw.isupper():
+            updated.append(dataclasses.replace(match, sequence=raw))
+        else:
+            updated.append(match)
+    return updated
+
+
 class KmaAligner:
     """MLST/cgMLST aligner using KMA via gseek (raw FASTQ reads and assemblies)."""
+
+    supports_clustered_fastq: bool = True
 
     def __init__(self, threads: int = 1, **kwargs: Any) -> None:
         self.threads = threads
         self.fastq_mem_mode = bool(kwargs.get("fastq_mem_mode", False))
+
+    def align_fastq_clustered(
+        self,
+        sample: Path | tuple[Path, Path],
+        index_path: Path,
+        cluster_index: Any,
+        loci: list[str],
+    ) -> AlignmentResult:
+        """Align cgMLST/wgMLST FASTQ reads via modal + clustered KMA reps."""
+        from gmlst.aligners._kma_fastq_clustered import align_fastq_kma_clustered
+
+        return align_fastq_kma_clustered(
+            sample=sample,
+            index_dir=index_path,
+            cluster_index=cluster_index,
+            loci=loci,
+            aligner=self,
+            threads=self.threads,
+        )
 
     @property
     def name(self) -> str:
@@ -256,6 +305,8 @@ class KmaAligner:
                     fast_kma_adapter(), request, tool_resolver()
                 ) as res_path:
                     matches = parse_kma_res_fast(res_path, loci, input_type)
+                    if input_type == "fasta":
+                        matches = _attach_fasta_fsa_sequences(matches, res_path)
                     matches = refine_kma_matches(
                         matches,
                         res_path=res_path,
@@ -325,6 +376,8 @@ class KmaAligner:
                         )
                     res_path = next(Path(fallback_tmp).rglob("*.res"), None)
                     if res_path is not None:
+                        if input_type == "fasta":
+                            matches = _attach_fasta_fsa_sequences(matches, res_path)
                         matches = refine_kma_matches(
                             matches,
                             res_path=res_path,

@@ -196,6 +196,7 @@ def _setup_standard_state(
     prefilter_enabled: bool,
     minimap2_hash_prefilter_enabled: bool,
     exact_hash_prefilter_enabled: bool,
+    cluster_mode: str = "auto",
 ) -> _IndexSetupState:
     """Configure legacy prefilter, exact-hash, or full-index alignment state."""
     all_fasta_single = bool(samples) and all(
@@ -245,6 +246,7 @@ def _setup_standard_state(
         use_prefilter = False
 
     index_path: Path | None = None
+    cluster_index: Any | None = None
     all_fastq = bool(samples) and all(
         sample.input_type == "fastq" for sample in samples
     )
@@ -254,6 +256,28 @@ def _setup_standard_state(
                 allele_fastas,
                 scheme.loci,
                 index_dir,
+                force_reindex=force_reindex,
+            )
+        elif (
+            backend == "kma"
+            and all_fastq
+            and scheme_type in CGMLST_SCHEME_TYPES
+            and cluster_mode != "off"
+            and bool(scheme.allele_files)
+        ):
+            from gmlst.aligners._kma_fastq_clustered import (
+                ensure_kma_cgmlst_fastq_index,
+            )
+
+            cluster_index = core._load_or_build_cluster_index(
+                allele_files=scheme.allele_files,
+                index_dir=cache.index_dir(scheme_name, "clustered", provider=provider),
+                force_reindex=force_reindex,
+            )
+            index_path = ensure_kma_cgmlst_fastq_index(
+                allele_files=scheme.allele_files,
+                index_dir=cache.index_dir(scheme_name, "kma_cgmlst", provider=provider),
+                aligner=aligner,
                 force_reindex=force_reindex,
             )
         else:
@@ -296,11 +320,13 @@ def _setup_standard_state(
         )
 
     allele_cache_capped = candidate_max_alleles > 0
-    minimap2_prefilter_representatives = (
-        core._representatives_from_nested_alleles(allele_sequence_cache)
-        if allele_sequence_cache is not None and not allele_cache_capped
-        else core._load_representative_allele_sequences(scheme.allele_files)
-    )
+    minimap2_prefilter_representatives: dict[tuple[str, str], str] | None = None
+    if backend == "minimap2" and not all_fastq:
+        minimap2_prefilter_representatives = (
+            core._representatives_from_nested_alleles(allele_sequence_cache)
+            if allele_sequence_cache is not None and not allele_cache_capped
+            else core._load_representative_allele_sequences(scheme.allele_files)
+        )
     exact_hash_index: dict[str, list[tuple[str, str]]] | None = None
     if use_exact_hash_prefilter and allele_sequence_cache is not None:
         if allele_cache_capped:
@@ -337,6 +363,7 @@ def _setup_standard_state(
         use_minimap2_hash_prefilter=use_minimap2_hash_prefilter,
         use_exact_hash_prefilter=use_exact_hash_prefilter,
         index_path=index_path,
+        cluster_index=cluster_index,
         allele_sequence_cache=allele_sequence_cache,
         prefilter_alleles=prefilter_alleles,
         minimap2_prefilter_representatives=minimap2_prefilter_representatives,
@@ -498,7 +525,10 @@ def _setup_typing_config(
     cluster_min_alleles = core._cluster_index_min_alleles()
     use_cluster_index = (
         prefilter_enabled
-        and backend in {"minimap2", "blastn", "nucmer"}
+        and (
+            backend in {"minimap2", "blastn", "nucmer"}
+            or (backend == "kma" and scheme_type in CGMLST_SCHEME_TYPES)
+        )
         and all_single_fasta
         and cluster_mode != "off"
         and not legacy_cgmlst_forced
@@ -548,6 +578,7 @@ def _setup_typing_config(
             prefilter_enabled=prefilter_enabled,
             minimap2_hash_prefilter_enabled=minimap2_hash_prefilter_enabled,
             exact_hash_prefilter_enabled=exact_hash_prefilter_enabled,
+            cluster_mode=cluster_mode,
         )
     if not idx_state.use_minimap2_hash_prefilter:
         minimap2_representative_main_alignment = False
