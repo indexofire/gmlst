@@ -19,7 +19,6 @@ pyrodigal-predicted CDSs; failing calls fall back to structural checks
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,14 +27,13 @@ from gmlst.calling.allele import LocusCall
 from gmlst.calling.chew_codes import ChewCategory, format_inferred_allele
 from gmlst.calling.chew_inferred import (
     CdsIntervalIndex,
-    ChewInferredAssigner,
     LazySampleContigs,
+    extract_contig_slice,
     extract_inferred_sequence,
     hash_inferred_sequence,
 )
 from gmlst.calling.chew_metadata import (
     _CHEW_METADATA_CACHE,
-    load_chew_max_allele_ids,
     load_chew_metadata,
 )
 from gmlst.fasta_io import iter_fasta_records
@@ -89,23 +87,28 @@ def classify_chew_style_calls(
     return classified
 
 
-def _record_inferred_hash(
+def _has_contig_coords(call: LocusCall) -> bool:
+    match = call.best_match
+    return (
+        match is not None
+        and bool(match.query_contig)
+        and match.query_start is not None
+        and match.query_end is not None
+    )
+
+
+def _emit_inferred_call(
     *,
     locus: str,
     call: LocusCall,
-    matched_cds_seq: str | None,
-    sample_contigs: LazySampleContigs | None,
+    inferred_seq: str | None,
     inferred_hashes_out: dict[str, str] | None,
-) -> None:
-    if inferred_hashes_out is None:
-        return
-    inferred_seq = extract_inferred_sequence(
-        call,
-        matched_cds_seq=matched_cds_seq,
-        sample_contigs=sample_contigs,
-    )
-    if inferred_seq:
+) -> str:
+    if inferred_hashes_out is not None:
+        if not inferred_seq:
+            return format_inferred_allele(None)
         inferred_hashes_out[locus] = hash_inferred_sequence(inferred_seq)
+    return format_inferred_allele(call.allele_id)
 
 
 def _classify_locus(
@@ -142,6 +145,7 @@ def _classify_locus(
                 call=call,
                 allele_hashes=allele_hashes,
                 cds_dna_hashes=cds_dna_hashes,
+                sample_contigs=sample_contigs,
             )
         )
     ):
@@ -153,7 +157,12 @@ def _classify_locus(
 
     cds_from_coords = cds_index.find_best_match(call) if cds_index is not None else None
     matched_cds_seq = cds_from_coords
-    if matched_cds_seq is None and cds_sequences is not None:
+    if (
+        matched_cds_seq is None
+        and cds_sequences is not None
+        and call.call_type == "exact"
+        and (cds_index is None or not _has_contig_coords(call))
+    ):
         matched_cds_seq = _find_cds_sequence_fallback(
             locus=locus,
             call=call,
@@ -163,14 +172,6 @@ def _classify_locus(
 
     if enforce_cds_gate and cds_dna_hashes is not None:
         if matched_cds_seq is None:
-            size_class = _size_classification(
-                call=call,
-                locus=locus,
-                stats=stats,
-                size_threshold=size_threshold,
-            )
-            if size_class is not None:
-                return size_class
             return ChewCategory.LNF
 
         size_class = _size_classification(
@@ -178,9 +179,7 @@ def _classify_locus(
             locus=locus,
             stats=stats,
             size_threshold=size_threshold,
-            seq_len_override=(
-                len(cds_from_coords) if cds_from_coords is not None else None
-            ),
+            seq_len_override=len(matched_cds_seq),
         )
         if size_class is not None:
             return size_class
@@ -188,34 +187,50 @@ def _classify_locus(
         if call.call_type == "partial":
             return ChewCategory.LNF
 
-        _record_inferred_hash(
-            locus=locus,
-            call=call,
+        inferred_seq = extract_inferred_sequence(
+            call,
             matched_cds_seq=matched_cds_seq,
             sample_contigs=sample_contigs,
+        )
+        return _emit_inferred_call(
+            locus=locus,
+            call=call,
+            inferred_seq=inferred_seq,
             inferred_hashes_out=inferred_hashes_out,
         )
-        return format_inferred_allele(call.allele_id)
+
+    inferred_seq = (
+        extract_inferred_sequence(
+            call,
+            matched_cds_seq=matched_cds_seq,
+            sample_contigs=sample_contigs,
+        )
+        if call.call_type in {"closest", "novel"}
+        else None
+    )
+    seq_len_override: int | None = None
+    if inferred_seq:
+        seq_len_override = len(inferred_seq)
+    elif matched_cds_seq is not None:
+        seq_len_override = len(matched_cds_seq)
 
     size_class = _size_classification(
         call=call,
         locus=locus,
         stats=stats,
         size_threshold=size_threshold,
-        seq_len_override=len(cds_from_coords) if cds_from_coords is not None else None,
+        seq_len_override=seq_len_override,
     )
     if size_class is not None:
         return size_class
 
     if call.call_type in {"closest", "novel"}:
-        _record_inferred_hash(
+        return _emit_inferred_call(
             locus=locus,
             call=call,
-            matched_cds_seq=matched_cds_seq,
-            sample_contigs=sample_contigs,
+            inferred_seq=inferred_seq,
             inferred_hashes_out=inferred_hashes_out,
         )
-        return format_inferred_allele(call.allele_id)
     if call.call_type == "partial":
         return ChewCategory.LNF
     if call.allele_id:
@@ -278,12 +293,14 @@ def _size_classification(
         return None
 
     seq_len: int | None = seq_len_override
+    if seq_len is None and call.novel_sequence:
+        cleaned_novel = call.novel_sequence.replace("-", "")
+        if cleaned_novel:
+            seq_len = len(cleaned_novel)
     if seq_len is None:
         match = call.best_match
         if match is not None and isinstance(match.allele_length, int):
             seq_len = match.allele_length
-        elif call.novel_sequence:
-            seq_len = len(call.novel_sequence)
     if seq_len is None:
         return None
 
@@ -303,13 +320,31 @@ def _passes_cds_gate(
     call: LocusCall,
     allele_hashes: Mapping[tuple[str, str], str],
     cds_dna_hashes: set[str],
+    sample_contigs: LazySampleContigs | None = None,
 ) -> bool:
     if call.allele_id is None:
         return False
     match = call.best_match
-    if call.call_type == "exact" and match is not None and match.sequence:
-        seq_hash = hashlib.sha256(match.sequence.upper().encode("ascii")).hexdigest()
-        return seq_hash in cds_dna_hashes
+    if call.call_type == "exact" and match is not None:
+        if match.sequence:
+            cleaned = match.sequence.replace("-", "").upper()
+            if cleaned:
+                return hash_inferred_sequence(cleaned) in cds_dna_hashes
+        elif (
+            sample_contigs is not None
+            and match.strand in {"+", "-"}
+            and match.allele_start in (None, 0)
+            and (
+                match.allele_end is None
+                or match.allele_length is None
+                or match.allele_end == match.allele_length
+            )
+        ):
+            sliced = extract_contig_slice(match, sample_contigs, extend_overhangs=False)
+            if sliced and (
+                match.allele_length is None or len(sliced) == match.allele_length
+            ):
+                return hash_inferred_sequence(sliced) in cds_dna_hashes
     allele_hash = allele_hashes.get((locus, call.allele_id))
     if allele_hash is None:
         return False
@@ -327,7 +362,7 @@ def _find_cds_sequence_fallback(
         return None
     match = call.best_match
     if call.call_type == "exact" and match is not None and match.sequence:
-        allele_seq = match.sequence.upper()
+        allele_seq = match.sequence.replace("-", "").upper()
     else:
         allele_seq = allele_sequences.get((locus, call.allele_id))
     if not allele_seq:
@@ -341,7 +376,5 @@ def _find_cds_sequence_fallback(
 __all__ = [
     "_CHEW_METADATA_CACHE",
     "_load_chew_metadata",
-    "ChewInferredAssigner",
     "classify_chew_style_calls",
-    "load_chew_max_allele_ids",
 ]

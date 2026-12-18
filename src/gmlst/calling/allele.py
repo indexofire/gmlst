@@ -71,7 +71,7 @@ def call_best_allele(
     LocusCall
         The best call for this locus.
     """
-    if not matches:
+    if not matches and not fragments:
         return LocusCall(
             locus="",
             allele_id=None,
@@ -79,7 +79,7 @@ def call_best_allele(
             confidence=0.0,
         )
 
-    locus = matches[0].locus
+    locus = matches[0].locus if matches else (fragments[0].locus if fragments else "")
 
     # Filter by identity and coverage thresholds
     valid: list[AlleleMatch] = []
@@ -110,12 +110,18 @@ def call_best_allele(
                 min_coverage=min_coverage,
                 min_depth=min_depth,
             )
-            if retry.call_type != "missing":
+            if retry.call_type != "missing" and retry.best_match is joined.synthetic:
                 retry.fragments = joined.fragment_coords
                 return retry
-        # Check whether anything came close (partial coverage)
-        if matches and max(m.coverage for m in matches) >= min_coverage * 0.5:
-            best = _rank_matches(matches)[0]
+        # Check whether anything came close (partial coverage and depth-eligible)
+        partial_candidates = [
+            m
+            for m in matches
+            if m.coverage >= min_coverage * 0.5
+            and (m.depth is None or m.depth >= min_depth)
+        ]
+        if partial_candidates:
+            best = _rank_matches(partial_candidates)[0]
             best_match = best
             allele_id = best.allele_id
             allele_ids = [best.allele_id]
@@ -125,6 +131,9 @@ def call_best_allele(
                 joined is not None
                 and joined.kind == "joint"
                 and joined.template is not None
+                and (
+                    joined.template.depth is None or joined.template.depth >= min_depth
+                )
             ):
                 # The chimeric-guarded group is stronger evidence than any
                 # single fragment, so the partial call follows it.
@@ -148,6 +157,7 @@ def call_best_allele(
             and joined.kind == "joint"
             and joined.template is not None
             and joined.joint_coverage >= min_coverage * 0.5
+            and (joined.template.depth is None or joined.template.depth >= min_depth)
         ):
             # Joint evidence clears the 0.5 gate even when every single
             # fragment is below it (gene split three ways) — not "missing".
@@ -200,7 +210,11 @@ def call_best_allele(
 def call_all_loci(
     result: AlignmentResult,
     loci: list[str],
-    **thresholds,
+    *,
+    min_identity: float = MIN_IDENTITY,
+    min_coverage: float = MIN_COVERAGE,
+    min_depth: float = MIN_DEPTH,
+    min_join_overlap: int = 10,
 ) -> dict[str, LocusCall]:
     """Call every locus in *loci* from an :class:`AlignmentResult`.
 
@@ -214,8 +228,11 @@ def call_all_loci(
         hits = result.matches_for(locus)
         locus_call = call_best_allele(
             hits,
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            min_depth=min_depth,
             fragments=result.fragments_for(locus),
-            **thresholds,
+            min_join_overlap=min_join_overlap,
         )
         if not locus_call.locus:
             locus_call = LocusCall(
@@ -257,10 +274,12 @@ def _confidence(match: AlleleMatch) -> float:
 
     Combines identity, coverage, and (optionally) depth.
     """
-    base = (match.identity / 100.0) * match.coverage
+    base = min(max((match.identity / 100.0) * match.coverage, 0.0), 1.0)
     if match.depth is not None:
-        depth_factor = min(match.depth / _DEPTH_SATURATION, 1.0)
+        depth_factor = min(max(match.depth / _DEPTH_SATURATION, 0.0), 1.0)
         if match.depth > _CONTAMINATION_DEPTH:
             depth_factor *= _CONTAMINATION_PENALTY
-        return base * depth_factor
-    return base
+        score = base * depth_factor
+    else:
+        score = base
+    return min(max(score, 0.0), 1.0)

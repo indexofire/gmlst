@@ -140,7 +140,9 @@ def test_chew_policy_cds_fallback_recovers_inf_on_boundary_match(
     tmp_path: Path,
 ) -> None:
     locus = "VPX005"
-    allele_file = _write_locus(tmp_path, locus)
+    allele_seq = "ATG" + "AAA" * 8 + "TAG"  # 30 bp (mode_len=30, +20% -> 36 bp)
+    allele_file = tmp_path / f"{locus}.tfa"
+    allele_file.write_text(f">{locus}_1\n{allele_seq}\n")
     calls = {
         locus: LocusCall(
             locus=locus,
@@ -152,18 +154,19 @@ def test_chew_policy_cds_fallback_recovers_inf_on_boundary_match(
                 allele_id="1",
                 identity=100.0,
                 coverage=1.0,
-                allele_length=9,
+                allele_length=len(allele_seq),
                 allele_start=0,
-                allele_end=9,
+                allele_end=len(allele_seq),
             ),
         )
     }
 
+    # CDS extended by 1 upstream codon (+10%, within +/-20% size threshold) -> INF.
     classes = classify_chew_style_calls(
         locus_calls=calls,
         allele_files={locus: allele_file},
         cds_dna_hashes=set(),
-        cds_sequences=["AAAATGAAATAGTTT"],
+        cds_sequences=[f"GTG{allele_seq}"],
     )
 
     assert classes[locus] == "INF-1"

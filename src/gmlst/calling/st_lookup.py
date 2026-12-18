@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from gmlst.calling.allele import LocusCall
 from gmlst.database.schema import Scheme
@@ -12,8 +13,8 @@ def _sort_allele_ids(allele_ids: list[str]) -> list[str]:
     return sorted(
         set(allele_ids),
         key=lambda value: (
-            not value.isdigit(),
-            int(value) if value.isdigit() else value,
+            not (value.isascii() and value.isdigit()),
+            int(value) if (value.isascii() and value.isdigit()) else value,
         ),
     )
 
@@ -34,10 +35,10 @@ def _with_detail(base: str, call: LocusCall, detail: bool) -> str:
     return f"{base};{contig}:{start}-{end}:{strand}"
 
 
-def _locus_call_to_dict(call: LocusCall) -> dict:
+def _locus_call_to_dict(call: LocusCall) -> dict[str, Any]:
     """Serialize one :class:`LocusCall`, including fragment evidence when set."""
     m = call.best_match
-    payload: dict = {
+    payload: dict[str, Any] = {
         "allele_id": call.allele_id,
         "call_type": call.call_type,
         "allele_ids": call.allele_ids,
@@ -89,7 +90,7 @@ class STResult:
     @property
     def is_complete(self) -> bool:
         """True if every locus was called (no missing)."""
-        return all(
+        return bool(self.locus_calls) and all(
             c.call_type not in ("missing", "partial") for c in self.locus_calls.values()
         )
 
@@ -154,55 +155,36 @@ class STResult:
                     allele_parts.append(chew_value)
                     continue
             call = self.locus_calls.get(locus)
+            base: str | None = None
             if call is None or call.allele_id is None:
-                allele_parts.append("-")
+                base = None
             elif call.multiple_hits and call.allele_ids:
                 base = ",".join(_sort_allele_ids(call.allele_ids))
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
             elif count_same_copy and call.call_type == "exact" and call.copy_count > 1:
                 base = ",".join([call.allele_id] * call.copy_count)
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
             elif call.call_type == "exact" and call.copy_count > 1:
                 base = f"{call.allele_id}*"
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
             elif call.call_type == "exact":
                 base = call.allele_id
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
-            elif call.call_type == "closest":
+            elif call.call_type in ("closest", "novel"):
                 base = f"~{call.allele_id}"
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
             elif call.call_type == "partial":
                 base = f"{call.allele_id}?"
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
-            elif call.call_type == "novel":
-                base = f"~{call.allele_id}"
-                allele_parts.append(
-                    _with_detail(base, call, detail) if detail else base
-                )
-            else:
-                allele_parts.append("-")
+            allele_parts.append(
+                _with_detail(base, call, detail)
+                if base is not None and call is not None
+                else "-"
+            )
 
         cols = [self.sample_id, st_str] + allele_parts
         if include_scheme:
             cols = [self.sample_id, self.scheme, st_str] + allele_parts
         return "\t".join(cols)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Convert result to dictionary."""
         is_novel = False
-        is_complete = True
+        is_complete = bool(self.locus_calls)
         has_conflicting_multicopy = False
         for call in self.locus_calls.values():
             if call.call_type != "exact":
@@ -260,13 +242,14 @@ def lookup_st(
     runtime_seconds:
         Wall-clock time for the alignment step.
     """
-    allele_ids = {locus: (call.allele_id or "-") for locus, call in locus_calls.items()}
-
-    if any(
+    if not locus_calls or any(
         call.multiple_hits or call.call_type != "exact" for call in locus_calls.values()
     ):
         st = None
     else:
+        allele_ids = {
+            locus: (call.allele_id or "-") for locus, call in locus_calls.items()
+        }
         st = scheme.lookup_st(allele_ids)
 
     return STResult(

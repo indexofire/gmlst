@@ -3,7 +3,7 @@
 Every sample gets a continuous 0-100 score — the mean of per-locus
 scores over all scheme loci, so missing loci dilute the aggregate — plus
 a tseemann/mlst-style status code (PERFECT / NOVEL / MIXED / MISSING /
-BAD / NONE / OK).
+BAD / NONE).
 
 Per-locus scoring reuses the caller's existing continuous confidence
 (:attr:`LocusCall.confidence`, 0-1) so the score reflects identity,
@@ -38,7 +38,6 @@ class SampleStatus(StrEnum):
     MISSING = "MISSING"
     BAD = "BAD"
     NONE = "NONE"
-    OK = "OK"
 
 
 STATUS_PERFECT = SampleStatus.PERFECT
@@ -47,7 +46,6 @@ STATUS_MIXED = SampleStatus.MIXED
 STATUS_MISSING = SampleStatus.MISSING
 STATUS_BAD = SampleStatus.BAD
 STATUS_NONE = SampleStatus.NONE
-STATUS_OK = SampleStatus.OK
 
 
 @dataclass(frozen=True)

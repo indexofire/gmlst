@@ -89,7 +89,9 @@ def join_locus_fragments(
         and frag.sequence
         and frag.allele_start is not None
         and frag.allele_end is not None
-        and frag.allele_length
+        and frag.allele_length is not None
+        and frag.allele_length > 0
+        and frag.allele_start >= 0
         and frag.allele_end > frag.allele_start
     ]
     if not usable:
@@ -100,7 +102,17 @@ def join_locus_fragments(
         groups.setdefault((frag.match.allele_id, frag.match.strand), []).append(frag)
 
     joinable = [
-        sorted(group, key=lambda f: f.start)
+        sorted(
+            group,
+            key=lambda f: (
+                f.start,
+                -f.end,
+                -f.match.identity,
+                -f.match.score,
+                f.match.query_contig or "",
+                f.seq,
+            ),
+        )
         for group in groups.values()
         if 2 <= len(group) <= _MAX_JOIN_FRAGMENTS
     ]
@@ -208,6 +220,10 @@ def _tile(sorted_group: list[_Frag]) -> tuple[str, float, int] | None:
     coordinates (true for gapless blocks; gapped blocks fail verification
     conservatively).
     """
+    for frag in sorted_group:
+        if "-" in frag.seq or len(frag.seq) != frag.end - frag.start:
+            return None
+
     sequence = sorted_group[0].seq
     group_start = sorted_group[0].start
     cursor = sorted_group[0].end
@@ -222,7 +238,8 @@ def _tile(sorted_group: list[_Frag]) -> tuple[str, float, int] | None:
             offset = frag.start - group_start
             if frag.seq[:shared] != sequence[offset : offset + shared]:
                 return None
-        sequence += frag.seq[shared:]
+        if frag.end > cursor:
+            sequence += frag.seq[shared:]
         fresh = max(0, frag.end - max(frag.start, cursor))
         weighted_identity += frag.match.identity * fresh
         total += fresh

@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from gmlst.aligners.base import AlleleMatch
 from gmlst.calling.allele import LocusCall
 from gmlst.calling.chew_codes import ChewCategory, format_inferred_allele
 from gmlst.fasta_io import iter_fasta_records
@@ -31,12 +32,42 @@ from gmlst.fasta_io import iter_fasta_records
 if TYPE_CHECKING:
     from gmlst.calling.st_lookup import STResult
 
-_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_COMPLEMENT = str.maketrans(
+    "ACGTRYKMSWBDHVNacgtrykmswbdhvn",
+    "TGCAYRMKSWVHDBNtgcayrmkswvhdbn",
+)
 _MIN_OVERLAP_FRACTION = 0.5
 
 
 def _revcomp(seq: str) -> str:
     return seq.translate(_COMPLEMENT)[::-1]
+
+
+def _normalize_query_span(match: AlleleMatch) -> tuple[int, int] | None:
+    """Return 0-based half-open ``(start, end)`` on the query contig.
+
+    BLASTN stores 1-based inclusive coordinates alongside ``match.sequence``
+    (``sseq``), so ``query_end - query_start + 1 == len(ungapped_seq)``.
+    Minimap2 and Stage-0/1 store 0-based half-open coordinates directly.
+    """
+    if match.query_start is None or match.query_end is None:
+        return None
+    q_start = match.query_start
+    q_end = match.query_end
+    if q_start > q_end:
+        q_start, q_end = q_end, q_start
+    if match.sequence:
+        ungapped_len = len(match.sequence) - match.sequence.count("-")
+        if (
+            ungapped_len > 0
+            and q_start >= 1
+            and (q_end - q_start + 1) == ungapped_len
+            and (q_end - q_start) != ungapped_len
+        ):
+            q_start -= 1
+    if q_start < 0 or q_end <= q_start:
+        return None
+    return q_start, q_end
 
 
 def hash_inferred_sequence(sequence: str) -> str:
@@ -89,18 +120,16 @@ class CdsIntervalIndex:
     def has_exact_span(self, call: LocusCall) -> bool:
         """Return True if *call* aligns identically to a predicted CDS span."""
         match = call.best_match
-        if (
-            match is None
-            or not match.query_contig
-            or match.query_start is None
-            or match.query_end is None
-            or match.strand not in {"+", "-"}
-        ):
+        if match is None or not match.query_contig or match.strand not in {"+", "-"}:
             return False
+        span = _normalize_query_span(match)
+        if span is None:
+            return False
+        q_start, q_end = span
         return (
             match.query_contig,
-            match.query_start,
-            match.query_end,
+            q_start,
+            q_end,
             match.strand,
         ) in self._exact_spans
 
@@ -112,12 +141,7 @@ class CdsIntervalIndex:
     ) -> str | None:
         """Return the best overlapping same-strand CDS sequence for *call*."""
         match = call.best_match
-        if (
-            match is None
-            or not match.query_contig
-            or match.query_start is None
-            or match.query_end is None
-        ):
+        if match is None or not match.query_contig:
             return None
 
         contig = match.query_contig
@@ -125,10 +149,10 @@ class CdsIntervalIndex:
         if not items:
             return None
 
-        q_start = match.query_start
-        q_end = match.query_end
-        if q_end <= q_start:
+        span = _normalize_query_span(match)
+        if span is None:
             return None
+        q_start, q_end = span
         aligned_len = q_end - q_start
         q_strand = match.strand
 
@@ -183,38 +207,25 @@ class LazySampleContigs:
         return self._contigs.get(contig_id)
 
 
-def extract_inferred_sequence(
-    call: LocusCall,
+def extract_contig_slice(
+    match: AlleleMatch,
+    sample_contigs: LazySampleContigs,
     *,
-    matched_cds_seq: str | None = None,
-    sample_contigs: LazySampleContigs | None = None,
+    extend_overhangs: bool = True,
 ) -> str | None:
-    """Extract the canonical DNA sequence representing an inferred allele call."""
-    if matched_cds_seq:
-        return matched_cds_seq.upper()
-    if call.novel_sequence:
-        return call.novel_sequence.upper()
-    match = call.best_match
-    if match is None:
+    """Slice and strand-orient *match* from *sample_contigs* (0-based or 1-based)."""
+    if not match.query_contig:
         return None
-    if match.sequence:
-        return match.sequence.upper()
-    if (
-        sample_contigs is None
-        or not match.query_contig
-        or match.query_start is None
-        or match.query_end is None
-    ):
-        return None
-
     contig_seq = sample_contigs.get(match.query_contig)
     if not contig_seq:
         return None
-
-    start = match.query_start
-    end = match.query_end
+    span = _normalize_query_span(match)
+    if span is None:
+        return None
+    start, end = span
     if (
-        match.allele_length is not None
+        extend_overhangs
+        and match.allele_length is not None
         and match.allele_start is not None
         and match.allele_end is not None
     ):
@@ -229,11 +240,50 @@ def extract_inferred_sequence(
     else:
         start = max(0, start)
         end = min(len(contig_seq), end)
-
     if end <= start:
         return None
     sliced = contig_seq[start:end]
     return _revcomp(sliced) if match.strand == "-" else sliced
+
+
+def extract_inferred_sequence(
+    call: LocusCall,
+    *,
+    matched_cds_seq: str | None = None,
+    sample_contigs: LazySampleContigs | None = None,
+) -> str | None:
+    """Extract the canonical DNA sequence representing an inferred allele call."""
+    if matched_cds_seq:
+        cleaned = matched_cds_seq.replace("-", "").upper()
+        if cleaned:
+            return cleaned
+    if call.novel_sequence:
+        cleaned = call.novel_sequence.replace("-", "").upper()
+        if cleaned:
+            return cleaned
+    match = call.best_match
+    if match is None:
+        return None
+
+    has_overhang = (
+        match.allele_length is not None
+        and match.allele_start is not None
+        and match.allele_end is not None
+        and (match.allele_start > 0 or match.allele_end < match.allele_length)
+    )
+    if has_overhang and sample_contigs is not None:
+        extended = extract_contig_slice(match, sample_contigs, extend_overhangs=True)
+        if extended:
+            return extended
+
+    if match.sequence:
+        cleaned = match.sequence.replace("-", "").upper()
+        if cleaned:
+            return cleaned
+
+    if sample_contigs is None:
+        return None
+    return extract_contig_slice(match, sample_contigs, extend_overhangs=True)
 
 
 class ChewInferredAssigner:
@@ -255,16 +305,22 @@ class ChewInferredAssigner:
         seen_for_locus[seq_hash] = next_id
         return format_inferred_allele(str(next_id))
 
-    def assign_result(self, result: STResult) -> STResult:
+    def assign_result(
+        self,
+        result: STResult,
+        *,
+        force_reassign: bool = False,
+    ) -> STResult:
         """Rewrite inferred calls on *result* in deterministic locus order."""
         if result.call_policy != "chewbbaca" or not result.chew_inferred_hashes:
             return result
         for locus in sorted(result.chew_inferred_hashes):
             current = result.chew_style_calls.get(locus, "")
-            if not (
-                current == ChewCategory.INF
-                or current.startswith(f"{ChewCategory.INF}-")
-            ):
+            is_inf = current == ChewCategory.INF or current.startswith(
+                f"{ChewCategory.INF}-"
+            )
+            is_assigned_num = force_reassign and current.isascii() and current.isdigit()
+            if not (is_inf or is_assigned_num):
                 continue
             seq_hash = result.chew_inferred_hashes[locus]
             result.chew_style_calls[locus] = self.assign_locus(locus, seq_hash)
@@ -275,6 +331,7 @@ __all__ = [
     "CdsIntervalIndex",
     "ChewInferredAssigner",
     "LazySampleContigs",
+    "extract_contig_slice",
     "extract_inferred_sequence",
     "hash_inferred_sequence",
 ]

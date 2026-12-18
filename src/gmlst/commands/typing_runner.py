@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import (
     Future,
     ProcessPoolExecutor,
@@ -11,7 +12,7 @@ from concurrent.futures import (
     as_completed,
 )
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from rich.progress import (
     BarColumn,
@@ -26,6 +27,9 @@ from rich.progress import (
 
 from gmlst.commands.common import status_console
 from gmlst.readers.sample import SampleInput
+
+if TYPE_CHECKING:
+    from gmlst.calling.chew_inferred import ChewInferredAssigner
 
 # Process-local cached TypingContext initialized once per ProcessPoolExecutor worker.
 _PROCESS_WORKER_CTX: Any = None
@@ -76,7 +80,7 @@ def _run_process_sample_worker(
     sample_entry: Any,
     base_kwargs: dict[str, Any],
     worker_threads: int = 1,
-) -> list:
+) -> list[Any]:
     """Top-level picklable worker avoiding Python GIL across cgMLST/FASTQ samples."""
     if _PROCESS_WORKER_CTX is not None:
         from gmlst.core.pipeline import type_single_prepared_sample
@@ -102,6 +106,16 @@ def _should_use_process_pool(
     prepared_inputs: list[Any],
 ) -> bool:
     """Return True when sample workers benefit from escaping the Python GIL."""
+    # Process workers initialize their context from a single probe sample
+    # ([work_items[0]]); mixed FASTA/FASTQ batches need the full-batch
+    # shared_ctx built for both input types, so stay on ThreadPoolExecutor.
+    input_types = {
+        getattr(sample, "input_type", None)
+        for sample in prepared_inputs
+        if getattr(sample, "input_type", None) is not None
+    }
+    if len(input_types) > 1:
+        return False
     if getattr(shared_ctx, "use_cluster_index", False):
         return True
     if scheme_type in {"cgmlst", "wgmlst"}:
@@ -111,20 +125,53 @@ def _should_use_process_pool(
     )
 
 
+def _is_chew_policy(call_policy: str) -> bool:
+    return call_policy.strip().lower() in {"chewbbaca", "chew-exact"}
+
+
+def _passes_minscore_gate(result: Any, minscore: float) -> bool:
+    if minscore <= 0.0:
+        return True
+    from gmlst.calling.scoring import passes_minscore
+
+    return passes_minscore(result, minscore)
+
+
+def _build_chew_assigner_from_cache(
+    *,
+    scheme_name: str,
+    provider: str,
+    cache_root: Path | None,
+) -> ChewInferredAssigner:
+    from gmlst.calling.chew_inferred import ChewInferredAssigner
+    from gmlst.calling.chew_metadata import load_chew_max_allele_ids
+    from gmlst.database.cache import DatabaseCache
+
+    max_ids: dict[str, int] = {}
+    try:
+        scheme = DatabaseCache(cache_root).load_scheme(scheme_name, provider=provider)
+    except (FileNotFoundError, ValueError, KeyError, OSError):
+        scheme = None
+    if scheme is not None and isinstance(scheme, _HasAlleleFiles):
+        max_ids = load_chew_max_allele_ids(scheme.allele_files)
+    return ChewInferredAssigner(max_ids)
+
+
 def execute_typing_run(
     *,
-    run_typing_fn,
+    run_typing_fn: Callable[..., list[Any]],
     prepared_samples: list[Path | SampleInput],
     scheme_name: str,
     backend: str,
     provider: str,
     scheme_type: str,
     cgmlst_mode: str,
-    cache_root,
+    cache_root: Path | None,
     min_identity: float,
     min_coverage: float,
     min_depth: float,
     min_join_overlap: int = 10,
+    minscore: float = 0.0,
     force_reindex: bool = False,
     threads: int,
     count_same_copy: bool,
@@ -132,13 +179,13 @@ def execute_typing_run(
     prefilter_k: int,
     prefilter_top_n: int,
     prefilter_min_loci_fraction: float,
-    cds_coordinates_out,
+    cds_coordinates_out: Path | None,
     call_policy: str,
     chew_cds_gate: bool,
     max_workers: int,
-    on_result,
+    on_result: Callable[[Any], None] | None = None,
     quiet: bool = False,
-) -> list:
+) -> list[Any]:
     """Run typing over all prepared samples, returning results in input order.
 
     With ``max_workers > 1`` (and more than one sample), samples execute in
@@ -191,9 +238,11 @@ def execute_typing_run(
         from gmlst.core import run_typing as _default_run_typing
 
         use_process_pool = False
-        chew_assigner: Any = None
+        chew_assigner: ChewInferredAssigner | None = None
+        is_default_runner = run_typing_fn is _default_run_typing
+        need_lazy_chew_assigner = False
         work_items: list[Any]
-        if run_typing_fn is _default_run_typing:
+        if is_default_runner:
             from gmlst.core.pipeline import (
                 prepare_parallel_typing_context,
                 type_single_prepared_sample,
@@ -225,7 +274,7 @@ def execute_typing_run(
                 prepared_inputs=prepared_inputs,
             )
 
-            def _worker(sample_entry: Any) -> list:
+            def _worker(sample_entry: Any) -> list[Any]:
                 return [type_single_prepared_sample(shared_ctx, sample_entry)]
         else:
             if backend.lower() in {"kma", "minimap2"} or force_reindex:
@@ -236,9 +285,10 @@ def execute_typing_run(
                     threads=worker_threads,
                     on_result=None,
                 )
+            need_lazy_chew_assigner = _is_chew_policy(call_policy)
             work_items = list(prepared_samples)
 
-            def _worker(sample_entry: Any) -> list:
+            def _worker(sample_entry: Any) -> list[Any]:
                 return run_typing_fn(
                     sample_paths=[sample_entry],
                     **base_kwargs,
@@ -248,23 +298,40 @@ def execute_typing_run(
                 )
 
         pending_sentinel = object()
-        futures: dict[Future[list], int] = {}
-        ordered_results: list[object] = [pending_sentinel for _ in work_items]
+        futures: dict[Future[list[Any]], int] = {}
+        ordered_results: list[Any] = [pending_sentinel for _ in work_items]
         next_flush_idx = 0
         flush_lock = threading.Lock()
         completed_count = 0
 
         def _try_flush() -> None:
-            nonlocal next_flush_idx
+            nonlocal next_flush_idx, chew_assigner
             with flush_lock:
                 while next_flush_idx < len(ordered_results):
                     result = ordered_results[next_flush_idx]
                     if result is pending_sentinel:
                         break
-                    if result is not None:
-                        if chew_assigner is not None:
-                            chew_assigner.assign_result(result)
-                        on_result(result)
+                    if result is not None and _passes_minscore_gate(result, minscore):
+                        if (
+                            chew_assigner is None
+                            and need_lazy_chew_assigner
+                            and getattr(result, "call_policy", None) == "chewbbaca"
+                        ):
+                            chew_assigner = _build_chew_assigner_from_cache(
+                                scheme_name=scheme_name,
+                                provider=provider,
+                                cache_root=cache_root,
+                            )
+                        if (
+                            chew_assigner is not None
+                            and getattr(result, "call_policy", None) == "chewbbaca"
+                        ):
+                            chew_assigner.assign_result(
+                                result,
+                                force_reassign=not is_default_runner,
+                            )
+                        if on_result is not None:
+                            on_result(result)
                     next_flush_idx += 1
 
         task_id = None
@@ -306,7 +373,11 @@ def execute_typing_run(
                     _try_flush()
 
         results = [
-            r for r in ordered_results if r is not pending_sentinel and r is not None
+            r
+            for r in ordered_results
+            if r is not pending_sentinel
+            and r is not None
+            and _passes_minscore_gate(r, minscore)
         ]
         return results
 
@@ -318,29 +389,72 @@ def execute_typing_run(
             assert progress is not None
             task_id = progress.add_task(f"Typing ({backend})", total=total)
         original_on_result = on_result
+        nonlocal_count = [0]
+        handled_ids: set[int] = set()
+        serial_chew_assigner: ChewInferredAssigner | None = None
+        is_chew = _is_chew_policy(call_policy)
+
+        def _assign_serial_chew(result: Any) -> None:
+            nonlocal serial_chew_assigner
+            if not is_chew or getattr(result, "call_policy", None) != "chewbbaca":
+                return
+            if serial_chew_assigner is None:
+                serial_chew_assigner = _build_chew_assigner_from_cache(
+                    scheme_name=scheme_name,
+                    provider=provider,
+                    cache_root=cache_root,
+                )
+            serial_chew_assigner.assign_result(result, force_reassign=True)
 
         def _progress_on_result(result: Any) -> None:
-            original_on_result(result)
+            if original_on_result is not None:
+                original_on_result(result)
             if task_id is not None and progress is not None:
                 nonlocal_count[0] += 1
                 progress.update(task_id, completed=nonlocal_count[0])
 
-        nonlocal_count = [0]
+        def _minscore_on_result(result: Any) -> None:
+            handled_ids.add(id(result))
+            if task_id is not None and progress is not None:
+                nonlocal_count[0] += 1
+                progress.update(task_id, completed=nonlocal_count[0])
+            if not _passes_minscore_gate(result, minscore):
+                return
+            _assign_serial_chew(result)
+            if original_on_result is not None:
+                original_on_result(result)
+
+        effective_on_result: Callable[[Any], None] | None
+        if minscore > 0.0:
+            effective_on_result = _minscore_on_result
+        elif show_progress:
+            effective_on_result = _progress_on_result
+        else:
+            effective_on_result = on_result
 
         results = run_typing_fn(
             sample_paths=prepared_samples,
             **base_kwargs,
             force_reindex=force_reindex,
             threads=threads,
-            on_result=_progress_on_result if show_progress else on_result,
+            on_result=effective_on_result,
         )
 
+    if minscore > 0.0:
+        filtered: list[Any] = []
+        for item in results:
+            if not _passes_minscore_gate(item, minscore):
+                continue
+            if id(item) not in handled_ids:
+                _assign_serial_chew(item)
+            filtered.append(item)
+        return filtered
     return results
 
 
 class _NullCtx:
-    def __enter__(self):
+    def __enter__(self) -> _NullCtx:
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *_args: object) -> None:
         pass
