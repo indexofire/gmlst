@@ -178,12 +178,12 @@ Use `--format pretty` for human-readable terminal output and `--format json` for
 
 ### Backend notes
 
-- All four backends run through [gseek](https://github.com/indexofire/gseek) by default. Set `GMLST_ENGINE=legacy` to use the built-in aligners, or `GMLST_ENGINE=shadow` to run both and compare the calls.
+- All four backends run through [gseek](https://github.com/indexofire/gseek).
 - `typing mlst` and `typing cgmlst` auto-detect common paired FASTQ naming patterns such as `_R1/_R2`, `_1/_2`, and `.1/.2`.
 - `typing cgmlst` uses `minimap2` by default for FASTA assemblies.
 - For FASTQ cgMLST, the CLI follows a KMA-first policy. Use `gmlst typing cgmlst` with KMA for raw reads.
 - FASTQ input auto-switches to KMA for both `mlst` and `cgmlst` modes.
-- `--max-depth` — Subsample FASTQ to a maximum read depth (default 100x, FASTQ only)
+- `--max-depth` (`typing mlst` only) — Subsample FASTQ to a maximum read depth (default 100x, FASTQ only)
 
 ## Data Providers
 
@@ -302,7 +302,6 @@ Key environment variables:
 | Variable | Purpose |
 | --- | --- |
 | `GMLST_CACHE_DIR` | Override the cache root (default: shared `$XDG_DATA_HOME/gmlst`, i.e. `~/.local/share/gmlst`, reused across conda/pixi/venv environments; legacy caches migrate automatically) |
-| `GMLST_ENGINE` | Alignment engine: `gseek` (default), `legacy` (built-in aligners), or `shadow` (run both, compare, return legacy) |
 | `GMLST_TMPDIR` | Override temporary working directory used during typing and refinement |
 | `GMLST_MINIMAP2_FASTA_EMIT_CIGAR` | Emit CIGAR in minimap2 FASTA alignments (1/0) |
 | `GMLST_PUBMLST_BASE_URL` | Override PubMLST API base URL |
@@ -328,7 +327,7 @@ source ~/.config/gmlst/env.sh   # optional: gmlst also reads this file itself
 #                               # when the current shell hasn't sourced it
 ```
 
-Use `gmlst config show` to view all 29 configuration variables with current values and defaults. Secret values such as API keys are masked in this view (`first4****last4`) so they stay out of terminal logs:
+Use `gmlst config show` to view all 41 configuration variables with current values and defaults. Secret values such as API keys are masked in this view (`first4****last4`) so they stay out of terminal logs:
 
 ```bash
 gmlst config show                          # grouped table view (secrets masked)

@@ -71,7 +71,7 @@ Changelog = "https://github.com/indexofire/gmlst/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gmlst"]
-package-data = { "gmlst" = ["data/catalogs/*.json", "data/*.json", "data/*.json.gz", "web/templates/**/*.html", "web/static/**/*"] }
+exclude = ["src/gmlst/web/frontend"]
 
 [tool.hatch.build.targets.sdist]
 include = [

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Duplicate `sample_id` detection.** Passing inputs that resolve to the same
+  `sample_id` (including same-named files across different directories) now
+  raises a clean CLI error instead of silently overwriting or merging results.
+- **Novel allele profile handling.** The novel allele workflow now records
+  `closest`, `partial`, and sequence-less `novel` calls as `-` with a warning
+  instead of substituting template allele IDs, and duplicate novel alleles
+  return bare `nX` tokens.
+- **Sample ID normalization for GenBank/EMBL and multi-suffix inputs.**
+  GenBank/EMBL inputs now yield clean sample IDs without a temporary `0_`
+  prefix or source extension, and multi-suffix filenames such as
+  `strain.fa.fasta` strip at most one sequence suffix (`strain.fa`).
+
+### Security
+
+- **Loopback `Host` allowlist for `gmlst visual web`.** When bound to
+  `127.0.0.1`, `localhost`, or `::1`, the local web server enforces a loopback
+  `Host` allowlist and returns a `403` JSON error for disallowed `Host`
+  headers.
+- **Authenticated downloads force `requests`.** Passing an explicit
+  `--download-tool` with authentication headers now forces the Python
+  `requests` backend, preventing credential leaks in process `argv` or
+  silently dropped headers.
+
 ## [0.6.4] - 2026-12-06
 
 ### Changed

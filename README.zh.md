@@ -89,7 +89,7 @@ gmlst scheme list --pager
 gmlst scheme list -p pubmlst
 
 # 下载方案到本地缓存
-gmlst scheme download -s saureus_1
+gmlst scheme download saureus_1
 
 # 更新所有已缓存的方案：先列出清单，再请求 Y/N 确认
 gmlst scheme update -a
@@ -167,12 +167,12 @@ sample2.fasta   saureus_1   -   1     ~2    3?    -    1    1    1
 
 ### 后端说明
 
-- 四种后端默认全部通过 [gseek](https://github.com/indexofire/gseek) 运行。设置 `GMLST_ENGINE=legacy` 可退回内置比对器，设置 `GMLST_ENGINE=shadow` 则两套都跑并比较调用结果。
+- 四种后端全部通过 [gseek](https://github.com/indexofire/gseek) 运行。
 - `typing mlst` 和 `typing cgmlst` 会自动识别常见双端 FASTQ 命名模式，例如 `_R1/_R2`、`_1/_2`、`.1/.2`。
 - `typing cgmlst` 在 FASTA 组装输入时默认使用 `minimap2`。
 - 对于 FASTQ cgMLST，CLI 采用 KMA-first 策略，chew 风格 cgMLST 模式主要面向 FASTA 场景。
 - FASTQ 输入会自动切换到 KMA 后端（`mlst` 和 `cgmlst` 均如此）。
-- `--max-depth` — 对 FASTQ 进行最大读深子采样（默认 100x，仅限 FASTQ）
+- `--max-depth`（仅限 `typing mlst`）— 对 FASTQ 进行最大读深子采样（默认 100x，仅限 FASTQ）
 
 ## 数据提供方
 
@@ -197,7 +197,7 @@ gmlst scheme list -p enterobase -t cgmlst
 gmlst scheme list -p local
 
 # 查看具体一个 scheme 的信息：saureus_1
-gmlst scheme show -s saureus_1
+gmlst scheme show saureus_1
 ```
 
 ## Novel 数据工作流
@@ -215,10 +215,10 @@ gmlst utils extract -i typing_results.json --novel-allele --novel-profile --data
 gmlst scheme create -t mlst -s saureus_1 --data-dir novel_data --desc "Lab collection 2024"
 
 # 4. 后续追加更多 novel 数据
-gmlst scheme update-custom -s custom_1 --data-dir more_novel_data
+gmlst scheme update-custom custom_1 --data-dir more_novel_data
 
 # 5. 导出到 GrapeTree 或 MST 下游分析
-gmlst scheme export -s custom_1 --format grapetree -o custom_1_grapetree.tsv
+gmlst scheme export custom_1 --format grapetree -o custom_1_grapetree.tsv
 ```
 
 如果你只有 TSV 分型结果，但仍保留原始样本文件，也可以走 TSV fallback：
@@ -325,7 +325,7 @@ gmlst config get GMLST_CACHE_DIR --format json
 
 | 变量 | 作用 |
 | --- | --- |
-| `GMLST_CACHE_DIR` | 覆盖缓存根目录（自动检测：conda 环境使用 `$CONDA_PREFIX/share/gmlst`，venv 使用 `$VIRTUAL_ENV/.cache/gmlst`，默认 `~/.cache/gmlst`） |
+| `GMLST_CACHE_DIR` | 覆盖缓存根目录（默认共享目录 `$XDG_DATA_HOME/gmlst`，即 `~/.local/share/gmlst`，跨 conda/pixi/venv 环境复用；旧版缓存会自动迁移） |
 | `GMLST_TMPDIR` | 覆盖分型与精修阶段使用的临时目录 |
 | `GMLST_PUBMLST_BASE_URL` | 覆盖 PubMLST API 基础地址 |
 | `GMLST_PASTEUR_BASE_URL` | 覆盖 Pasteur BIGSdb API 基础地址 |
@@ -339,7 +339,7 @@ gmlst config get GMLST_CACHE_DIR --format json
 示例：
 
 ```bash
-export GMLST_CACHE_DIR="$HOME/.cache/gmlst"
+export GMLST_CACHE_DIR="$HOME/.local/share/gmlst"
 export GMLST_TMPDIR="$PWD/.tmp/gmlst"
 export GMLST_PUBMLST_BASE_URL="https://rest.pubmlst.org/db"
 export GMLST_PASTEUR_BASE_URL="https://bigsdb.pasteur.fr/api/db"
