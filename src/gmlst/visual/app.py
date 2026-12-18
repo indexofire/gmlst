@@ -33,6 +33,14 @@ def _json_http_error(exc: HTTPException) -> tuple[Any, int]:
     return jsonify({"error": exc.description or exc.name}), exc.code or 500
 
 
+def _json_unexpected_error(exc: Exception) -> tuple[Any, int]:
+    """Render uncaught exceptions as JSON 500 instead of Werkzeug HTML."""
+    if isinstance(exc, HTTPException):
+        return _json_http_error(exc)
+    current_app.logger.exception("Unhandled error in visual web app")
+    return jsonify({"error": "Internal server error"}), 500
+
+
 def _reject_oversized_bodies() -> None:
     """Reject bodies above MAX_CONTENT_LENGTH before any view reads them.
 
@@ -159,6 +167,7 @@ def create_visual_app(
         werkzeug_logger.addFilter(_QuietNotFoundFilter())
 
     app.register_error_handler(HTTPException, _json_http_error)
+    app.register_error_handler(Exception, _json_unexpected_error)
     app.before_request(_reject_oversized_bodies)
     app.before_request(_enforce_same_origin)
     app.after_request(_set_security_headers)

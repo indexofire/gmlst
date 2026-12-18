@@ -96,45 +96,49 @@ def api_mst() -> tuple[Any, int]:
         current_app.logger.exception("MST generation failed", exc_info=exc)
         return jsonify({"error": "MST generation failed"}), 500
 
-    nodes, cluster_summary = _cluster_nodes(
-        nodes,
-        edges,
-        threshold=cluster_threshold,
-    )
-    sample_count = sum(int(node.get("member_count", 1)) for node in nodes)
-    root_id = _choose_root_id(nodes, edges)
-    suggested_color_fields, default_color_field = _suggest_color_fields(
-        nodes,
-        metadata_fields,
-    )
+    try:
+        nodes, cluster_summary = _cluster_nodes(
+            nodes,
+            edges,
+            threshold=cluster_threshold,
+        )
+        sample_count = sum(int(node.get("member_count", 1)) for node in nodes)
+        root_id = _choose_root_id(nodes, edges)
+        suggested_color_fields, default_color_field = _suggest_color_fields(
+            nodes,
+            metadata_fields,
+        )
 
-    return (
-        jsonify(
-            {
-                "nodes": nodes,
-                "edges": edges,
-                "table_rows": _build_table_rows(nodes),
-                "cluster_summary": cluster_summary,
-                "metadata_fields": metadata_fields,
-                "sample_count": sample_count,
-                "node_count": len(nodes),
-                "edge_count": len(edges),
-                "aggregate_profiles": aggregate_profiles,
-                "layout": {
-                    "root_id": root_id,
-                    "mode": "cluster-aware-tree",
-                    "node_size_metric": "member_count",
-                },
-                "export": {
-                    "schema_version": EXPORT_SCHEMA_VERSION,
-                    "formats": ["graph-json", "session-json"],
-                },
-                "suggested_color_fields": suggested_color_fields,
-                "default_color_field": default_color_field,
-            }
-        ),
-        200,
-    )
+        return (
+            jsonify(
+                {
+                    "nodes": nodes,
+                    "edges": edges,
+                    "table_rows": _build_table_rows(nodes),
+                    "cluster_summary": cluster_summary,
+                    "metadata_fields": metadata_fields,
+                    "sample_count": sample_count,
+                    "node_count": len(nodes),
+                    "edge_count": len(edges),
+                    "aggregate_profiles": aggregate_profiles,
+                    "layout": {
+                        "root_id": root_id,
+                        "mode": "cluster-aware-tree",
+                        "node_size_metric": "member_count",
+                    },
+                    "export": {
+                        "schema_version": EXPORT_SCHEMA_VERSION,
+                        "formats": ["graph-json", "session-json"],
+                    },
+                    "suggested_color_fields": suggested_color_fields,
+                    "default_color_field": default_color_field,
+                }
+            ),
+            200,
+        )
+    except Exception as exc:
+        current_app.logger.exception("MST post-processing failed", exc_info=exc)
+        return jsonify({"error": "MST generation failed"}), 500
 
 
 @api_bp.post("/api/distance-matrix")
@@ -183,29 +187,35 @@ def api_distance_matrix() -> tuple[Any, int]:
         current_app.logger.exception("Distance matrix generation failed", exc_info=exc)
         return jsonify({"error": "Distance matrix generation failed"}), 500
 
-    nodes, cluster_summary = _cluster_nodes_by_matrix(
-        nodes,
-        matrix,
-        threshold=cluster_threshold,
-    )
+    try:
+        nodes, cluster_summary = _cluster_nodes_by_matrix(
+            nodes,
+            matrix,
+            threshold=cluster_threshold,
+        )
 
-    return (
-        jsonify(
-            {
-                "labels": labels,
-                "matrix": matrix,
-                "table_rows": _build_table_rows(nodes),
-                "cluster_summary": cluster_summary,
-                "metadata_fields": metadata_fields,
-                "aggregate_profiles": aggregate_profiles,
-                "export": {
-                    "schema_version": EXPORT_SCHEMA_VERSION,
-                    "formats": ["matrix-json"],
-                },
-            }
-        ),
-        200,
-    )
+        return (
+            jsonify(
+                {
+                    "labels": labels,
+                    "matrix": matrix,
+                    "table_rows": _build_table_rows(nodes),
+                    "cluster_summary": cluster_summary,
+                    "metadata_fields": metadata_fields,
+                    "aggregate_profiles": aggregate_profiles,
+                    "export": {
+                        "schema_version": EXPORT_SCHEMA_VERSION,
+                        "formats": ["matrix-json"],
+                    },
+                }
+            ),
+            200,
+        )
+    except Exception as exc:
+        current_app.logger.exception(
+            "Distance matrix post-processing failed", exc_info=exc
+        )
+        return jsonify({"error": "Distance matrix generation failed"}), 500
 
 
 @api_bp.post("/api/locus-diff")
@@ -238,6 +248,7 @@ def api_locus_diff() -> tuple[Any, int]:
             multicopy_as_missing=multicopy_as_missing,
             metadata_text=metadata_text,
         )
+        return jsonify(diff), 200
     except RequestEntityTooLarge:
         raise
     except ValueError as exc:
@@ -245,8 +256,6 @@ def api_locus_diff() -> tuple[Any, int]:
     except Exception as exc:
         current_app.logger.exception("Locus diff generation failed", exc_info=exc)
         return jsonify({"error": "Locus diff generation failed"}), 500
-
-    return jsonify(diff), 200
 
 
 @api_bp.post("/api/allele-heatmap")
@@ -284,23 +293,29 @@ def api_allele_heatmap() -> tuple[Any, int]:
         current_app.logger.exception("Allele heatmap generation failed", exc_info=exc)
         return jsonify({"error": "Allele heatmap generation failed"}), 500
 
-    return (
-        jsonify(
-            {
-                "labels": labels,
-                "loci": loci,
-                "cells": cells,
-                "table_rows": _build_table_rows(nodes),
-                "metadata_fields": metadata_fields,
-                "aggregate_profiles": aggregate_profiles,
-                "export": {
-                    "schema_version": EXPORT_SCHEMA_VERSION,
-                    "formats": ["heatmap-json"],
-                },
-            }
-        ),
-        200,
-    )
+    try:
+        return (
+            jsonify(
+                {
+                    "labels": labels,
+                    "loci": loci,
+                    "cells": cells,
+                    "table_rows": _build_table_rows(nodes),
+                    "metadata_fields": metadata_fields,
+                    "aggregate_profiles": aggregate_profiles,
+                    "export": {
+                        "schema_version": EXPORT_SCHEMA_VERSION,
+                        "formats": ["heatmap-json"],
+                    },
+                }
+            ),
+            200,
+        )
+    except Exception as exc:
+        current_app.logger.exception(
+            "Allele heatmap post-processing failed", exc_info=exc
+        )
+        return jsonify({"error": "Allele heatmap generation failed"}), 500
 
 
 @api_bp.post("/api/compare-results")
@@ -317,6 +332,7 @@ def api_compare_results() -> tuple[Any, int]:
         validate_tsv_scale(left_tsv)
         validate_tsv_scale(right_tsv)
         comparison = build_result_comparison_from_tsv(left_tsv, right_tsv)
+        return jsonify(comparison), 200
     except RequestEntityTooLarge:
         raise
     except ValueError as exc:
@@ -325,13 +341,15 @@ def api_compare_results() -> tuple[Any, int]:
         current_app.logger.exception("Result comparison failed", exc_info=exc)
         return jsonify({"error": "Result comparison failed"}), 500
 
-    return jsonify(comparison), 200
-
 
 @api_bp.get("/api/schemes")
 def api_schemes() -> tuple[Any, int]:
     """GET locally cached MLST/cgMLST schemes available for sequence diffs."""
-    return jsonify({"schemes": list_available_schemes()}), 200
+    try:
+        return jsonify({"schemes": list_available_schemes()}), 200
+    except Exception as exc:
+        current_app.logger.exception("Scheme listing failed", exc_info=exc)
+        return jsonify({"error": "Scheme listing failed"}), 500
 
 
 @api_bp.post("/api/pair-detail")
@@ -372,6 +390,7 @@ def api_pair_detail() -> tuple[Any, int]:
             allele_fasta=allele_fasta,
             focus_locus=focus_locus,
         )
+        return jsonify(detail), 200
     except RequestEntityTooLarge:
         raise
     except ValueError as exc:
@@ -379,5 +398,3 @@ def api_pair_detail() -> tuple[Any, int]:
     except Exception as exc:
         current_app.logger.exception("Pair detail generation failed", exc_info=exc)
         return jsonify({"error": "Pair detail generation failed"}), 500
-
-    return jsonify(detail), 200

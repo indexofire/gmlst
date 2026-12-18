@@ -64,25 +64,37 @@ _MAX_COMBINED_CELLS = 2_000_000
 _MAX_MST_CELLS = 50_000_000
 
 
+def _strip_utf8_bom(text: str) -> str:
+    """Strip a leading UTF-8 BOM (``\\ufeff``) if present."""
+    return text.removeprefix("\ufeff")
+
+
 def profile_scale(tsv_text: str) -> tuple[int, int]:
     """Return ``(sample_count, loci_count)`` from a profile TSV header.
 
     Blank lines are not samples, and metadata columns are not loci: counting
     them inflated the guards by one per blank line / metadata column.
     """
-    lines = tsv_text.splitlines()
+    cleaned_text = _strip_utf8_bom(tsv_text)
+    lines = cleaned_text.splitlines()
     if not lines:
         return 0, 0
-    header_line = next((line for line in lines if line.strip()), "")
-    if not header_line:
+    header_entry = next(
+        ((idx, line) for idx, line in enumerate(lines) if line.strip()),
+        None,
+    )
+    if header_entry is None:
         return 0, 0
-    delimiter = _sniff_delimiter(tsv_text)
+    header_index, header_line = header_entry
+    delimiter = _sniff_delimiter(cleaned_text)
     header_cols = header_line.split(delimiter)
+    if header_cols:
+        header_cols[0] = _strip_utf8_bom(header_cols[0])
     sample_key = _sample_key_for(header_cols)
     loci_count = sum(
         1 for name in header_cols if name not in META_COLUMNS and name != sample_key
     )
-    sample_count = sum(1 for line in lines[1:] if line.strip())
+    sample_count = sum(1 for line in lines[header_index + 1 :] if line.strip())
     return sample_count, loci_count
 
 
@@ -364,7 +376,8 @@ def _metadata_fields_for(fieldnames: list[str], sample_key: str) -> list[str]:
 
 
 def _sniff_delimiter(text: str) -> str:
-    sample = "\n".join(line for line in text.splitlines()[:10] if line.strip())
+    cleaned = _strip_utf8_bom(text)
+    sample = "\n".join(line for line in cleaned.splitlines()[:10] if line.strip())
     if not sample:
         return "\t"
     try:
@@ -381,8 +394,9 @@ def _parse_metadata_text(
     if metadata_text is None or not metadata_text.strip():
         return {}, []
 
-    delimiter = _sniff_delimiter(metadata_text)
-    reader = csv.DictReader(io.StringIO(metadata_text), delimiter=delimiter)
+    cleaned_text = _strip_utf8_bom(metadata_text)
+    delimiter = _sniff_delimiter(cleaned_text)
+    reader = csv.DictReader(io.StringIO(cleaned_text), delimiter=delimiter)
     if not reader.fieldnames:
         raise ValueError("Metadata must include a header")
 
@@ -413,12 +427,19 @@ def _merge_metadata(
     return merged
 
 
+def _is_bare_allele_token(token: str) -> bool:
+    """True if *token* (decorations stripped) is a numeric or novel (``n1``) ID."""
+    if token.isdigit():
+        return True
+    return len(token) >= 2 and token[0] in ("n", "N") and token[1:].isdigit()
+
+
 def _is_allele_like(value: str | None) -> bool:
     """True if *value* plausibly represents an allele call."""
     v = (value or "").strip()
     if not v or is_missing(v):
         return True  # blank or missing-allele token (-, 0, N, LNF, ...)
-    if v.isdigit():
+    if _is_bare_allele_token(v):
         return True
     if v in ("-", "--"):
         return True
@@ -426,8 +447,11 @@ def _is_allele_like(value: str | None) -> bool:
         return True
     if v.endswith(("?", "*")):
         return True
-    # Comma-separated multi-allele calls
-    return all(part.strip().lstrip("~").rstrip("?*").isdigit() for part in v.split(","))
+    # Comma-separated multi-allele calls (e.g. "1,2", "1,n1", "~1,2*")
+    return all(
+        _is_bare_allele_token(part.strip().lstrip("~").rstrip("?*"))
+        for part in v.split(",")
+    )
 
 
 def _detect_non_allele_columns(
@@ -456,8 +480,9 @@ def _parse_rows(
     extra_metadata_fields: list[str],
     multicopy_as_missing: bool = False,
 ) -> tuple[list[MstNode], list[str], list[str]]:
-    delimiter = _sniff_delimiter(tsv_text)
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter=delimiter)
+    cleaned_text = _strip_utf8_bom(tsv_text)
+    delimiter = _sniff_delimiter(cleaned_text)
+    reader = csv.DictReader(io.StringIO(cleaned_text), delimiter=delimiter)
     if not reader.fieldnames:
         raise ValueError("TSV must include a header")
 
@@ -645,7 +670,19 @@ def _restore_duplicate_leaves(
         raise ValueError(f"Unsupported MST method: {method!r}")
 
     grouped_profiles = _group_profiles(nodes)
-    representative_nodes = [members[0] for members in grouped_profiles]
+    # Pass true profile multiplicities via representative_nodes.members so
+    # GrapeTree solvers (v2 harmonic weights, classic eBURST weights) match
+    # fast_mst and GrapeTree semantics before zero-weight leaves re-attach.
+    representative_nodes = [
+        MstNode(
+            label=members[0].label,
+            profile=members[0].profile,
+            metadata=members[0].metadata,
+            members=tuple(member.label for member in members),
+            profile_key=members[0].profile_key,
+        )
+        for members in grouped_profiles
+    ]
 
     representative_edges = build_fn(
         representative_nodes,

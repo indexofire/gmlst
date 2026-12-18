@@ -15,6 +15,28 @@ from gmlst.visual._cli_helpers import (
 )
 
 
+def _resolve_meta_columns(
+    base_columns: list[str],
+    metadata_fields: list[str],
+    *,
+    prefix: str = "",
+) -> list[tuple[str, str]]:
+    """Map metadata fields to unique export columns without colliding with base keys."""
+    used = set(base_columns)
+    resolved: list[tuple[str, str]] = []
+    for field in metadata_fields:
+        candidate = f"{prefix}{field}"
+        if candidate in used:
+            candidate = f"{prefix}meta_{field}"
+            suffix = 2
+            while candidate in used:
+                candidate = f"{prefix}meta_{field}_{suffix}"
+                suffix += 1
+        used.add(candidate)
+        resolved.append((field, candidate))
+    return resolved
+
+
 def emit_export_payload(
     *,
     kind: str,
@@ -71,6 +93,21 @@ def emit_export_payload(
 
     if kind == "mst":
         node_meta, metadata_fields = _meta_map()
+        base_columns = ["source_label", "target_label", "weight", "asymmetric_weight"]
+        source_meta_cols = (
+            _resolve_meta_columns(base_columns, metadata_fields, prefix="source_")
+            if include_meta
+            else []
+        )
+        target_meta_cols = (
+            _resolve_meta_columns(
+                [*base_columns, *(col for _field, col in source_meta_cols)],
+                metadata_fields,
+                prefix="target_",
+            )
+            if include_meta
+            else []
+        )
         rows = [
             {
                 "source_label": edge["source_label"],
@@ -78,24 +115,25 @@ def emit_export_payload(
                 "weight": edge["weight"],
                 "asymmetric_weight": edge["asymmetric_weight"],
                 **{
-                    f"source_{field}": node_meta.get(str(edge["source_label"]), {}).get(
+                    col_name: node_meta.get(str(edge["source_label"]), {}).get(
                         field, ""
                     )
-                    for field in metadata_fields
+                    for field, col_name in source_meta_cols
                 },
                 **{
-                    f"target_{field}": node_meta.get(str(edge["target_label"]), {}).get(
+                    col_name: node_meta.get(str(edge["target_label"]), {}).get(
                         field, ""
                     )
-                    for field in metadata_fields
+                    for field, col_name in target_meta_cols
                 },
             }
             for edge in payload["edges"]
         ]
-        columns = ["source_label", "target_label", "weight", "asymmetric_weight"]
-        if include_meta:
-            columns.extend([f"source_{field}" for field in metadata_fields])
-            columns.extend([f"target_{field}" for field in metadata_fields])
+        columns = [
+            *base_columns,
+            *(col for _field, col in source_meta_cols),
+            *(col for _field, col in target_meta_cols),
+        ]
         emit_rows_by_format(
             rows=rows,
             columns=_selected_columns(rows, columns),
@@ -115,18 +153,17 @@ def emit_export_payload(
         labels = payload["labels"]
         rows = matrix_rows(labels, payload["matrix"])
         node_meta, metadata_fields = _meta_map()
+        base_columns = ["sample_id", *labels]
+        meta_cols = (
+            _resolve_meta_columns(base_columns, metadata_fields) if include_meta else []
+        )
         if include_meta:
             for row in rows:
                 sample_id = str(row["sample_id"])
-                row.update(
-                    {
-                        field: node_meta.get(sample_id, {}).get(field, "")
-                        for field in metadata_fields
-                    }
-                )
-        columns = ["sample_id", *labels]
-        if include_meta:
-            columns.extend(metadata_fields)
+                sample_meta = node_meta.get(sample_id, {})
+                for field, col_name in meta_cols:
+                    row[col_name] = sample_meta.get(field, "")
+        columns = [*base_columns, *(col for _field, col in meta_cols)]
         emit_rows_by_format(
             rows=rows,
             columns=_selected_columns(rows, columns),
@@ -146,18 +183,17 @@ def emit_export_payload(
         loci = payload["loci"]
         rows = heatmap_rows(labels, loci, payload["cells"])
         node_meta, metadata_fields = _meta_map()
+        base_columns = ["sample_id", *loci]
+        meta_cols = (
+            _resolve_meta_columns(base_columns, metadata_fields) if include_meta else []
+        )
         if include_meta:
             for row in rows:
                 sample_id = str(row["sample_id"])
-                row.update(
-                    {
-                        field: node_meta.get(sample_id, {}).get(field, "")
-                        for field in metadata_fields
-                    }
-                )
-        columns = ["sample_id", *loci]
-        if include_meta:
-            columns.extend(metadata_fields)
+                sample_meta = node_meta.get(sample_id, {})
+                for field, col_name in meta_cols:
+                    row[col_name] = sample_meta.get(field, "")
+        columns = [*base_columns, *(col for _field, col in meta_cols)]
         emit_rows_by_format(
             rows=rows,
             columns=_selected_columns(rows, columns),

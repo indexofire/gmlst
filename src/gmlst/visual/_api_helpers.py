@@ -5,17 +5,44 @@ from __future__ import annotations
 from typing import Any
 
 from flask import request
-from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+from werkzeug.exceptions import (
+    BadRequest,
+    RequestEntityTooLarge,
+    UnsupportedMediaType,
+)
 
 EXPORT_SCHEMA_VERSION = "gmlst-visual-export-v1"
 _BOOL_TRUE = {"1", "true", "yes", "on"}
 _BOOL_FALSE = {"0", "false", "no", "off"}
 
 
+def _check_chunked_body_limit() -> None:
+    """Enforce ``MAX_CONTENT_LENGTH`` on streaming bodies without Content-Length.
+
+    Werkzeug's ``LimitedStream.readall()`` stops at ``max_content_length``
+    without attempting a read past the cap, so an oversized chunked JSON
+    request would otherwise truncate and fail with ``BadRequest`` (400)
+    instead of ``RequestEntityTooLarge`` (413).
+    """
+    max_length = request.max_content_length
+    if max_length is None or request.content_length is not None:
+        return
+    if "wsgi.input_terminated" not in request.environ:
+        return
+    raw = request.get_data(cache=True)
+    if len(raw) > max_length:
+        raise RequestEntityTooLarge()
+    if len(raw) == max_length:
+        raw_input = request.environ.get("wsgi.input")
+        if raw_input is not None and raw_input.read(1):
+            raise RequestEntityTooLarge()
+
+
 def _require_payload_dict() -> dict[str, Any]:
+    _check_chunked_body_limit()
     try:
         payload = request.get_json(silent=False)
-    except HTTPException as exc:
+    except (BadRequest, UnsupportedMediaType) as exc:
         raise ValueError(f"Invalid JSON body: {exc}") from exc
     if payload is None:
         raise ValueError("JSON body is required")
@@ -118,7 +145,7 @@ def _choose_root_id(
         while stack:
             current, parent, d = stack.pop()
             for nxt, weight in adjacency.get(current, []):
-                if nxt == parent:
+                if nxt == parent or nxt in dist:
                     continue
                 dist[nxt] = d + weight
                 stack.append((nxt, current, d + weight))
@@ -139,10 +166,12 @@ def _choose_root_id(
     stack = [(root, -1)]
     while stack:
         node_id, par = stack.pop()
+        if node_id in parent_of:
+            continue
         parent_of[node_id] = par
         order.append(node_id)
         for nxt, _weight in adjacency.get(node_id, []):
-            if nxt != par:
+            if nxt != par and nxt not in parent_of:
                 stack.append((nxt, node_id))
 
     for nid in node_ids:

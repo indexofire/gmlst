@@ -262,7 +262,8 @@ def test_fast_eburst_weights_match_reference_below_cap() -> None:
     groups = [int(value) for value in rng.integers(1, 4, size=n)]
 
     fast = fast_mst._eburst_weights(dist, groups)
-    expected = np.asarray(reference(dist.tolist(), groups), dtype=np.float32)
+    expected = np.asarray(reference(dist.tolist(), groups), dtype=np.float64)
+    assert fast.dtype == np.float64
     assert np.array_equal(fast, expected)
 
 

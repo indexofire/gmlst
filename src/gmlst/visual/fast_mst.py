@@ -37,6 +37,7 @@ from gmlst.visual.mst_shared import (
     _parse_metadata_text,
     _sample_key_for,
     _sniff_delimiter,
+    _strip_utf8_bom,
     is_missing,
     normalize_allele,
 )
@@ -135,13 +136,13 @@ def parse_packed_table(
         raise ValueError("No TSV content provided")
 
     metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
-    delimiter = _sniff_delimiter(tsv_text)
-    reader = csv.reader(io.StringIO(tsv_text), delimiter=delimiter)
+    cleaned_text = _strip_utf8_bom(tsv_text)
+    delimiter = _sniff_delimiter(cleaned_text)
+    reader = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
     header = next(reader, None)
     if not header:
         raise ValueError("TSV must include a header")
-    if header[0].startswith("\ufeff"):
-        header[0] = header[0][1:]
+    header[0] = _strip_utf8_bom(header[0])
     sample_key = _sample_key_for(header)
     sample_index = header.index(sample_key)
     locus_indexes = [
@@ -296,6 +297,42 @@ def _numba_kernel(numba: Any) -> Any:
     return kernel
 
 
+def _packed_numba_kernel(numba: Any) -> Any:
+    """Fused float64 distance kernel packing ``(rint << 1) | (rint - trunc)``."""
+
+    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
+    def kernel(codes: np.ndarray, out: np.ndarray, block: int) -> None:
+        n, locus_count = codes.shape
+        blocks = (n + block - 1) // block
+        for block_index in numba.prange(blocks):
+            start = block_index * block
+            stop = min(start + block, n)
+            for left in range(start, stop):
+                left_codes = codes[left]
+                for right in range(left + 1, n):
+                    right_codes = codes[right]
+                    differences = 0
+                    comparable = 0
+                    for locus in range(locus_count):
+                        a = left_codes[locus]
+                        b = right_codes[locus]
+                        if a and b:
+                            comparable += 1
+                            if a != b:
+                                differences += 1
+                    if comparable > 0:
+                        value = (differences + 0.01) * locus_count / (comparable + 0.01)
+                    else:
+                        value = float(locus_count)
+                    rounded = np.int32(np.rint(value))
+                    trunc = np.int32(value)
+                    packed = np.int32((rounded << 1) | (rounded - trunc))
+                    out[left, right] = packed
+                    out[right, left] = packed
+
+    return kernel
+
+
 class _KernelState(StrEnum):
     UNINITIALIZED = "uninitialized"
     READY = "ready"
@@ -303,7 +340,7 @@ class _KernelState(StrEnum):
 
 
 _KERNEL_LOCK = threading.Lock()
-_KERNEL_STATES: dict[int, tuple[_KernelState, Any]] = {}
+_KERNEL_STATES: dict[tuple[str, int], tuple[_KernelState, Any]] = {}
 
 
 def _emit_numba_warning_locked() -> None:
@@ -321,21 +358,66 @@ def _log_numba_fallback() -> None:
         _emit_numba_warning_locked()
 
 
-def _get_or_compile_kernel(itemsize: int) -> Any:
+def _get_or_compile_kernel(itemsize: int, *, packed: bool = False) -> Any:
     """Thread-safe lookup/compile for the numba distance kernel."""
+    state_key = ("packed_int32" if packed else "float32", itemsize)
     with _KERNEL_LOCK:
-        entry = _KERNEL_STATES.get(itemsize)
+        entry = _KERNEL_STATES.get(state_key)
         if entry is not None:
             state, kernel = entry
             return kernel if state is _KernelState.READY else None
         try:
-            kernel = _numba_kernel(_NUMBA)
+            kernel = _packed_numba_kernel(_NUMBA) if packed else _numba_kernel(_NUMBA)
         except Exception:  # pragma: no cover - depends on the numba build
-            _KERNEL_STATES[itemsize] = (_KernelState.COMPILE_FAILED, None)
+            _KERNEL_STATES[state_key] = (_KernelState.COMPILE_FAILED, None)
             _emit_numba_warning_locked()
             return None
-        _KERNEL_STATES[itemsize] = (_KernelState.READY, kernel)
+        _KERNEL_STATES[state_key] = (_KernelState.READY, kernel)
         return kernel
+
+
+def _packed_distance_matrix(codes: np.ndarray) -> np.ndarray:
+    """Exact float64-rounded and truncated distances packed into ``int32``.
+
+    Each entry stores ``(rint(d) << 1) | (rint(d) - int(d))`` where ``d`` is
+    computed in ``float64``. Because ``rint(d) - int(d)`` is always 0 or 1
+    for non-negative distances, one 4-byte matrix preserves both exact
+    ``float64`` truncation (for eBURST histograms) and exact ``float64``
+    banker's rounding (for Prim costs) without doubling memory.
+    """
+    n = int(codes.shape[0])
+    out = np.zeros((n, n), dtype=np.int32)
+    if n <= 1:
+        return out
+    if _NUMBA is not None:
+        key = int(codes.dtype.itemsize)
+        kernel = _get_or_compile_kernel(key, packed=True)
+        if kernel is not None:
+            try:
+                kernel(codes, out, _NUMBA_BLOCK)
+                return out
+            except Exception:  # pragma: no cover - depends on the numba build
+                _log_numba_fallback()
+                out.fill(0)
+
+    locus_count = int(codes.shape[1])
+    for row in range(n - 1):
+        left_codes = codes[row]
+        others = codes[row + 1 :]
+        both = (left_codes[None, :] != 0) & (others != 0)
+        differences = ((left_codes[None, :] != others) & both).sum(axis=1)
+        comparable = both.sum(axis=1)
+        values = np.where(
+            comparable > 0,
+            (differences + 0.01) * locus_count / (comparable + 0.01),
+            float(locus_count),
+        )
+        rounded = np.rint(values).astype(np.int32)
+        trunc = values.astype(np.int32)
+        packed = (rounded << 1) | (rounded - trunc)
+        out[row, row + 1 :] = packed
+        out[row + 1 :, row] = packed
+    return out
 
 
 def _distance_matrix(codes: np.ndarray) -> np.ndarray:
@@ -377,23 +459,32 @@ def _eburst_weights(
     dist: np.ndarray,
     group_sizes: list[int],
     max_bins: int = 32,
+    *,
+    packed: bool = False,
 ) -> np.ndarray:
-    """eBURST-style ranks from capped distance histograms.
+    """eBURST-style ranks from capped distance histograms (``float64``).
 
     Mirrors ``mst_grapetree._eburst_weights``: distance ``d`` feeds bin
     ``d + 1`` (bin 0 is the group size), distances are truncated like
     ``int()``, the diagonal is excluded, and distances above the cap fold
     into the last bin instead of being dropped. Histograms are built one row
     at a time so a 15k-node matrix never needs a second int32 copy.
+
+    When *packed* is True, *dist* is an ``int32`` matrix from
+    :func:`_packed_distance_matrix` storing ``(rint << 1) | (rint - trunc)``.
     """
     n = int(dist.shape[0])
     if n <= 1:
-        return np.zeros(n, dtype=np.float32)
-    max_distance = int(float(dist.max()))
+        return np.zeros(n, dtype=np.float64)
+    max_distance = int(int(dist.max()) >> 1) if packed else int(float(dist.max()))
     bins = int(min(max_bins, max_distance))
     counts = np.zeros((bins + 2, n), dtype=np.int32)
     for index in range(n):
-        values = dist[index].astype(np.int32)
+        if packed:
+            row = dist[index]
+            values = (row >> 1) - (row & 1)
+        else:
+            values = dist[index].astype(np.int32)
         np.minimum(values, bins, out=values)
         # The matrix diagonal is 0; send it past the cap so it is ignored.
         values[index] = bins + 1
@@ -403,25 +494,37 @@ def _eburst_weights(
     keys = [-counts[0]]
     keys.extend(-counts[bin_index] for bin_index in range(bins + 1, 0, -1))
     order = np.lexsort(tuple(keys))
-    weights = np.empty(n, dtype=np.float32)
-    weights[order] = np.arange(n, dtype=np.float32) / n
+    weights = np.empty(n, dtype=np.float64)
+    weights[order] = np.arange(n, dtype=np.float64) / float(n)
     return weights
 
 
-def _prim_mst(cost: np.ndarray) -> np.ndarray:
-    """Prim's MST over a dense cost matrix; returns the parent of each node."""
+def _prim_mst(
+    cost: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> np.ndarray:
+    """Prim's MST over a dense cost matrix; returns the parent of each node.
+
+    When *weights* (1D ``float64`` eBURST ranks) is provided, per-row costs
+    are evaluated in ``float64`` as
+    ``cost[node].astype(np.float64) + (weights[node] + weights) * 0.5`` so
+    dense 4-byte matrices keep eBURST tie-breaking exact at large distances.
+    """
     n = int(cost.shape[0])
     parent = np.full(n, -1, dtype=np.int32)
     if n <= 1:
         return parent
     in_tree = np.zeros(n, dtype=bool)
-    best = np.full(n, np.inf, dtype=np.float32)
+    best = np.full(n, np.inf, dtype=np.float64)
     best[0] = 0.0
     for _ in range(n):
         node = int(np.argmin(best))
         in_tree[node] = True
         best[node] = np.inf
-        row = cost[node]
+        if weights is not None:
+            row = cost[node].astype(np.float64) + (weights[node] + weights) * 0.5
+        else:
+            row = cost[node].astype(np.float64, copy=False)
         better = (~in_tree) & (row < best)
         best[better] = row[better]
         parent[better] = node
@@ -628,24 +731,23 @@ def build_fast_mst(
     edge_specs: list[tuple[int, int, float]] = []
     if len(group_members) > 1:
         if method == "grapetree_classic":
-            distances = _distance_matrix(codes)
+            packed_dist = _packed_distance_matrix(codes)
             weights = _eburst_weights(
-                distances,
+                packed_dist,
                 [len(members) for members in group_members],
+                packed=True,
             )
-            costs = distances
-            np.rint(costs, out=costs)
-            for start in range(0, costs.shape[0], 512):
-                stop = min(start + 512, costs.shape[0])
-                costs[start:stop] += (
-                    weights[start:stop, None] + weights[None, :]
-                ) / 2.0
-            parents = _prim_mst(costs)
+            np.right_shift(packed_dist, 1, out=packed_dist)
+            parents = _prim_mst(packed_dist, weights=weights)
             for child in range(1, len(group_members)):
                 parent = int(parents[child])
                 if parent < 0:
                     continue
-                edge_specs.append((parent, child, float(costs[parent, child])))
+                edge_cost = (
+                    float(packed_dist[parent, child])
+                    + (float(weights[parent]) + float(weights[child])) / 2.0
+                )
+                edge_specs.append((parent, child, edge_cost))
         elif method == "grapetree_v2":
             v2_codes = encode_v2_packed_codes(codes, table.tokens)
             edge_specs = solve_grapetree_v2_from_codes(

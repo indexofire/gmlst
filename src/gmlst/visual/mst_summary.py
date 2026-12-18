@@ -32,6 +32,25 @@ _MAX_VARIABLE_LOCI = 10
 _MAX_OUTLIERS = 10
 
 
+def _node_member_count(node: dict[str, Any]) -> int:
+    """Return sample count represented by an MST node (respecting aggregation)."""
+    raw = node.get("member_count")
+    if raw is not None:
+        return max(1, int(raw))
+    members = node.get("members")
+    if isinstance(members, list) and members:
+        return len(members)
+    return 1
+
+
+def _has_truncated_loci(edges: list[dict[str, Any]]) -> bool:
+    """True when any positive-weight edge omits ``mismatch_loci`` (fast_mst cap)."""
+    return any(
+        int(edge.get("weight", 0)) > 0 and not edge.get("mismatch_loci")
+        for edge in edges
+    )
+
+
 def summarize_mst_payload(
     payload: dict[str, Any],
     *,
@@ -71,11 +90,15 @@ def summarize_mst_payload(
         adjacency[src].append((tgt, weight))
         adjacency[tgt].append((src, weight))
 
+    node_count = len(nodes)
+    sample_count = sum(_node_member_count(node) for node in nodes)
     clusters, truncated = _detect_clusters(nodes, adjacency, node_map, metadata_fields)
     clustered_samples = sum(int(c["size"]) for c in clusters)
+    loci_truncated = _has_truncated_loci(edges)
 
     return {
-        "sample_count": len(nodes),
+        "sample_count": sample_count,
+        "node_count": node_count,
         "method": method,
         "include_missing": include_missing,
         "aggregate_profiles": bool(payload.get("aggregate_profiles", False)),
@@ -84,12 +107,13 @@ def summarize_mst_payload(
         "mst_summary": _weight_stats(edges),
         "clusters": clusters,
         "cluster_count": len(clusters),
-        "unclustered_samples": len(nodes) - clustered_samples,
+        "unclustered_samples": sample_count - clustered_samples,
         "truncated": truncated,
+        "loci_truncated": loci_truncated,
         "top_variable_loci": _variable_loci(edges),
         "outliers": _outliers(edges),
         "metadata_fields": metadata_fields,
-        "suggested_analysis": _suggestions(edges),
+        "suggested_analysis": _suggestions(edges, loci_truncated=loci_truncated),
     }
 
 
@@ -139,25 +163,51 @@ def _detect_clusters(
                     stack.append(neighbor)
         visited |= component
 
-        if len(component) < _MIN_CLUSTER_SIZE:
+        component_samples = sum(
+            _node_member_count(node_map.get(sample, {})) for sample in component
+        )
+        if component_samples < _MIN_CLUSTER_SIZE:
             continue
 
         meta_counts: dict[str, Counter[str]] = {
             field: Counter() for field in metadata_fields
         }
         for sample in component:
-            meta = node_map.get(sample, {}).get("meta", {})
+            node_entry = node_map.get(sample, {})
+            member_count = _node_member_count(node_entry)
+            breakdown = node_entry.get("meta_breakdown")
+            meta = node_entry.get("meta", {})
             for field in metadata_fields:
-                meta_counts[field][str(meta.get(field, "unknown"))] += 1
+                field_breakdown = (
+                    breakdown.get(field) if isinstance(breakdown, dict) else None
+                )
+                if isinstance(field_breakdown, dict):
+                    known = 0
+                    for value, count_raw in field_breakdown.items():
+                        val_count = int(count_raw)
+                        if val_count <= 0:
+                            continue
+                        val_label = str(value) if value not in (None, "") else "unknown"
+                        meta_counts[field][val_label] += val_count
+                        known += val_count
+                    if known < member_count:
+                        meta_counts[field]["unknown"] += member_count - known
+                else:
+                    raw_value = meta.get(field) if isinstance(meta, dict) else None
+                    val_label = (
+                        str(raw_value) if raw_value not in (None, "") else "unknown"
+                    )
+                    meta_counts[field][val_label] += member_count
 
         cluster_info: dict[str, Any] = {
             "id": f"C{len(clusters) + 1}",
-            "size": len(component),
+            "size": component_samples,
+            "node_count": len(component),
         }
         for field in metadata_fields:
             top, count = meta_counts[field].most_common(1)[0]
             cluster_info[f"{field}_dominant"] = top
-            cluster_info[f"{field}_purity"] = round(count / len(component), 2)
+            cluster_info[f"{field}_purity"] = round(count / component_samples, 2)
             if len(meta_counts[field]) > 1:
                 cluster_info[f"{field}_composition"] = dict(
                     meta_counts[field].most_common(5)
@@ -197,7 +247,11 @@ def _outliers(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ranked[:_MAX_OUTLIERS]
 
 
-def _suggestions(edges: list[dict[str, Any]]) -> list[str]:
+def _suggestions(
+    edges: list[dict[str, Any]],
+    *,
+    loci_truncated: bool = False,
+) -> list[str]:
     suggestions: list[str] = []
     weights = [int(e.get("weight", 0)) for e in edges]
     outliers = [w for w in weights if w > _OUTLIER_WEIGHT]
@@ -210,8 +264,15 @@ def _suggestions(edges: list[dict[str, Any]]) -> list[str]:
         "Compare metadata composition across clusters to identify "
         "transmission links (e.g. same source, overlapping years)"
     )
-    suggestions.append(
-        "top_variable_loci are candidate discriminant markers for "
-        "rapid assay design (high-frequency mismatch across the tree)"
-    )
+    if loci_truncated:
+        suggestions.append(
+            "mismatch_loci were omitted on some positive-weight edges "
+            "(large-tree fast path); top_variable_loci reflects only edges "
+            "with populated locus lists"
+        )
+    else:
+        suggestions.append(
+            "top_variable_loci are candidate discriminant markers for "
+            "rapid assay design (high-frequency mismatch across the tree)"
+        )
     return suggestions

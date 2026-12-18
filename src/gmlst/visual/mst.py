@@ -27,6 +27,7 @@ from gmlst.visual.mst_shared import (
     _restore_duplicate_leaves,
     _sample_key_for,
     _sniff_delimiter,
+    _strip_utf8_bom,
     _validate_mst,
     is_missing,
     normalize_allele,
@@ -272,8 +273,9 @@ def build_locus_diff_from_tsv(
     # Stream the table and keep only the two requested profiles. Parsing every
     # row into MstNode objects costs gigabytes on 10k x 3k inputs, while a
     # locus diff only needs two rows.
-    delimiter = _sniff_delimiter(tsv_text)
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter=delimiter)
+    cleaned_text = _strip_utf8_bom(tsv_text)
+    delimiter = _sniff_delimiter(cleaned_text)
+    reader = csv.DictReader(io.StringIO(cleaned_text), delimiter=delimiter)
     if not reader.fieldnames:
         raise ValueError("TSV must include a header")
     fieldnames = list(reader.fieldnames)
@@ -289,9 +291,10 @@ def build_locus_diff_from_tsv(
         peek.append(row)
         if len(peek) >= 20:
             break
-    auto_meta = _detect_non_allele_columns(peek, loci)
-    if auto_meta:
-        loci = [name for name in loci if name not in auto_meta]
+    if peek and len(loci) > 1:
+        auto_meta = _detect_non_allele_columns(peek, loci)
+        if auto_meta:
+            loci = [name for name in loci if name not in auto_meta]
     if not loci:
         raise ValueError("No locus columns detected in TSV")
 
@@ -433,8 +436,9 @@ def build_result_comparison_from_tsv(
         profile: dict[str, str]
 
     def _sample_to_profile(tsv_text: str) -> dict[str, _ComparisonEntry]:
+        cleaned_text = _strip_utf8_bom(tsv_text)
         reader = csv.DictReader(
-            io.StringIO(tsv_text), delimiter=_sniff_delimiter(tsv_text)
+            io.StringIO(cleaned_text), delimiter=_sniff_delimiter(cleaned_text)
         )
         if not reader.fieldnames:
             raise ValueError("TSV must include a header")
@@ -449,14 +453,14 @@ def build_result_comparison_from_tsv(
         ]
         mapping: dict[str, _ComparisonEntry] = {}
         for row in reader:
-            sample = str(row.get(sample_key, "")).strip()
+            sample = (row.get(sample_key) or "").strip()
             if not sample:
                 continue
             if sample in mapping:
                 raise ValueError(f"Duplicate sample ID in comparison input: {sample}")
             mapping[sample] = {
-                "st": str(row.get("ST", "")).strip(),
-                "profile": {locus: str(row.get(locus, "")).strip() for locus in loci},
+                "st": (row.get("ST") or "").strip(),
+                "profile": {locus: (row.get(locus) or "").strip() for locus in loci},
             }
         return mapping
 
