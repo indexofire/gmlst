@@ -20,6 +20,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GenBank/EMBL inputs now yield clean sample IDs without a temporary `0_`
   prefix or source extension, and multi-suffix filenames such as
   `strain.fa.fasta` strip at most one sequence suffix (`strain.fa`).
+- **CLI option & output consistency.**
+  - `gmlst utils benchmark` now forwards `-p/--provider` to scheme resolution.
+  - `gmlst scheme list --available -f json` emits structured JSON consistently.
+  - `gmlst scheme download -f json` includes consistent keys for already-cached schemes.
+  - `gmlst scheme list --provider all` includes local custom schemes alongside remote catalogs, while `gmlst scheme update --all` skips local schemes instead of erroring.
+  - Invalid `-t/--threads <= 0` and empty `-n/--name ""` fail early with standard usage exit codes; `gmlst typing tgmlst` validates input/option arguments before execution.
+  - `gmlst typing --guess` forwards shared typing options (`--minscore`, policy/alignment flags) across species routes and isolates per-route errors.
+- **Calling & FASTQ threshold enforcement.**
+  - FASTQ partial calls below `--min-depth` are now gated to `-` (missing) instead of emitting low-depth `X?` calls.
+  - `fragment_join._tile` rejects gapped/indel fragments during overlap tiling instead of concatenating mismatched intervals, preventing bogus `~X` calls and allowing balanced Stage-2b rescue to recover exact alleles.
+
+### Fixed
+
+- **Core pipeline & clustered cgMLST.** Serialized prefilter fallback index writes, fixed clustered representative offset parsing for underscore-containing locus names, enforced mmap bounds in `cluster_hash_store`, promoted exact matches in Stage-2a, and preserved Stage-2 `min_dp_score` defaults without overriding from Stage-1.
+- **Refinement, indexing & ranking.** Fixed `indexing.py` staleness detection (missing `alleles.fasta`, `.gz` sizes, min-mtime across artifacts, partial-build cleanup, and concurrent build locking), wired `known_loci` in refinement passes, enabled KMA `mem_mode` strict confirmation for `wgmlst` and `>64 MB` indexes, preserved multi-hit exact paralogs and partial-hit confidence ordering in `_call_rank`, and preserved KMA confirmation triage priority.
+- **Aligner backends.** Hardened minimap2 FASTQ staleness/pileup handling, KMA consensus and fallback parsing, `nucmer` coordinate/fragment/score parsing, and `blastn` input guards.
+- **chewBBACA policy & allele calling.** Fixed chewBBACA CDS-gate/size-check edge cases and inferred allele handling (improving concordance against chewBBACA while speeding up `chew100` runs by 11%–18%), wired `--minscore` end-to-end, and unified allele FASTA header parsing across modules.
+- **Providers & tgMLST.** Hardened cgMLST.org `schema_id` handling, EnteroBase organism/SSRF guards, BIGSdb metadata classification, and tgMLST scheme anchors, thread budgeting, and hasher collision checks.
+- **Visualization & frontend.** Hardened MST API error responses, packed MST/summary edge cases, Vue unmounted-SVG guards, cross-view stale-state resets, and PNG/storage/upload error handling.
 
 ### Security
 
