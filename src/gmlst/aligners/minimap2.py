@@ -40,21 +40,16 @@ from gmlst.utils import require_tool, run_cmd
 logger = logging.getLogger(__name__)
 
 _FASTA_PRESET = os.getenv("GMLST_MINIMAP2_FASTA_PRESET", "asm5")
-_FASTA_SPEED_PROFILES: dict[str, list[str]] = {
-    "default": [],
-    "fast": ["-w", "15", "-e", "1000", "-K", "1G"],
-    "ultrafast": [
-        "-w",
-        "15",
-        "-e",
-        "1000",
-        "-f",
-        "0.001",
-        "-U",
-        "50,1000",
-        "-K",
-        "1G",
-    ],
+_FASTA_SPEED_PROFILES: dict[str, dict[str, int | float | str]] = {
+    "default": {},
+    "fast": {"w": 15, "e": 1000, "K": "1G"},
+    "ultrafast": {
+        "w": 15,
+        "e": 1000,
+        "f": 0.001,
+        "U": "50,1000",
+        "K": "1G",
+    },
 }
 
 # Re-exported for parser golden tests.
@@ -150,9 +145,7 @@ class Minimap2Aligner:
             params["p"] = float(self.secondary_min_ratio)
         if self.min_dp_score is not None:
             params["s"] = int(self.min_dp_score)
-        speed = _FASTA_SPEED_PROFILES.get(self.fasta_speed_profile, [])
-        for flag, value in zip(speed[::2], speed[1::2], strict=True):
-            params[flag.lstrip("-")] = value
+        params.update(_FASTA_SPEED_PROFILES.get(self.fasta_speed_profile, {}))
         return params
 
     def align(
