@@ -86,6 +86,12 @@ def temp_root_from_output(output: Path | None) -> Generator[None, None, None]:
             os.environ["GMLST_TMPDIR"] = previous
 
 
+def _subsampled_fastq_name(path: Path) -> str:
+    """Return an uncompressed ``.fastq`` filename that preserves ``sample_id``."""
+    stripped = path.with_suffix("") if path.suffix.lower() == ".gz" else path
+    return stripped.with_suffix(".fastq").name
+
+
 def maybe_subsample_fastq(
     samples: list[Path | SampleInput],
     max_depth: float,
@@ -95,9 +101,11 @@ def maybe_subsample_fastq(
     Depth is estimated from file size: ``reads ~ bytes / 250`` and
     ``depth ~ reads * 150 / 5 Mb`` (assumed 150 bp reads, 5 Mb genome).
     Over-depth samples are truncated (first ``max_depth * 5 Mb / 150`` reads
-    per pair) into gzipped copies in a temp dir; other samples pass through
-    unchanged.
+    per pair) into uncompressed FASTQ copies in a temp dir; other samples pass
+    through unchanged.
     """
+    if max_depth <= 0:
+        return list(samples)
     result: list[Path | SampleInput] = []
     for sample in samples:
         is_fastq = False
@@ -141,7 +149,11 @@ def maybe_subsample_fastq(
         per_file_reads = max(target_reads // len(paths), 1)
         new_paths: list[Path] = []
         for i, p in enumerate(paths):
-            out = tmp / f"sub_{i}.fastq"
+            out = (
+                tmp / f"sub_{i}.fastq"
+                if isinstance(sample, SampleInput)
+                else tmp / _subsampled_fastq_name(p)
+            )
             _subsample_fastq_file(p, out, per_file_reads)
             new_paths.append(out)
 
@@ -172,7 +184,7 @@ def _subsample_fastq_file(
     import gzip as _gzip
     from itertools import islice
 
-    opener = _gzip.open if input_path.suffix == ".gz" else open
+    opener = _gzip.open if input_path.suffix.lower() == ".gz" else open
     lines_needed = target_reads * 4
     with (
         opener(input_path, "rb") as fin,

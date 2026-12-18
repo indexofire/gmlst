@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import inspect
+import os
 import shutil
 import tempfile
 import time
@@ -170,6 +172,37 @@ def prepare_shared_training(
         predictor._cached_training_info = None
 
 
+def resolve_assembly_threads(
+    clustering_threads: int | str,
+    max_workers: int = 1,
+) -> int:
+    """Resolve per-sample assembly threads without oversubscribing workers."""
+    if isinstance(clustering_threads, int):
+        total_threads = max(1, clustering_threads)
+    else:
+        raw = str(clustering_threads).strip().lower()
+        if raw == "auto":
+            total_threads = max(1, os.cpu_count() or 1)
+        elif raw.isdigit():
+            total_threads = max(1, int(raw))
+        else:
+            total_threads = 1
+    return max(1, total_threads // max(1, max_workers))
+
+
+def _assemble_accepts_threads(assemble_fn: Any) -> bool:
+    """Return True when *assemble_fn* accepts a ``threads`` keyword argument."""
+    try:
+        sig = inspect.signature(assemble_fn)
+    except (TypeError, ValueError):
+        return True
+    if "threads" in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
 def prepare_sample_genes(
     sample: SampleInput,
     temp_path: Path,
@@ -177,6 +210,7 @@ def prepare_sample_genes(
     assembly_engine: MegahitAssembler,
     gene_predictor: ProdigalPredictor,
     clustering_threads: int | str,
+    max_workers: int = 1,
 ) -> SampleGenesOutcome:
     """Optionally assemble FASTQ reads and predict genes for a single sample."""
     input_path = sample.path
@@ -190,8 +224,8 @@ def prepare_sample_genes(
                 temp_path.mkdir(parents=True, exist_ok=True)
                 sample_tmp = Path(tempfile.mkdtemp(prefix="sample_", dir=temp_path))
                 assembly_start = time.perf_counter()
-                assemble_threads = (
-                    int(clustering_threads) if str(clustering_threads).isdigit() else 1
+                assemble_threads = resolve_assembly_threads(
+                    clustering_threads, max_workers=max_workers
                 )
                 if sample.mate_path is not None:
                     input_path = assembly_engine.assemble(
@@ -199,6 +233,13 @@ def prepare_sample_genes(
                         sample.sample_id,
                         sample_tmp,
                         mate_path=sample.mate_path,
+                        threads=assemble_threads,
+                    )
+                elif _assemble_accepts_threads(assembly_engine.assemble):
+                    input_path = assembly_engine.assemble(
+                        sample.path,
+                        sample.sample_id,
+                        sample_tmp,
                         threads=assemble_threads,
                     )
                 else:

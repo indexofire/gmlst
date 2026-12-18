@@ -94,6 +94,26 @@ def _validate_guess_flags(
         raise click.UsageError("--guess cannot be combined with novel flags.")
 
 
+def _validate_output_path(output: Path | None) -> None:
+    """Exit cleanly when *output* is a directory or its parent does not exist."""
+    if output is None:
+        return
+    if output.exists() and output.is_dir():
+        err_console.print(f"[red]Error:[/red] Output path '{output}' is a directory.")
+        sys.exit(1)
+    parent = output.resolve().parent
+    if not parent.exists():
+        err_console.print(
+            f"[red]Error:[/red] Output directory '{output.parent}' does not exist."
+        )
+        sys.exit(1)
+    if not parent.is_dir():
+        err_console.print(
+            f"[red]Error:[/red] Output parent '{output.parent}' is not a directory."
+        )
+        sys.exit(1)
+
+
 def _resolve_default_backend(backend: str | None, samples: tuple[Path, ...]) -> str:
     """Resolve omitted ``--backend``: ``kma`` for FASTQ, ``minimap2`` for FASTA."""
     if backend is not None:
@@ -187,7 +207,8 @@ def cmd_typing_mlst(
     if quiet:
         setup_logging(verbose=False, quiet=True)
     _validate_guess_flags(guess, scheme, organism, novel_allele, novel_profile)
-    with ensure_fasta_samples(samples) as samples_fasta:
+    _validate_output_path(output)
+    with temp_root_from_output(output), ensure_fasta_samples(samples) as samples_fasta:
         if guess:
             exit_code = _run_guess_typing(
                 mode="mlst",
@@ -393,7 +414,8 @@ def cmd_typing_cgmlst(
     if quiet:
         setup_logging(verbose=False, quiet=True)
     _validate_guess_flags(guess, scheme, organism, novel_allele, novel_profile)
-    with ensure_fasta_samples(samples) as samples_fasta:
+    _validate_output_path(output)
+    with temp_root_from_output(output), ensure_fasta_samples(samples) as samples_fasta:
         if guess:
             exit_code = _run_guess_typing(
                 mode="cgmlst",
@@ -417,6 +439,11 @@ def cmd_typing_cgmlst(
                 detail=False,
                 call_policy=call_policy,
                 chew_cds_gate=chew_cds_gate,
+                prefilter_enabled=not no_prefilter,
+                prefilter_k=prefilter_k,
+                prefilter_top_n=prefilter_top_n,
+                prefilter_min_loci_fraction=prefilter_min_loci_fraction,
+                cds_coordinates_out=cds_coordinates_out,
             )
             if exit_code != 0:
                 sys.exit(exit_code)
@@ -477,7 +504,9 @@ def _resolve_scheme_with_fallback(
             scheme, provider=provider, scheme_type=ensure_scheme_type
         )
     except Exception as exc:
-        if provider_specified:
+        if provider_specified or (
+            isinstance(exc, ValueError) and "is blocked" in str(exc)
+        ):
             err_console.print(
                 f"[red]Error:[/red] Could not load scheme '{scheme}' "
                 f"from provider '{provider}': {exc}"
@@ -602,6 +631,33 @@ def _run_mlst_like_typing(
     suppress_output: bool = False,
     result_sink: list | None = None,
 ) -> None:
+    normalized_policy, output_policy = _normalize_call_policy(call_policy, mode)
+    if threads < 1:
+        err_console.print("[red]Error:[/red] --threads must be >= 1.")
+        sys.exit(1)
+    if novel_profile and not novel_allele:
+        err_console.print(
+            "[red]Error:[/red] --novel-profile requires --novel-allele to be set."
+        )
+        sys.exit(1)
+    if cds_coordinates_out is not None and max_workers > 1:
+        err_console.print(
+            "[red]Error:[/red] --cds-coordinates-out does not support -j/--jobs > 1."
+        )
+        sys.exit(1)
+    if (
+        cds_coordinates_out is not None
+        and cds_coordinates_out.exists()
+        and cds_coordinates_out.is_dir()
+    ):
+        err_console.print(
+            f"[red]Error:[/red] CDS coordinates path '{cds_coordinates_out}' "
+            "is a directory."
+        )
+        sys.exit(1)
+    if not suppress_output:
+        _validate_output_path(output)
+
     cache = DatabaseCache(cache_dir)
 
     provider_specified = provider is not None
@@ -621,15 +677,12 @@ def _run_mlst_like_typing(
         err_console=err_console,
     )
     ensure_scheme_type = effective_scheme_type(mode=mode, resolved_type=scheme_type)
-    normalized_policy, output_policy = _normalize_call_policy(call_policy, mode)
 
     try:
         prepared_samples = prepare_sample_paths_for_pairing(samples)
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
-    if max_fastq_depth > 0:
-        prepared_samples = maybe_subsample_fastq(prepared_samples, max_fastq_depth)
     backend, cgmlst_mode, threads = normalize_cgmlst_fastq_runtime(
         mode=mode,
         prepared_samples=prepared_samples,
@@ -653,11 +706,6 @@ def _run_mlst_like_typing(
     )
 
     _warn_thread_settings(mode=mode, backend=backend, threads=threads)
-    if novel_profile and not novel_allele:
-        err_console.print(
-            "[red]Error:[/red] --novel-profile requires --novel-allele to be set."
-        )
-        sys.exit(1)
 
     # setup writers for novel data
     allele_writer, profile_writer = create_novel_writers(
@@ -670,42 +718,49 @@ def _run_mlst_like_typing(
     )
 
     streamed_output = fmt in {"tsv", "pretty"} and not suppress_output
-    stream_file = open_stream_output(fmt=fmt, output=output)
-    if streamed_output:
-        stream_header_if_needed(
-            fmt=fmt,
-            no_header=no_header,
-            loci=scheme_obj.loci,
-            stream_file=stream_file,
-        )
+    temp_target = None if suppress_output else output
 
-    def _on_result(result: STResult) -> None:
-        if not streamed_output:
-            return
-        if minscore > 0 and not passes_minscore(result, minscore):
-            return
-        emit_streamed_result(
-            result=result,
-            fmt=fmt,
-            loci=scheme_obj.loci,
-            count_same_copy=count_same_copy,
-            call_policy=output_policy,
-            format_st_for_tsv_fn=_format_st_for_tsv,
-            format_tsv_row_fn=_format_tsv_row,
-            stream_file=stream_file,
-            detail=detail,
-        )
+    with temp_root_from_output(temp_target):
+        if max_fastq_depth > 0:
+            prepared_samples = maybe_subsample_fastq(prepared_samples, max_fastq_depth)
 
-    if cds_coordinates_out is not None and max_workers > 1:
-        err_console.print(
-            "[red]Error:[/red] --cds-coordinates-out does not support -j/--jobs > 1."
-        )
-        sys.exit(1)
-
-    try:
-        # run typing
         try:
-            with temp_root_from_output(output):
+            stream_file = (
+                open_stream_output(fmt=fmt, output=output) if streamed_output else None
+            )
+        except OSError as exc:
+            err_console.print(
+                f"[red]Error:[/red] Could not open output file '{output}': {exc}"
+            )
+            sys.exit(1)
+
+        def _on_result(result: STResult) -> None:
+            if not streamed_output:
+                return
+            if minscore > 0 and not passes_minscore(result, minscore):
+                return
+            emit_streamed_result(
+                result=result,
+                fmt=fmt,
+                loci=scheme_obj.loci,
+                count_same_copy=count_same_copy,
+                call_policy=output_policy,
+                format_st_for_tsv_fn=_format_st_for_tsv,
+                format_tsv_row_fn=_format_tsv_row,
+                stream_file=stream_file,
+                detail=detail,
+            )
+
+        try:
+            if streamed_output:
+                stream_header_if_needed(
+                    fmt=fmt,
+                    no_header=no_header,
+                    loci=scheme_obj.loci,
+                    stream_file=stream_file,
+                )
+            # run typing
+            try:
                 results = execute_typing_run(
                     run_typing_fn=run_typing,
                     prepared_samples=prepared_samples,
@@ -732,41 +787,48 @@ def _run_mlst_like_typing(
                     max_workers=max_workers,
                     on_result=_on_result,
                     quiet=quiet,
+                    minscore=minscore,
                 )
-        except Exception as exc:
-            err_console.print(f"[red]Error during typing:[/red] {exc}")
-            sys.exit(1)
+            except Exception as exc:
+                err_console.print(f"[red]Error during typing:[/red] {exc}")
+                sys.exit(1)
 
-        if minscore > 0:
-            results = [r for r in results if passes_minscore(r, minscore)]
+            if minscore > 0:
+                results = [r for r in results if passes_minscore(r, minscore)]
 
-        if suppress_output:
-            if result_sink is not None:
-                result_sink.extend(results)
-            return
+            if suppress_output:
+                if result_sink is not None:
+                    result_sink.extend(results)
+                return
 
-        finalize_novel_typing_outputs(
-            results=results,
-            allele_writer=allele_writer,
-            profile_writer=profile_writer,
-            logger=logger,
-        )
+            finalize_novel_typing_outputs(
+                results=results,
+                allele_writer=allele_writer,
+                profile_writer=profile_writer,
+                logger=logger,
+            )
 
-        # output results
-        if emit_final_typing_output(
-            results=results,
-            fmt=fmt,
-            output=output,
-            emit_output_json_fn=_emit_typing_results_json,
-        ):
-            return
+            # output results
+            try:
+                if emit_final_typing_output(
+                    results=results,
+                    fmt=fmt,
+                    output=output,
+                    emit_output_json_fn=_emit_typing_results_json,
+                ):
+                    return
+            except OSError as exc:
+                err_console.print(
+                    f"[red]Error:[/red] Could not write output to '{output}': {exc}"
+                )
+                sys.exit(1)
 
-        if streamed_output:
-            announce_stream_output_written(output=output)
-            return
+            if streamed_output:
+                announce_stream_output_written(output=output)
+                return
 
-    finally:
-        close_stream_output(stream_file)
+        finally:
+            close_stream_output(stream_file)
 
 
 def _format_st_for_tsv(result: STResult) -> str:

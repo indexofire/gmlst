@@ -243,7 +243,15 @@ def _legacy_max_workers_callback(
         ctx.params["max_workers"] = value
 
 
-def typing_parallel_options(f):
+def _validate_positive_threads(
+    ctx: click.Context, param: click.Parameter, value: int
+) -> int:
+    if value < 1:
+        raise click.BadParameter("must be >= 1.", ctx=ctx, param=param)
+    return value
+
+
+def typing_parallel_options(f: Any) -> Any:
     """Click decorator factory adding the shared typing parallelism options."""
     f = click.option(
         "--max-workers",
@@ -267,6 +275,7 @@ def typing_parallel_options(f):
         "-t",
         default=1,
         show_default=True,
+        callback=_validate_positive_threads,
         help="Number of alignment threads (backend-dependent).",
     )(f)
     return f

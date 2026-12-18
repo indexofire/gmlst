@@ -8,14 +8,18 @@ the local species fingerprint database.
 
 from __future__ import annotations
 
+import json
 import sys
+import zlib
 from pathlib import Path
+from typing import Any
 
 import click
 
 from gmlst.commands.common import _natural_sort_key, console, status_console
 from gmlst.commands.scheme_common import _load_schemes, build_fingerprints_with_progress
 from gmlst.commands.scheme_render import _build_scheme_list_table
+from gmlst.commands.typing_fastq import _is_fastq_path
 from gmlst.core import species_id
 from gmlst.database.cache import DatabaseCache
 from gmlst.database.providers.base import SchemeInfo
@@ -34,13 +38,25 @@ def _scheme_types_for_mode(mode: str) -> tuple[frozenset[str], str]:
     return _MLST_TYPES, "MLST"
 
 
-def _is_fastq_path(path: Path) -> bool:
-    name = path.name.lower()
-    return name.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz"))
-
-
 def _stdin_is_interactive() -> bool:
     return sys.stdin.isatty()
+
+
+def _load_fingerprints_or_usage_error(path: Path) -> dict[str, Any]:
+    """Load *path* or raise a clear ``click.UsageError`` on corruption or I/O error."""
+    try:
+        payload = species_id.load_fingerprints(path)
+    except (OSError, json.JSONDecodeError, zlib.error, UnicodeDecodeError) as exc:
+        raise click.UsageError(
+            f"Species fingerprint database '{path}' is corrupt or unreadable ({exc}). "
+            "Rebuild it with: gmlst scheme update-fingerprints"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise click.UsageError(
+            f"Species fingerprint database '{path}' is invalid. "
+            "Rebuild it with: gmlst scheme update-fingerprints"
+        )
+    return payload
 
 
 def resolve_scheme_for_typing(
@@ -103,10 +119,18 @@ def _resolve_by_organism(
 ) -> str:
     """Resolve a unique scheme from an organism/scheme-name substring."""
     needle = organism.strip().lower()
+    if not needle:
+        raise click.UsageError(
+            "-n/--organism requires a non-empty organism or scheme name."
+        )
+    candidates = [
+        *_load_schemes(cache, "all", "all"),
+        *(info for info in _load_schemes(cache, "all", "other") if info.compute_type),
+    ]
     matches = [
         info
-        for info in _load_schemes(cache, "all", "all")
-        if info.scheme_type.lower() in type_set
+        for info in candidates
+        if (info.compute_type or info.scheme_type).lower() in type_set
         and (needle in info.organism.lower() or needle in info.scheme_name.lower())
     ]
     if not matches:
@@ -140,11 +164,11 @@ def _resolve_by_detection(
     """Detect the species from *fasta* and resolve a scheme for it."""
     fingerprints_file = species_id.fingerprints_path(cache)
     if fingerprints_file.exists():
-        payload = species_id.load_fingerprints(fingerprints_file)
+        payload = _load_fingerprints_or_usage_error(fingerprints_file)
     else:
         bundled = species_id.bundled_fingerprints_path()
         if bundled is not None:
-            payload = species_id.load_fingerprints(bundled)
+            payload = _load_fingerprints_or_usage_error(bundled)
         elif _stdin_is_interactive() and click.confirm(
             "Species fingerprint database not found. "
             "Download and build it now? (downloads ~one small MLST scheme per organism)"

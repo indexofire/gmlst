@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -129,6 +131,28 @@ def _format_pretty_profiles(profiles: list[Any], total_loci: int) -> str:
     return "\n".join(lines)
 
 
+def _validate_positive_timeout(
+    ctx: click.Context, param: click.Parameter, value: float | None
+) -> float | None:
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise click.BadParameter("must be > 0.", ctx=ctx, param=param)
+    return value
+
+
+def _validate_output_target(path: Path | None, label: str) -> None:
+    """Exit cleanly when *path* points to an existing directory or file-parent."""
+    if path is None:
+        return
+    if path.exists() and path.is_dir():
+        err_console.print(f"[red]Error:[/red] {label} '{path}' is a directory.")
+        sys.exit(1)
+    if path.parent.exists() and not path.parent.is_dir():
+        err_console.print(
+            f"[red]Error:[/red] Parent of {label.lower()} '{path}' is not a directory."
+        )
+        sys.exit(1)
+
+
 def _run_schemefree_typing(
     samples: Sequence[Path | SampleInput],
     hash_strategy: str,
@@ -152,6 +176,22 @@ def _run_schemefree_typing(
     cluster_mode: str = "fast",
     quiet: bool = False,
 ) -> int:
+    if max_workers is not None and max_workers < 1:
+        err_console.print("[red]Error:[/red] --jobs/--max-workers must be >= 1.")
+        sys.exit(1)
+    if threads is not None and threads < 1:
+        err_console.print("[red]Error:[/red] --threads must be >= 1.")
+        sys.exit(1)
+    if assemble_timeout is not None and (
+        not math.isfinite(assemble_timeout) or assemble_timeout <= 0
+    ):
+        err_console.print("[red]Error:[/red] --assemble-timeout must be > 0.")
+        sys.exit(1)
+    _validate_output_target(output, "Output path")
+    _validate_output_target(save_scheme_path, "Scheme output path")
+    _validate_output_target(error_report_path, "Error report path")
+    _validate_output_target(summary_report_path, "Summary report path")
+
     config = SchemaFreeConfig()
     config.hash.strategy = hash_strategy
     config.clustering.min_seq_id = min_id / 100.0
@@ -174,7 +214,11 @@ def _run_schemefree_typing(
     if assemble_timeout is not None:
         config.assembly.assemble_timeout_sec = assemble_timeout
 
-    typer = SchemeFreeTyper(config)
+    try:
+        typer = SchemeFreeTyper(config)
+    except (ImportError, ValueError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
 
     if load_scheme_path:
         try:
@@ -221,12 +265,31 @@ def _run_schemefree_typing(
                 profiles = typer.type_sample_files(prepared, on_progress=_on_progress)
         else:
             profiles = typer.type_sample_files(prepared)
-    except ValueError as exc:
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        ImportError,
+        subprocess.SubprocessError,
+    ) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
 
     if save_scheme_path:
-        typer.export_scheme(save_scheme_path)
+        if not profiles:
+            status_console.print(
+                "[yellow]Schemefree warning:[/yellow] Skipping --save-scheme "
+                f"('{save_scheme_path}') because no samples were typed."
+            )
+        else:
+            try:
+                typer.export_scheme(save_scheme_path)
+            except OSError as exc:
+                err_console.print(
+                    f"[red]Error:[/red] Failed to save scheme to "
+                    f"'{save_scheme_path}': {exc}"
+                )
+                sys.exit(1)
 
     total_loci = int(typer.last_run_stats.get("loci_discovered", 0))
     if fmt == "pretty":
@@ -245,12 +308,27 @@ def _run_schemefree_typing(
         else:
             output_text = profiles_to_tsv(profile_dicts, include_header=not no_header)
 
-    wrote_file = emit_output_text(output_text, output)
+    try:
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+        wrote_file = emit_output_text(output_text, output)
+    except OSError as exc:
+        err_console.print(
+            f"[red]Error:[/red] Failed to write output to '{output}': {exc}"
+        )
+        sys.exit(1)
     if wrote_file and output is not None:
         status_console.print(f"Results written to [cyan]{output}[/cyan]")
 
     if error_report_path:
-        write_error_report_json(error_report_path, typer.last_run_errors)
+        try:
+            write_error_report_json(error_report_path, typer.last_run_errors)
+        except OSError as exc:
+            err_console.print(
+                f"[red]Error:[/red] Failed to write error report to "
+                f"'{error_report_path}': {exc}"
+            )
+            sys.exit(1)
         status_console.print(
             f"Schemefree errors written to [cyan]{error_report_path}[/cyan]"
         )
@@ -284,7 +362,14 @@ def _run_schemefree_typing(
             "primary_failed_stage": primary_failed_stage,
             "failed_by_stage": count_errors_by_stage(typer.last_run_errors),
         }
-        write_summary_report_json(summary_report_path, summary_payload)
+        try:
+            write_summary_report_json(summary_report_path, summary_payload)
+        except OSError as exc:
+            err_console.print(
+                f"[red]Error:[/red] Failed to write summary report to "
+                f"'{summary_report_path}': {exc}"
+            )
+            sys.exit(1)
         status_console.print(
             f"Schemefree summary written to [cyan]{summary_report_path}[/cyan]"
         )
@@ -398,8 +483,13 @@ def _run_schemefree_typing(
     default=None,
     help="Number of samples to process in parallel (default: 1, or -t if set).",
 )
-@click.option("--max-workers", "max_workers", type=int, hidden=True)
-@click.option("--schemefree-max-workers", "max_workers", type=int, hidden=True)
+@click.option("--max-workers", "max_workers", type=click.IntRange(min=1), hidden=True)
+@click.option(
+    "--schemefree-max-workers",
+    "max_workers",
+    type=click.IntRange(min=1),
+    hidden=True,
+)
 @click.option(
     "--threads",
     "threads",
@@ -413,12 +503,14 @@ def _run_schemefree_typing(
     "--assemble-timeout",
     "assemble_timeout",
     type=float,
+    callback=_validate_positive_timeout,
     help="Override schemefree assembly timeout seconds.",
 )
 @click.option(
     "--schemefree-assemble-timeout",
     "assemble_timeout",
     type=float,
+    callback=_validate_positive_timeout,
     hidden=True,
 )
 @click.option(

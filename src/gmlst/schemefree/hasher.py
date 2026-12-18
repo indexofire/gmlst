@@ -7,7 +7,6 @@ between speed and accuracy.
 from __future__ import annotations
 
 import hashlib
-import random
 import shutil
 import subprocess
 from abc import ABC, abstractmethod
@@ -105,7 +104,7 @@ class SafeHashStrategy(HashStrategy):
         return "safe"
 
     def get_allele_id(self, sequence: str, locus_id: str) -> str:
-        """Get allele ID using MD5 + sampling verification."""
+        """Get allele ID using MD5 with deterministic collision verification."""
         self.total_sequences += 1
         clean_seq = self._normalize_sequence(sequence)
 
@@ -116,14 +115,13 @@ class SafeHashStrategy(HashStrategy):
         if seq_hash in self.allele_db:
             existing = self.allele_db[seq_hash]
 
-            # Sampled verification
-            if random.random() < self.verification_rate and not self._verify_match(
-                clean_seq, existing
-            ):
-                # Collision detected, use SHA-256
+            # Deterministic collision verification
+            if not self._verify_match(clean_seq, existing):
+                # Collision detected: disambiguate with SHA-256
                 seq_hash = hashlib.sha256(clean_seq.encode()).hexdigest()
                 if seq_hash not in self.allele_db:
                     return self._create_allele(seq_hash, clean_seq, locus_id)
+                existing = self.allele_db[seq_hash]
 
             existing["count"] += 1
             return self._format_locus_allele(locus_id, seq_hash)
@@ -177,8 +175,19 @@ class FastHashStrategy(HashStrategy):
         """Return the "fast" strategy name."""
         return "fast"
 
+    def _matches_existing(
+        self, clean_seq: str, seq_len: int, existing: dict[str, Any]
+    ) -> bool:
+        """Verify length and prefix before reusing a primary xxHash64 entry."""
+        if seq_len != existing["length"]:
+            return False
+        return not (
+            self.use_prefix_check
+            and clean_seq[: self.prefix_length] != existing["prefix"]
+        )
+
     def get_allele_id(self, sequence: str, locus_id: str) -> str:
-        """Get allele ID using xxHash64."""
+        """Get allele ID using xxHash64 with collision-safe SHA-256 fallback."""
         self.total_sequences += 1
         clean_seq = self._normalize_sequence(sequence)
         seq_len = len(clean_seq)
@@ -186,26 +195,22 @@ class FastHashStrategy(HashStrategy):
         # Compute hash
         seq_hash = self._hasher(clean_seq.encode()).hexdigest()
 
-        # Length index check (O(1) set lookup)
-        if self.use_length_index:
-            bucket = self.length_index.get(seq_len)
-            if bucket is not None and seq_hash in bucket:
-                existing = self.allele_db[seq_hash]
-                if not self.use_prefix_check or (
-                    clean_seq[: self.prefix_length] == existing["prefix"]
-                ):
-                    existing["count"] += 1
-                    return self._format_locus_allele(locus_id, seq_hash)
-        elif seq_hash in self.allele_db:
-            existing = self.allele_db[seq_hash]
-            if not self.use_prefix_check or (
-                clean_seq[: self.prefix_length] == existing["prefix"]
-            ):
-                existing["count"] += 1
-                return self._format_locus_allele(locus_id, seq_hash)
+        if seq_hash not in self.allele_db:
+            return self._create_allele(seq_hash, clean_seq, seq_len, locus_id)
 
-        # New allele
-        return self._create_allele(seq_hash, clean_seq, seq_len, locus_id)
+        existing = self.allele_db[seq_hash]
+        if self._matches_existing(clean_seq, seq_len, existing):
+            existing["count"] += 1
+            return self._format_locus_allele(locus_id, seq_hash)
+
+        # Collision detected: disambiguate deterministically without overwriting
+        # the primary xxHash64 record or leaving stale length_index entries.
+        fallback_key = hashlib.sha256(clean_seq.encode()).hexdigest()
+        fallback_existing = self.allele_db.get(fallback_key)
+        if fallback_existing is not None:
+            fallback_existing["count"] += 1
+            return self._format_locus_allele(locus_id, fallback_key)
+        return self._create_allele(fallback_key, clean_seq, seq_len, locus_id)
 
     def _create_allele(
         self, seq_hash: str, sequence: str, seq_len: int, locus_id: str
@@ -287,14 +292,15 @@ class StrictHashStrategy(HashStrategy):
         if seq_hash in self.allele_db:
             existing = self.allele_db[seq_hash]
             # Verify against the stored sequence representation (full sequence
-            # when store_full_sequences=True, otherwise 100-bp prefix).
+            # when store_full_sequences=True, otherwise 100-bp prefix + length).
             expected_seq = clean_seq if self.store_full_sequences else clean_seq[:100]
-            if existing.get("seq") == expected_seq:
+            if existing.get("seq") == expected_seq and (
+                existing.get("length", len(clean_seq)) == len(clean_seq)
+            ):
                 existing["count"] += 1
                 return self._format_locus_allele(locus_id, seq_hash)
-            else:
-                # SHA-256 collision (extremely rare)
-                return self._handle_collision(clean_seq, locus_id)
+            # SHA-256 collision (extremely rare)
+            return self._handle_collision(clean_seq, locus_id)
 
         return self._create_allele(seq_hash, clean_seq, locus_id)
 
@@ -304,19 +310,24 @@ class StrictHashStrategy(HashStrategy):
         self.allele_db[seq_hash] = {
             "id": allele_id,
             "seq": sequence if self.store_full_sequences else sequence[:100],
+            "length": len(sequence),
             "count": 1,
         }
         return self._format_locus_allele(locus_id, seq_hash)
 
     def _handle_collision(self, sequence: str, locus_id: str) -> str:
-        """Handle hash collision."""
-        # Use full sequence hash
+        """Handle hash collision deterministically using SHA-512."""
         seq_hash = hashlib.sha512(sequence.encode()).hexdigest()
-        if seq_hash not in self.allele_db:
+        existing = self.allele_db.get(seq_hash)
+        if existing is None:
             return self._create_allele(seq_hash, sequence, locus_id)
-        else:
-            # This should never happen
-            raise RuntimeError("Multiple SHA-256 collisions detected")
+        expected_seq = sequence if self.store_full_sequences else sequence[:100]
+        if existing.get("seq") == expected_seq and (
+            existing.get("length", len(sequence)) == len(sequence)
+        ):
+            existing["count"] += 1
+            return self._format_locus_allele(locus_id, seq_hash)
+        raise RuntimeError("Hash collision detected in both SHA-256 and SHA-512")
 
 
 class BlastHashStrategy(HashStrategy):

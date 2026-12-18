@@ -149,7 +149,7 @@ def cluster_with_scheme_anchors(
     )
     if unmatched_genes:
         clustered = cluster_fn(unmatched_genes + anchor_genes)
-        if anchor_genes:
+        if anchor_genes or scheme_max_locus_number > 0:
             clustered = remap_anchor_clusters(
                 clustered,
                 {gene.key: gene.gene_id for gene in anchor_genes},
@@ -158,12 +158,6 @@ def cluster_with_scheme_anchors(
         assignments = {**clustered, **exact_assignments}
     else:
         assignments = exact_assignments
-    override_locus_for_exact_alleles(
-        all_genes,
-        assignments,
-        scheme_hash_to_allele,
-        locus_alleles,
-    )
     return assignments, {gene.gene_id for gene in anchor_genes}
 
 

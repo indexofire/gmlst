@@ -36,6 +36,11 @@ class TypingOptions:
     detail: bool
     call_policy: str = "default"
     chew_cds_gate: bool = True
+    prefilter_enabled: bool = True
+    prefilter_k: int = 31
+    prefilter_top_n: int = 20
+    prefilter_min_loci_fraction: float = 0.3
+    cds_coordinates_out: Path | None = None
 
     def run_scheme(
         self,
@@ -70,6 +75,11 @@ class TypingOptions:
             detail=self.detail,
             call_policy=self.call_policy,
             chew_cds_gate=self.chew_cds_gate,
+            prefilter_enabled=self.prefilter_enabled,
+            prefilter_k=self.prefilter_k,
+            prefilter_top_n=self.prefilter_top_n,
+            prefilter_min_loci_fraction=self.prefilter_min_loci_fraction,
+            cds_coordinates_out=self.cds_coordinates_out,
             samples=samples,
             scheme=scheme,
             provider=provider,

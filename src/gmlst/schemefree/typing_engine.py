@@ -101,6 +101,7 @@ class SchemeFreeTyper:
         self.locus_representatives: dict[str, str] = {}
         self._scheme_hash_to_allele: dict[str, str] = {}
         self._scheme_max_locus_number: int = 0
+        self._has_loaded_scheme: bool = False
         self.profiles: dict[str, dict[str, Any]] = {}
         self.last_run_stats: dict[str, Any] = {}
         self.last_run_errors: list[dict[str, str]] = []
@@ -123,6 +124,8 @@ class SchemeFreeTyper:
         self,
         sample: SampleInput,
         temp_path: Path,
+        *,
+        max_workers: int = 1,
     ) -> SampleGenesOutcome:
         return prepare_sample_genes(
             sample,
@@ -130,6 +133,7 @@ class SchemeFreeTyper:
             assembly_engine=self.assembly_engine,
             gene_predictor=self.gene_predictor,
             clustering_threads=self.config.clustering.threads,
+            max_workers=max_workers,
         )
 
     def type_sample_files(
@@ -144,11 +148,19 @@ class SchemeFreeTyper:
         self.last_run_errors = input_errors
 
         self._prepare_shared_training(sample_inputs)
+        effective_workers = min(
+            max(1, self.config.assembly.max_parallel_samples),
+            max(1, len(sample_inputs)),
+        )
         batch = run_sample_predictions(
             sample_inputs,
             gene_predictor=self.gene_predictor,
             max_parallel_samples=self.config.assembly.max_parallel_samples,
-            prepare_sample_fn=self._prepare_sample_genes,
+            prepare_sample_fn=lambda sample, temp_path: self._prepare_sample_genes(
+                sample,
+                temp_path,
+                max_workers=effective_workers,
+            ),
             on_progress=on_progress,
         )
         self.last_run_errors.extend(batch.errors)
@@ -179,7 +191,9 @@ class SchemeFreeTyper:
             sample_loci_seqs,
             batch.successful_sample_ids,
             min_presence=min_presence,
-            has_loaded_scheme=bool(self._scheme_hash_to_allele),
+            has_loaded_scheme=(
+                self._has_loaded_scheme or bool(self._scheme_hash_to_allele)
+            ),
         )
 
         n_ok = len(batch.successful_sample_ids)
@@ -231,7 +245,11 @@ class SchemeFreeTyper:
         allele_id: str | None = None
         if self._scheme_hash_to_allele:
             candidate = self._scheme_hash_to_allele.get(seq_hash)
-            if candidate is not None and candidate.startswith(f"{locus_id}_"):
+            if (
+                candidate is not None
+                and "_" in candidate
+                and candidate.rsplit("_", 1)[0] == locus_id
+            ):
                 allele_id = candidate
         if allele_id is None:
             allele_id = self.hash_strategy.get_allele_id(sequence, locus_id)
@@ -315,12 +333,25 @@ class SchemeFreeTyper:
 
     def load_scheme(self, input_path: Path | str) -> None:
         """Load a previously discovered scheme and restore anchoring state."""
-        state = load_scheme_state(Path(input_path), self.hash_strategy)
+        scheme_path = Path(input_path)
+        prev_highest = dict(self.hash_strategy._locus_highest)
+        state = load_scheme_state(scheme_path, self.hash_strategy)
+        profiles_raw: object = state.profiles
+        if not isinstance(profiles_raw, dict) or not all(
+            isinstance(sample_id, str) and isinstance(entry, dict)
+            for sample_id, entry in profiles_raw.items()
+        ):
+            self.hash_strategy._locus_highest = prev_highest
+            raise ValueError(
+                "Invalid scheme JSON ('profiles' must be an object mapping "
+                f"sample IDs to objects): {scheme_path}"
+            )
         self.locus_alleles = state.locus_alleles
         self.locus_representatives = state.locus_representatives
         self._scheme_hash_to_allele = state.hash_to_allele
         self._scheme_max_locus_number = state.max_locus_num
-        self.profiles = state.profiles
+        self.profiles = dict(profiles_raw)
+        self._has_loaded_scheme = True
 
     def _compute_hash(self, sequence: str) -> str:
         """Compute MD5 hash for a sequence (for tracking)."""
