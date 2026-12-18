@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
 
 import xxhash
@@ -75,33 +76,85 @@ def _iter_indel_probe_candidates(
     return out
 
 
-def load_or_build_rep_offsets(reps_fasta: Path) -> dict[str, tuple[int, int]]:
+def _resolve_rep_header_locus(
+    header: str,
+    known_loci: frozenset[str] | None,
+) -> str:
+    """Extract locus name from a representative FASTA header.
+
+    Uses ``split_allele_id`` on the fast path, and when *known_loci* is
+    provided falls back to longest-prefix matching before ``_``/``-`` so
+    legacy headers with underscores inside the allele ID (e.g. ``locA_new_1``)
+    still map back to ``locA``.
+    """
+    locus, _ = split_allele_id(header)
+    if known_loci is None or locus in known_loci:
+        return locus
+    idx = len(header)
+    while idx > 0:
+        sep_pos = max(header.rfind("_", 0, idx), header.rfind("-", 0, idx))
+        if sep_pos <= 0:
+            break
+        candidate = header[:sep_pos]
+        if candidate in known_loci:
+            return candidate
+        idx = sep_pos
+    if header in known_loci:
+        return header
+    return locus
+
+
+def _offsets_match_known_loci(
+    offsets: dict[str, tuple[int, int]],
+    known_loci: frozenset[str] | None,
+) -> bool:
+    """Return True when *offsets* is consistent with *known_loci* (if supplied)."""
+    if known_loci is None:
+        return True
+    return bool(offsets) and all(loc in known_loci for loc in offsets)
+
+
+def load_or_build_rep_offsets(
+    reps_fasta: Path,
+    *,
+    known_loci: Collection[str] | None = None,
+) -> dict[str, tuple[int, int]]:
     """Return contiguous byte ``(start, end)`` spans per locus in *reps_fasta*."""
     resolved = reps_fasta.resolve()
     st = resolved.stat()
+    if st.st_size == 0:
+        return {}
+    known_loci_set = frozenset(known_loci) if known_loci is not None else None
     cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
     cached = _REP_OFFSETS_CACHE.get(cache_key)
-    if cached is not None:
+    if cached is not None and _offsets_match_known_loci(cached, known_loci_set):
         return cached
 
     offsets_file = resolved.parent / "reps_offsets.json"
     with _OFFSET_LOCK:
         cached = _REP_OFFSETS_CACHE.get(cache_key)
-        if cached is not None:
+        if cached is not None and _offsets_match_known_loci(cached, known_loci_set):
             return cached
         if offsets_file.is_file():
             try:
                 payload = json.loads(offsets_file.read_text(encoding="utf-8"))
+                raw_offsets = (
+                    payload.get("offsets") if isinstance(payload, dict) else None
+                )
                 if (
-                    payload.get("size") == st.st_size
+                    isinstance(payload, dict)
+                    and payload.get("size") == st.st_size
                     and payload.get("mtime_ns") == st.st_mtime_ns
+                    and isinstance(raw_offsets, dict)
                 ):
-                    loaded = {
-                        str(loc): (int(span[0]), int(span[1]))
-                        for loc, span in payload["offsets"].items()
-                    }
-                    _REP_OFFSETS_CACHE[cache_key] = loaded
-                    return loaded
+                    loaded: dict[str, tuple[int, int]] = {}
+                    for loc, span in raw_offsets.items():
+                        if not isinstance(span, (list, tuple)) or len(span) != 2:
+                            raise ValueError("Invalid rep offset span")
+                        loaded[str(loc)] = (int(span[0]), int(span[1]))
+                    if _offsets_match_known_loci(loaded, known_loci_set):
+                        _REP_OFFSETS_CACHE[cache_key] = loaded
+                        return loaded
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
@@ -114,7 +167,7 @@ def load_or_build_rep_offsets(reps_fasta: Path) -> dict[str, tuple[int, int]]:
                 line_len = len(raw_line)
                 if raw_line.startswith(b">"):
                     header = raw_line[1:].split(None, 1)[0].decode("utf-8", "replace")
-                    locus, _ = split_allele_id(header)
+                    locus = _resolve_rep_header_locus(header, known_loci_set)
                     if locus != cur_locus:
                         if cur_locus is not None:
                             prev = offsets.get(cur_locus)
@@ -221,6 +274,7 @@ def resolve_stage1_exact_matches(
 
         locus_lengths = cluster_index.locus_lengths.get(locus, ())
         seen_slices: set[tuple[str, int, int, str]] = set()
+        matched_slices: set[tuple[str, int, int, str]] = set()
         matched_alleles: dict[str, AlleleMatch] = {}
         matched_intervals: set[tuple[str, int, int]] = set()
 
@@ -284,13 +338,17 @@ def resolve_stage1_exact_matches(
                 and (not is_blastn or "-" not in frag.sequence)
             ):
                 slice_key = (contig, tstart, tend, strand)
-                if slice_key not in seen_slices:
+                if slice_key in seen_slices:
+                    if slice_key in matched_slices:
+                        frag_matched = True
+                else:
                     seen_slices.add(slice_key)
                     seq_oriented = frag.sequence.upper()
                     hit_ids = locus_table.get(
                         xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
                     )
                     if hit_ids is not None:
+                        matched_slices.add(slice_key)
                         _record_hits(
                             hit_ids,
                             contig,
@@ -329,6 +387,8 @@ def resolve_stage1_exact_matches(
                     continue
                 slice_key = (contig, s, e, strand)
                 if slice_key in seen_slices:
+                    if slice_key in matched_slices:
+                        frag_matched = True
                     continue
                 seen_slices.add(slice_key)
                 raw = contig_seq[s:e]
@@ -337,6 +397,7 @@ def resolve_stage1_exact_matches(
                     xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
                 )
                 if hit_ids is not None:
+                    matched_slices.add(slice_key)
                     _record_hits(
                         hit_ids,
                         contig,
@@ -363,6 +424,8 @@ def resolve_stage1_exact_matches(
                         continue
                     slice_key = (contig, s, e, strand)
                     if slice_key in seen_slices:
+                        if slice_key in matched_slices:
+                            break
                         continue
                     seen_slices.add(slice_key)
                     raw = contig_seq[s:e]
@@ -371,6 +434,7 @@ def resolve_stage1_exact_matches(
                         xxhash.xxh3_128_digest(seq_oriented.encode("ascii"))
                     )
                     if hit_ids is not None:
+                        matched_slices.add(slice_key)
                         _record_hits(
                             hit_ids,
                             contig,

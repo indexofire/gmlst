@@ -9,8 +9,11 @@ representatives) and ``cluster_meta.json``.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import struct
+import tempfile
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -24,9 +27,10 @@ from gmlst.core.cluster_hash_store import (
     open_exact_hashes_v2,
     write_exact_hashes_v2,
 )
+from gmlst.database.atomic import atomic_write_bytes, atomic_write_text
 from gmlst.fasta_io import count_fasta_records, iter_fasta_records
-from gmlst.metadata_io import read_json_metadata, write_json_metadata
-from gmlst.scheme_load_cache import memo_store, register_memo
+from gmlst.metadata_io import read_json_metadata
+from gmlst.scheme_load_cache import _MEMO_LOCK, memo_store, register_memo
 
 _BINARY_MAGIC = b"GMLSTCH1"
 _INDEX_VERSION = 1
@@ -48,7 +52,7 @@ class ClusteredSchemeIndex:
     representative_alleles: int
 
 
-_ClusterMemoKey = tuple[str, int, int, str]
+_ClusterMemoKey = tuple[str, int, int, int, int, str, float]
 _CLUSTER_INDEX_MEMO: OrderedDict[_ClusterMemoKey, ClusteredSchemeIndex] = OrderedDict()
 register_memo("cluster_index", _CLUSTER_INDEX_MEMO)
 
@@ -153,7 +157,7 @@ def _write_exact_hashes_bin(
             chunks.append(digest)
             chunks.append(_U16_STRUCT.pack(len(ids_bytes)))
             chunks.append(ids_bytes)
-    path.write_bytes(b"".join(chunks))
+    atomic_write_bytes(path, b"".join(chunks))
 
 
 def _read_exact_hashes_v1(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
@@ -261,6 +265,13 @@ def _read_exact_hashes_bin(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
         return v1_index
 
 
+def _format_rep_header_id(rep_id: str) -> str:
+    """Escape ``_``/``-`` in *rep_id* so ``>{locus}_{id}`` splits back to *locus*."""
+    if "_" in rep_id or "-" in rep_id:
+        return rep_id.replace("_", ".").replace("-", ".")
+    return rep_id
+
+
 def _build_and_persist_cluster_index(
     *,
     allele_files: dict[str, Path],
@@ -270,51 +281,86 @@ def _build_and_persist_cluster_index(
 ) -> ClusteredSchemeIndex:
     index_dir.mkdir(parents=True, exist_ok=True)
     reps_fasta = index_dir / "alleles.fasta"
+    offsets_file = index_dir / "reps_offsets.json"
     hashes_bin = index_dir / "exact_hashes.bin"
     meta_file = index_dir / "cluster_meta.json"
+
+    # Invalidate cached metadata before mutating any index artifact so an
+    # interrupted rebuild cannot leave stale metadata paired with new files.
+    meta_file.unlink(missing_ok=True)
+    offsets_file.unlink(missing_ok=True)
 
     max_mismatch_ratio = max(0.0, (100.0 - identity_threshold) / 100.0)
     locus_hashes: dict[str, dict[bytes, tuple[str, ...]]] = {}
     locus_lengths: dict[str, tuple[int, ...]] = {}
+    rep_offsets: dict[str, tuple[int, int]] = {}
     total_alleles = 0
     representative_alleles = 0
-    rep_lines: list[str] = []
 
-    for locus in sorted(allele_files):
-        tfa_path = allele_files[locus]
-        by_len: dict[int, list[tuple[str, str]]] = {}
-        digest_lists: dict[bytes, list[str]] = {}
+    fd, tmp_reps_name = tempfile.mkstemp(
+        prefix=".alleles.fasta.",
+        suffix=".tmp",
+        dir=index_dir,
+    )
+    tmp_reps_path = Path(tmp_reps_name)
+    try:
+        pos = 0
+        with os.fdopen(fd, "wb") as reps_fh:
+            for locus in sorted(allele_files):
+                tfa_path = allele_files[locus]
+                by_len: dict[int, list[tuple[str, str]]] = {}
+                digest_lists: dict[bytes, list[str]] = {}
 
-        for header, seq in iter_fasta_records(tfa_path):
-            if not seq:
-                continue
-            allele_id = extract_allele_id(header, locus)
-            total_alleles += 1
-            by_len.setdefault(len(seq), []).append((allele_id, seq))
-            digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
-            existing = digest_lists.get(digest)
-            if existing is None:
-                digest_lists[digest] = [allele_id]
-            elif allele_id not in existing:
-                existing.append(allele_id)
+                for header, seq in iter_fasta_records(tfa_path):
+                    if not seq:
+                        continue
+                    allele_id = extract_allele_id(header, locus)
+                    total_alleles += 1
+                    by_len.setdefault(len(seq), []).append((allele_id, seq))
+                    digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
+                    existing = digest_lists.get(digest)
+                    if existing is None:
+                        digest_lists[digest] = [allele_id]
+                    elif allele_id not in existing:
+                        existing.append(allele_id)
 
-        locus_hashes[locus] = {
-            digest: tuple(ids) for digest, ids in digest_lists.items()
-        }
-        sorted_lengths = tuple(sorted(by_len, reverse=True))
-        locus_lengths[locus] = sorted_lengths
+                locus_hashes[locus] = {
+                    digest: tuple(ids) for digest, ids in digest_lists.items()
+                }
+                sorted_lengths = tuple(sorted(by_len, reverse=True))
+                locus_lengths[locus] = sorted_lengths
 
-        for length in sorted_lengths:
-            reps = _cluster_equal_length_group(
-                by_len[length],
-                length,
-                max_mismatch_ratio,
-            )
-            representative_alleles += len(reps)
-            for rep_id, rep_seq in reps:
-                rep_lines.append(f">{locus}_{rep_id}\n{rep_seq}\n")
+                locus_start = pos
+                for length in sorted_lengths:
+                    reps = _cluster_equal_length_group(
+                        by_len[length],
+                        length,
+                        max_mismatch_ratio,
+                    )
+                    representative_alleles += len(reps)
+                    for rep_id, rep_seq in reps:
+                        safe_rep_id = _format_rep_header_id(rep_id)
+                        record = f">{locus}_{safe_rep_id}\n{rep_seq}\n".encode()
+                        reps_fh.write(record)
+                        pos += len(record)
+                if pos > locus_start:
+                    rep_offsets[locus] = (locus_start, pos)
+        os.replace(tmp_reps_path, reps_fasta)
+    except BaseException:
+        tmp_reps_path.unlink(missing_ok=True)
+        raise
 
-    reps_fasta.write_text("".join(rep_lines), encoding="utf-8")
+    reps_stat = reps_fasta.stat()
+    atomic_write_text(
+        offsets_file,
+        json.dumps(
+            {
+                "size": reps_stat.st_size,
+                "mtime_ns": reps_stat.st_mtime_ns,
+                "offsets": rep_offsets,
+            }
+        ),
+    )
     write_exact_hashes_v2(
         hashes_bin,
         locus_hashes,
@@ -322,15 +368,17 @@ def _build_and_persist_cluster_index(
         total_alleles,
         representative_alleles,
     )
-    write_json_metadata(
+    atomic_write_text(
         meta_file,
-        {
-            "version": _INDEX_VERSION,
-            "fingerprint": fingerprint,
-            "identity_threshold": identity_threshold,
-            "total_alleles": total_alleles,
-            "representative_alleles": representative_alleles,
-        },
+        json.dumps(
+            {
+                "version": _INDEX_VERSION,
+                "fingerprint": fingerprint,
+                "identity_threshold": identity_threshold,
+                "total_alleles": total_alleles,
+                "representative_alleles": representative_alleles,
+            }
+        ),
     )
     return _open_v2_index(hashes_bin, index_dir)
 
@@ -351,23 +399,37 @@ def load_or_build_cluster_index_impl(
     fingerprint = allele_files_fingerprint_fn(allele_files)
 
     def memo_key() -> _ClusterMemoKey | None:
+        if not reps_fasta.is_file() or not hashes_bin.is_file():
+            return None
         try:
             stat = hashes_bin.stat()
+            reps_stat = reps_fasta.stat()
         except OSError:
             return None
-        return (str(hashes_bin), stat.st_mtime_ns, stat.st_size, fingerprint)
+        return (
+            str(hashes_bin),
+            stat.st_mtime_ns,
+            stat.st_size,
+            reps_stat.st_mtime_ns,
+            reps_stat.st_size,
+            fingerprint,
+            float(identity_threshold),
+        )
 
     if not force_reindex:
         key = memo_key()
-        if key is not None and key in _CLUSTER_INDEX_MEMO:
-            _CLUSTER_INDEX_MEMO.move_to_end(key)
-            return _CLUSTER_INDEX_MEMO[key]
+        if key is not None:
+            with _MEMO_LOCK:
+                if key in _CLUSTER_INDEX_MEMO:
+                    _CLUSTER_INDEX_MEMO.move_to_end(key)
+                    return _CLUSTER_INDEX_MEMO[key]
 
-        if reps_fasta.exists() and hashes_bin.exists() and meta_file.exists():
+        if reps_fasta.is_file() and hashes_bin.is_file() and meta_file.is_file():
             try:
                 meta = read_json_metadata(meta_file, default={})
                 if (
-                    meta.get("version") == _INDEX_VERSION
+                    isinstance(meta, dict)
+                    and meta.get("version") == _INDEX_VERSION
                     and meta.get("fingerprint") == fingerprint
                     and float(meta.get("identity_threshold", -1.0))
                     == identity_threshold

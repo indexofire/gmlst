@@ -137,39 +137,92 @@ def write_exact_hashes_v2(
         raise
 
 
+class _MmapBuffer:
+    """Refcounted owner of a ``(buf, fh)`` backing buffer shared by views.
+
+    Both :class:`MmapClusterHashStore` and every :class:`MmapLocusHashTable`
+    hold a reference to the same :class:`_MmapBuffer`, so GC'ing the parent
+    store while a caller still retains a per-locus table keeps the ``mmap``
+    alive until the last view is released. Explicit :meth:`close` closes the
+    mapping deterministically and marks all views closed with a clear error.
+    """
+
+    __slots__ = ("buf", "_fh", "_closed")
+
+    def __init__(self, buf: mmap.mmap | bytes, fh: object | None) -> None:
+        self.buf: mmap.mmap | bytes = buf
+        self._fh: object | None = fh
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def require_open(self) -> mmap.mmap | bytes:
+        if self._closed:
+            raise ValueError("MmapClusterHashStore is closed")
+        return self.buf
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        buf = self.buf
+        self.buf = b""
+        if isinstance(buf, mmap.mmap):
+            # Exported memoryviews may still reference the buffer during GC.
+            with contextlib.suppress(BufferError):
+                buf.close()
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            close_fn = getattr(fh, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class MmapLocusHashTable(Mapping[bytes, tuple[str, ...]]):
     """Read-only sorted binary-search mapping for a single locus's xxh3_128 hashes."""
 
-    __slots__ = ("_mm", "_start", "_count", "_pool_offset")
+    __slots__ = ("_owner", "_start", "_count", "_pool_offset", "_pool_end")
 
     def __init__(
         self,
-        mm: mmap.mmap | bytes,
+        mm: _MmapBuffer | mmap.mmap | bytes,
         start: int,
         count: int,
         pool_offset: int,
+        pool_end: int | None = None,
     ) -> None:
-        self._mm = mm
+        self._owner = mm if isinstance(mm, _MmapBuffer) else _MmapBuffer(mm, None)
         self._start = start
         self._count = count
         self._pool_offset = pool_offset
+        self._pool_end = pool_end
 
-    def _decode_at(self, val_pos: int) -> tuple[str, ...]:
-        (encoded,) = _U32_STRUCT.unpack_from(self._mm, val_pos)
+    def _decode_at(self, mm: mmap.mmap | bytes, val_pos: int) -> tuple[str, ...]:
+        (encoded,) = _U32_STRUCT.unpack_from(mm, val_pos)
         if not (encoded & _POOL_BIT):
             return (str(encoded),)
+        pool_limit = self._pool_end if self._pool_end is not None else len(mm)
         pool_pos = self._pool_offset + (encoded & _POOL_MASK)
-        (raw_len,) = _U16_STRUCT.unpack_from(self._mm, pool_pos)
-        raw = self._mm[pool_pos + 2 : pool_pos + 2 + raw_len].decode("utf-8")
+        if pool_pos + 2 > pool_limit:
+            raise ValueError("Corrupt V2 string pool offset")
+        (raw_len,) = _U16_STRUCT.unpack_from(mm, pool_pos)
+        if pool_pos + 2 + raw_len > pool_limit:
+            raise ValueError("Truncated V2 string pool entry")
+        raw = mm[pool_pos + 2 : pool_pos + 2 + raw_len].decode("utf-8")
         return tuple(raw.split("\t")) if "\t" in raw else (raw,)
 
-    def _find_pos(self, digest: bytes) -> int:
+    def _find_pos(self, mm: mmap.mmap | bytes, digest: bytes) -> int:
         if not isinstance(digest, (bytes, bytearray)) or len(digest) != 16:
             return -1
         lo = 0
         hi = self._count
         base = self._start
-        mm = self._mm
         while lo < hi:
             mid = (lo + hi) >> 1
             pos = base + mid * _REC_SIZE
@@ -196,29 +249,33 @@ class MmapLocusHashTable(Mapping[bytes, tuple[str, ...]]):
         key: bytes,
         default: T | None = None,
     ) -> tuple[str, ...] | T | None:
-        pos = self._find_pos(key)
+        mm = self._owner.require_open()
+        pos = self._find_pos(mm, key)
         if pos < 0:
             return default
-        return self._decode_at(pos + 16)
+        return self._decode_at(mm, pos + 16)
 
     def __getitem__(self, key: bytes) -> tuple[str, ...]:
-        pos = self._find_pos(key)
+        mm = self._owner.require_open()
+        pos = self._find_pos(mm, key)
         if pos < 0:
             raise KeyError(key)
-        return self._decode_at(pos + 16)
+        return self._decode_at(mm, pos + 16)
 
     def __contains__(self, key: object) -> bool:
+        mm = self._owner.require_open()
         if not isinstance(key, (bytes, bytearray)):
             return False
-        return self._find_pos(bytes(key)) >= 0
+        return self._find_pos(mm, bytes(key)) >= 0
 
     def __len__(self) -> int:
         return self._count
 
     def __iter__(self) -> Iterator[bytes]:
+        self._owner.require_open()
         base = self._start
-        mm = self._mm
         for idx in range(self._count):
+            mm = self._owner.require_open()
             pos = base + idx * _REC_SIZE
             yield mm[pos : pos + 16]
 
@@ -230,33 +287,21 @@ class MmapClusterHashStore(Mapping[str, Mapping[bytes, tuple[str, ...]]]):
         self,
         path: Path,
         fh: object | None,
-        mm: mmap.mmap | bytes,
+        mm: _MmapBuffer | mmap.mmap | bytes,
         tables: dict[str, MmapLocusHashTable],
         file_identity: tuple[str, int, int],
     ) -> None:
         self._path = path
-        self._fh = fh
-        self._mm = mm
+        self._owner = mm if isinstance(mm, _MmapBuffer) else _MmapBuffer(mm, fh)
         self._tables = tables
         self._file_identity = file_identity
 
-    def close(self) -> None:
-        mm = getattr(self, "_mm", None)
-        if mm is not None:
-            self._mm = b""
-            if isinstance(mm, mmap.mmap):
-                # Exported memoryviews may still reference the buffer during GC.
-                with contextlib.suppress(BufferError):
-                    mm.close()
-        fh = getattr(self, "_fh", None)
-        if fh is not None:
-            self._fh = None
-            close_fn = getattr(fh, "close", None)
-            if callable(close_fn):
-                close_fn()
+    @property
+    def closed(self) -> bool:
+        return self._owner.closed
 
-    def __del__(self) -> None:
-        self.close()
+    def close(self) -> None:
+        self._owner.close()
 
     @overload
     def get(self, key: str) -> Mapping[bytes, tuple[str, ...]] | None: ...
@@ -274,9 +319,11 @@ class MmapClusterHashStore(Mapping[str, Mapping[bytes, tuple[str, ...]]]):
         key: str,
         default: T | None = None,
     ) -> Mapping[bytes, tuple[str, ...]] | T | None:
+        self._owner.require_open()
         return self._tables.get(key, default)
 
     def __getitem__(self, key: str) -> Mapping[bytes, tuple[str, ...]]:
+        self._owner.require_open()
         return self._tables[key]
 
     def __contains__(self, key: object) -> bool:
@@ -321,14 +368,22 @@ def open_exact_hashes_v2(
     else:
         buf = resolved.read_bytes()
 
+    owner = _MmapBuffer(buf, fh)
     try:
+        buf_len = len(buf)
+        if buf_len < header_size:
+            raise ValueError(f"Truncated V2 clustered hash index: {resolved}")
         if buf[: len(_BINARY_MAGIC_V2)] != _BINARY_MAGIC_V2:
             raise ValueError(f"Invalid V2 clustered hash index magic in {resolved}")
 
         total_alleles, rep_alleles, num_loci, toc_offset, pool_offset = (
             _HEADER_V2_STRUCT.unpack_from(buf, len(_BINARY_MAGIC_V2))
         )
-        if toc_offset > st.st_size or pool_offset > toc_offset:
+        if (
+            pool_offset < header_size
+            or toc_offset < pool_offset
+            or toc_offset > buf_len
+        ):
             raise ValueError(f"Corrupt V2 section offsets in {resolved}")
 
         offset = toc_offset
@@ -338,48 +393,62 @@ def open_exact_hashes_v2(
         meta_unpack = _LOCUS_META_STRUCT.unpack_from
 
         for _ in range(num_loci):
+            if offset + 2 > buf_len:
+                raise ValueError(f"Truncated V2 TOC locus name length in {resolved}")
             (name_len,) = u16_unpack(buf, offset)
             offset += 2
+            if offset + name_len > buf_len:
+                raise ValueError(f"Truncated V2 TOC locus name in {resolved}")
             locus = buf[offset : offset + name_len].decode("utf-8")
             offset += name_len
 
+            if offset + 2 > buf_len:
+                raise ValueError(f"Truncated V2 TOC lengths count in {resolved}")
             (num_lengths,) = u16_unpack(buf, offset)
             offset += 2
+            lengths_bytes = 4 * num_lengths
+            if offset + lengths_bytes > buf_len:
+                raise ValueError(f"Truncated V2 TOC lengths for {locus} in {resolved}")
             if num_lengths:
                 lengths = struct.unpack_from(f"<{num_lengths}I", buf, offset)
-                offset += 4 * num_lengths
+                offset += lengths_bytes
             else:
                 lengths = ()
             locus_lengths[locus] = tuple(int(v) for v in lengths)
 
+            if offset + _LOCUS_META_STRUCT.size > buf_len:
+                raise ValueError(f"Truncated V2 TOC metadata for {locus} in {resolved}")
             entries_offset, num_digests = meta_unpack(buf, offset)
             offset += _LOCUS_META_STRUCT.size
             end_offset = entries_offset + num_digests * _REC_SIZE
-            if end_offset > pool_offset:
+            if (
+                (num_digests > 0 and entries_offset < header_size)
+                or entries_offset > pool_offset
+                or end_offset > pool_offset
+            ):
                 raise ValueError(f"Corrupt V2 locus span for {locus} in {resolved}")
             tables[locus] = MmapLocusHashTable(
-                buf, entries_offset, num_digests, pool_offset
+                owner,
+                entries_offset,
+                num_digests,
+                pool_offset,
+                pool_end=toc_offset,
             )
 
-        if offset != st.st_size:
+        if offset != buf_len:
             raise ValueError(
                 f"Trailing or truncated TOC bytes in {resolved}: "
-                f"parsed {offset} of {st.st_size}"
+                f"parsed {offset} of {buf_len}"
             )
     except BaseException:
-        if isinstance(buf, mmap.mmap):
-            buf.close()
-        if fh is not None:
-            close_fn = getattr(fh, "close", None)
-            if callable(close_fn):
-                close_fn()
+        owner.close()
         raise
 
     store = MmapClusterHashStore(
         path=resolved,
-        fh=fh,
-        mm=buf,
+        fh=None,
+        mm=owner,
         tables=tables,
-        file_identity=(str(resolved), st.st_mtime_ns, st.st_size),
+        file_identity=(str(resolved), st.st_mtime_ns, buf_len),
     )
     return store, locus_lengths, total_alleles, rep_alleles

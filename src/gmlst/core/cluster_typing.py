@@ -266,7 +266,10 @@ def run_clustered_alignment_phase_impl(
     )
     stage1_aln: AlignmentResult | None = None
     if use_subset_reps:
-        rep_offsets = _load_or_build_rep_offsets(reps_fasta)
+        rep_offsets = _load_or_build_rep_offsets(
+            reps_fasta,
+            known_loci=cluster_index.locus_lengths,
+        )
         if rep_offsets:
             with temp_dir("gmlst_cstage1_") as s1_tmp:
                 s1_idx_dir = s1_tmp / "idx"
@@ -373,25 +376,42 @@ def run_clustered_alignment_phase_impl(
 
     # Tier 2 & 3 — fast (reps only) / balanced (reps + selective full-.tfa rescue)
     stage2_aligner = aligner
+    stage1_min_dp = getattr(stage1_aligner, "min_dp_score", None)
+    target_min_dp = stage1_min_dp if stage1_min_dp is not None else 40
+    aligner_emit_cigar = bool(getattr(aligner, "fasta_emit_cigar", True))
+    aligner_min_dp = getattr(aligner, "min_dp_score", None)
+    core_mod = getattr(ctx, "core", None)
+    get_aligner_fn = getattr(core_mod, "get_aligner", None)
     if (
         backend == "minimap2"
         and ctx.scheme_type == "cgmlst"
-        and not getattr(aligner, "fasta_emit_cigar", True)
-        and getattr(ctx, "core", None) is not None
+        and callable(get_aligner_fn)
+        and (not aligner_emit_cigar or aligner_min_dp != target_min_dp)
     ):
-        stage2_aligner = ctx.core.get_aligner(
+        stage2_profile = (
+            "fast"
+            if not aligner_emit_cigar
+            else str(getattr(aligner, "fasta_speed_profile", "default"))
+        )
+        stage2_aligner = get_aligner_fn(
             "minimap2",
             threads=ctx.threads,
             count_same_copy=count_same_copy,
             fasta_emit_cigar=True,
-            fasta_speed_profile="fast",
+            fasta_speed_profile=stage2_profile,
+            min_dp_score=target_min_dp,
         )
 
     stage2_mode_label = "full-tfa"
+    stage2_input_count = len(stage2_loci)
+    stage2_promoted = 0
     stage2_aln: AlignmentResult | None = None
     if is_cgmlst_mm2 and cgmlst_mode in {"fast", "balanced"} and reps_fasta.is_file():
         if rep_offsets is None:
-            rep_offsets = _load_or_build_rep_offsets(reps_fasta)
+            rep_offsets = _load_or_build_rep_offsets(
+                reps_fasta,
+                known_loci=cluster_index.locus_lengths,
+            )
         stage2_aln = _align_stage2_reps(
             aligner=stage2_aligner,
             sample_path=sample.path,
@@ -403,7 +423,36 @@ def run_clustered_alignment_phase_impl(
         )
         if stage2_aln is not None:
             stage2_mode_label = "reps"
-            if cgmlst_mode == "balanced":
+            stage2_exact, _ = resolve_stage1_exact_matches(
+                stage1_aln=stage2_aln,
+                cluster_index=cluster_index,
+                sample_path=sample.path,
+                loci=stage2_loci,
+                backend=backend,
+                scheme_type=ctx.scheme_type,
+                extra_matches_out=extra_exact_matches,
+                count_same_copy=count_same_copy,
+            )
+            if stage2_exact:
+                stage2_promoted = len(stage2_exact)
+                exact_matches.update(stage2_exact)
+                promoted_set = set(stage2_exact)
+                stage2_aln = AlignmentResult(
+                    sample_id=stage2_aln.sample_id,
+                    matches=[
+                        m for m in stage2_aln.matches if m.locus not in promoted_set
+                    ],
+                    failed_loci=[
+                        loc for loc in stage2_aln.failed_loci if loc not in promoted_set
+                    ],
+                    backend=stage2_aln.backend,
+                    runtime_seconds=stage2_aln.runtime_seconds,
+                    fragments=[
+                        f for f in stage2_aln.fragments if f.locus not in promoted_set
+                    ],
+                )
+                stage2_loci = [loc for loc in stage2_loci if loc not in promoted_set]
+            if cgmlst_mode == "balanced" and stage2_loci:
                 rescue_loci = _select_balanced_rescue_loci(
                     rep_aln=stage2_aln,
                     stage2_loci=stage2_loci,
@@ -470,13 +519,15 @@ def run_clustered_alignment_phase_impl(
         )
 
     logger.info(
-        "Clustered Stage 0/1 resolved %d exact loci (%d CDS, %d Stage 1); "
+        "Clustered Stage 0/1/2 resolved %d exact loci "
+        "(%d CDS, %d Stage 1, %d Stage 2); "
         "Stage 2 (%s) aligned %d loci for %s",
         len(exact_matches),
         len(cds_exact_matches),
         len(stage1_exact),
+        stage2_promoted,
         stage2_mode_label,
-        len(stage2_loci),
+        stage2_input_count,
         sample.path.name,
     )
     return (

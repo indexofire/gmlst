@@ -130,6 +130,7 @@ def align_targeted_fastas_chunked(
             index_dir.mkdir(parents=True, exist_ok=True)
             if (
                 sample_input_type == "fasta"
+                and backend in {"minimap2", "blastn"}
                 and merge_fasta_for_fasta
                 and not force_build_index
             ):

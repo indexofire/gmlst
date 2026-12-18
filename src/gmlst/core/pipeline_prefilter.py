@@ -8,12 +8,82 @@ in one cohesive module.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import fcntl
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.core.types import TypingContext
 from gmlst.readers.sample import SampleInput
+
+
+@contextlib.contextmanager
+def _locked_index_dir(index_dir: Path | None) -> Iterator[None]:
+    """Serialize full-index builds on *index_dir* across threads and processes.
+
+    Places the lockfile in ``index_dir.parent`` so ``index_dir`` itself stays
+    empty prior to index creation (preserving ``index_is_empty_impl``).
+    Degrades gracefully to unlocked execution when the parent directory is
+    read-only so prebuilt read-only caches remain usable.
+    """
+    if not isinstance(index_dir, Path):
+        yield
+        return
+    lock_file = None
+    try:
+        index_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_name = f".{index_dir.name or 'root'}.index.lock"
+        lock_file = (index_dir.parent / lock_name).open("a+", encoding="utf-8")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if lock_file is not None:
+            lock_file.close()
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+def _ensure_full_index_locked(
+    *,
+    core_mod: Any,
+    aligner: Any,
+    backend: str,
+    scheme_name: str,
+    allele_fastas: list[Path] | None,
+    index_dir: Path | None,
+    force_reindex: bool,
+) -> Path:
+    """Invoke ``core_mod._ensure_full_index`` under a per-``index_dir`` file lock."""
+    with _locked_index_dir(index_dir):
+        return core_mod._ensure_full_index(
+            aligner=aligner,
+            backend=backend,
+            scheme_name=scheme_name,
+            allele_fastas=allele_fastas,
+            index_dir=index_dir,
+            force_reindex=force_reindex,
+        )
+
+
+def _cap_non_cigar_match(match: AlleleMatch, *, emitted_cigar: bool) -> AlleleMatch:
+    """Cap non-CIGAR ``dv``-estimated 100% identities below 100%."""
+    if emitted_cigar or match.identity < 100.0:
+        return match
+    capped_id = 99.9
+    return dataclasses.replace(
+        match,
+        identity=capped_id,
+        score=capped_id * match.coverage,
+    )
 
 
 def _resolve_exact_matches(
@@ -23,7 +93,12 @@ def _resolve_exact_matches(
 ) -> dict[str, AlleleMatch]:
     """Match sample CDS sequences against the exact-hash index when enabled."""
     exact_matches: dict[str, AlleleMatch] = {}
-    if ctx.use_exact_hash_prefilter and ctx.exact_hash_index:
+    if (
+        sample.input_type == "fasta"
+        and sample.mate_path is None
+        and ctx.use_exact_hash_prefilter
+        and ctx.exact_hash_index
+    ):
         exact_matches = core_mod._resolve_exact_cds_matches(
             sample.path,
             ctx.exact_hash_index,
@@ -51,7 +126,11 @@ def _select_minimap2_candidate_fastas(
     tmp: Path,
 ) -> list[Path]:
     """Select or materialize candidate FASTA files for minimap2 hash prefilter."""
-    if ctx.minimap2_representative_main_alignment and sample.input_type == "fasta":
+    if (
+        ctx.minimap2_representative_main_alignment
+        and sample.input_type == "fasta"
+        and bool(candidates)
+    ):
         core_mod.logger.info(
             "Representative-only minimap2 main alignment enabled for %s",
             sample.path.name,
@@ -125,6 +204,8 @@ def _prepare_prefilter_index(
     representative_aln: AlignmentResult | None,
     index_path: Path | None,
     tmp: Path,
+    *,
+    use_representative_main: bool = False,
 ) -> tuple[Path | None, Path | None]:
     """Build a per-sample candidate index or fall back to the persistent full index."""
     if candidate_fastas:
@@ -154,13 +235,7 @@ def _prepare_prefilter_index(
         )
         return sample_index_path, index_path
 
-    if (
-        ctx.use_minimap2_hash_prefilter
-        and backend == "minimap2"
-        and sample.input_type == "fasta"
-        and ctx.minimap2_representative_main_alignment
-        and representative_aln is not None
-    ):
+    if use_representative_main and representative_aln is not None:
         sample_index_path = (
             ctx.minimap2_prefilter_index_path
             if ctx.minimap2_prefilter_index_path is not None
@@ -169,7 +244,8 @@ def _prepare_prefilter_index(
         return sample_index_path, index_path
 
     if index_path is None:
-        index_path = core_mod._ensure_full_index(
+        index_path = _ensure_full_index_locked(
+            core_mod=core_mod,
             aligner=aligner,
             backend=backend,
             scheme_name=ctx.scheme_name,
@@ -208,6 +284,7 @@ def _run_prefilter_phase(
             ),
             index_path,
         )
+    residual_set = set(residual_loci)
 
     with core_mod.temp_dir("gmlst_cgpf_") as tmp:
         prefilter_start = core_mod.time.perf_counter()
@@ -246,6 +323,15 @@ def _run_prefilter_phase(
         ):
             candidates = {}
 
+        use_representative_main = (
+            bool(candidates)
+            and ctx.use_minimap2_hash_prefilter
+            and backend == "minimap2"
+            and sample.input_type == "fasta"
+            and ctx.minimap2_representative_main_alignment
+            and representative_aln is not None
+        )
+
         if ctx.use_minimap2_hash_prefilter:
             candidate_fastas = _select_minimap2_candidate_fastas(
                 ctx, core_mod, sample, scheme, candidates, exact_matches, tmp
@@ -273,22 +359,21 @@ def _run_prefilter_phase(
             representative_aln,
             index_path,
             tmp,
+            use_representative_main=use_representative_main,
         )
 
         align_start = core_mod.time.perf_counter()
-        residual_loci = [locus for locus in scheme.loci if locus not in exact_matches]
-        if (
-            residual_loci
-            and ctx.use_minimap2_hash_prefilter
-            and backend == "minimap2"
-            and sample.input_type == "fasta"
-            and ctx.minimap2_representative_main_alignment
-            and representative_aln is not None
-        ):
+        if residual_loci and use_representative_main and representative_aln is not None:
+            emitted_cigar = bool(getattr(aligner, "fasta_emit_cigar", True))
             representative_matches = [
-                match
+                _cap_non_cigar_match(match, emitted_cigar=emitted_cigar)
                 for match in representative_aln.matches
-                if match.locus in residual_loci
+                if match.locus in residual_set
+            ]
+            representative_fragments = [
+                _cap_non_cigar_match(frag, emitted_cigar=emitted_cigar)
+                for frag in getattr(representative_aln, "fragments", ())
+                if frag.locus in residual_set
             ]
             matched_loci = {match.locus for match in representative_matches}
             aln = core_mod.AlignmentResult(
@@ -299,6 +384,7 @@ def _run_prefilter_phase(
                 ],
                 backend=representative_aln.backend,
                 runtime_seconds=representative_aln.runtime_seconds,
+                fragments=representative_fragments,
             )
             core_mod.logger.info(
                 "Using representative-only minimap2 main alignment for %s",

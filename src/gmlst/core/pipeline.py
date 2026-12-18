@@ -19,7 +19,11 @@ from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.calling.chew_inferred import ChewInferredAssigner, hash_inferred_sequence
 from gmlst.calling.chew_metadata import load_chew_max_allele_ids
 from gmlst.calling.st_lookup import STResult
-from gmlst.core.pipeline_prefilter import _resolve_exact_matches, _run_prefilter_phase
+from gmlst.core.pipeline_prefilter import (
+    _ensure_full_index_locked,
+    _resolve_exact_matches,
+    _run_prefilter_phase,
+)
 from gmlst.core.pipeline_setup import _setup_typing_config
 from gmlst.core.types import TypingContext
 from gmlst.readers.sample import SampleInput
@@ -135,7 +139,8 @@ def _finalize_sample_result(
     if ctx.normalized_policy == "chewbbaca" and exact_matches:
         # Only non-clustered resolve_exact_cds_matches_impl produces exact
         # matches without query_contig/sequence (already proved to be CDS hits);
-        # clustered Stage-0/1 matches carry match.sequence and check in memory.
+        # clustered Stage-0/1 matches check via CdsIntervalIndex.has_exact_span
+        # (minimap2) or match.sequence (blastn) in memory.
         chew_verified_cds_loci = {
             locus
             for locus, em in exact_matches.items()
@@ -251,7 +256,23 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
     core_mod.logger.info("Typing %s with %s …", sample.path.name, backend)
 
     sample_source = _resolve_sample_source(sample, aligner, backend)
-    if ctx.use_cluster_index and ctx.cluster_index is not None:
+    is_single_fasta = sample.input_type == "fasta" and sample.mate_path is None
+    if not is_single_fasta and (
+        ctx.use_cluster_index
+        or ctx.use_prefilter
+        or ctx.use_minimap2_hash_prefilter
+        or ctx.use_exact_hash_prefilter
+        or ctx.minimap2_representative_main_alignment
+    ):
+        ctx = ctx.evolve(
+            use_cluster_index=False,
+            use_prefilter=False,
+            use_minimap2_hash_prefilter=False,
+            use_exact_hash_prefilter=False,
+            minimap2_representative_main_alignment=False,
+        )
+
+    if is_single_fasta and ctx.use_cluster_index and ctx.cluster_index is not None:
         exact_matches, aln = core_mod._run_clustered_alignment_phase(
             ctx=ctx,
             sample=sample,
@@ -263,8 +284,10 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
             cgmlst_refine_missing_cap=core_mod._minimap2_hash_refine_max_loci(),
         )
     else:
-        exact_matches = _resolve_exact_matches(ctx, core_mod, sample)
-        if ctx.use_prefilter:
+        exact_matches = (
+            _resolve_exact_matches(ctx, core_mod, sample) if is_single_fasta else {}
+        )
+        if is_single_fasta and ctx.use_prefilter:
             aln, index_path = _run_prefilter_phase(
                 ctx,
                 core_mod,
@@ -277,6 +300,20 @@ def _type_single_sample(ctx: TypingContext) -> tuple[STResult, Path | None]:
                 index_path,
             )
         else:
+            if (
+                index_path is None
+                and ctx.index_dir is not None
+                and ctx.allele_fastas is not None
+            ):
+                index_path = _ensure_full_index_locked(
+                    core_mod=core_mod,
+                    aligner=aligner,
+                    backend=backend,
+                    scheme_name=ctx.scheme_name,
+                    allele_fastas=ctx.allele_fastas,
+                    index_dir=ctx.index_dir,
+                    force_reindex=ctx.force_reindex,
+                )
             aln = _run_direct_alignment_phase(
                 core_mod,
                 sample,
