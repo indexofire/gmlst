@@ -15,6 +15,7 @@ import xxhash
 from gmlst.aligners.base import AlignmentResult, AlleleMatch, split_allele_id
 from gmlst.core.cluster_index import ClusteredSchemeIndex
 from gmlst.core.cluster_stage0 import make_exact_match, revcomp_iupac
+from gmlst.core.types import CGMLST_SCHEME_TYPES
 from gmlst.fasta_io import iter_fasta_records
 
 _OFFSET_LOCK = threading.Lock()
@@ -455,7 +456,7 @@ def resolve_stage1_exact_matches(
                 exact_matches[locus] = allele_list[0]
                 extra_matches_out.extend(allele_list[1:])
 
-    if scheme_type != "cgmlst":
+    if scheme_type not in CGMLST_SCHEME_TYPES:
         stage2_loci = [loc for loc in loci if loc not in exact_matches]
     else:
         hit_unresolved = [

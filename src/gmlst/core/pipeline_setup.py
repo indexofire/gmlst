@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gmlst.core.types import TypingContext
+from gmlst.core.types import CGMLST_SCHEME_TYPES, TypingContext
 from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def _init_aligner_and_mode(
     )
     kma_fastq_mem_mode = (
         backend == "kma"
-        and scheme_type in {"cgmlst", "wgmlst"}
+        and scheme_type in CGMLST_SCHEME_TYPES
         and core._kma_fastq_mem_mode_enabled()
     )
     minimap2_representative_main_alignment = (
@@ -203,7 +203,7 @@ def _setup_standard_state(
     )
     use_prefilter = (
         prefilter_enabled
-        and scheme_type == "cgmlst"
+        and scheme_type in CGMLST_SCHEME_TYPES
         and (
             backend in {"blastn", "nucmer"}
             or (backend == "minimap2" and minimap2_hash_prefilter_enabled)
@@ -212,7 +212,7 @@ def _setup_standard_state(
     )
     if (
         prefilter_enabled
-        and scheme_type == "cgmlst"
+        and scheme_type in CGMLST_SCHEME_TYPES
         and (
             backend == "kma"
             or (backend == "minimap2" and not minimap2_hash_prefilter_enabled)
@@ -249,7 +249,7 @@ def _setup_standard_state(
         sample.input_type == "fastq" for sample in samples
     )
     if not use_prefilter:
-        if backend == "minimap2" and all_fastq and scheme_type in {"cgmlst", "wgmlst"}:
+        if backend == "minimap2" and all_fastq and scheme_type in CGMLST_SCHEME_TYPES:
             index_path = _setup_fastq_minimap2_index(
                 allele_fastas,
                 scheme.loci,
@@ -270,7 +270,9 @@ def _setup_standard_state(
         use_prefilter and backend == "minimap2" and minimap2_hash_prefilter_enabled
     )
     use_exact_hash_prefilter = (
-        scheme_type == "cgmlst" and exact_hash_prefilter_enabled and all_fasta_single
+        scheme_type in CGMLST_SCHEME_TYPES
+        and exact_hash_prefilter_enabled
+        and all_fasta_single
     )
     candidate_max_alleles = 0
     if use_prefilter and use_minimap2_hash_prefilter and not use_exact_hash_prefilter:
@@ -380,7 +382,9 @@ def _resolve_cds_setup(
         if sample.input_type == "fasta" and sample.mate_path is None
     ]
     cluster_needs_cds = (
-        use_cluster_index and scheme_type == "cgmlst" and len(scheme.loci) >= 50
+        use_cluster_index
+        and scheme_type in CGMLST_SCHEME_TYPES
+        and len(scheme.loci) >= 50
     )
     if cluster_needs_cds and cgmlst_mode == "ultrafast" and cluster_index is not None:
         reps_fa = cluster_index.index_dir / "alleles.fasta"
@@ -487,7 +491,7 @@ def _setup_typing_config(
     exact_hash_prefilter_enabled = (
         eh_flag if eh_flag is not None else mode_overrides.exact_hash_prefilter
     )
-    legacy_cgmlst_forced = scheme_type == "cgmlst" and (
+    legacy_cgmlst_forced = scheme_type in CGMLST_SCHEME_TYPES and (
         mm2_flag is True or eh_flag is True
     )
     cluster_mode = core._cluster_index_mode()

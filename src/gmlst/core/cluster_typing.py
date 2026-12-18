@@ -48,6 +48,7 @@ from gmlst.core.cluster_stage1 import (
 from gmlst.core.cluster_stage1 import (
     write_subset_representatives as _write_subset_representatives,
 )
+from gmlst.core.types import CGMLST_SCHEME_TYPES
 from gmlst.utils import temp_dir
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ def _should_run_stage0_cds(
     cgmlst_mode: str,
     reps_fasta: Path,
 ) -> bool:
-    if scheme_type != "cgmlst" or n_loci < _CDS_PREFILTER_MIN_LOCI:
+    if scheme_type not in CGMLST_SCHEME_TYPES or n_loci < _CDS_PREFILTER_MIN_LOCI:
         return False
     if cgmlst_mode == "ultrafast" and reps_fasta.is_file():
         try:
@@ -343,7 +344,9 @@ def run_clustered_alignment_phase_impl(
 
     # Tier 1 — ultrafast: single-pass Stage-1 reuse (zero Stage-2 minimap2 call)
     is_cgmlst_mm2 = (
-        backend == "minimap2" and ctx.scheme_type == "cgmlst" and not count_same_copy
+        backend == "minimap2"
+        and ctx.scheme_type in CGMLST_SCHEME_TYPES
+        and not count_same_copy
     )
     if is_cgmlst_mm2 and cgmlst_mode == "ultrafast":
         stage2_aln = _reuse_stage1_for_ultrafast(
@@ -382,7 +385,7 @@ def run_clustered_alignment_phase_impl(
     get_aligner_fn = getattr(core_mod, "get_aligner", None)
     if (
         backend == "minimap2"
-        and ctx.scheme_type == "cgmlst"
+        and ctx.scheme_type in CGMLST_SCHEME_TYPES
         and callable(get_aligner_fn)
         and not aligner_emit_cigar
     ):

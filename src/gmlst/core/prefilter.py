@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
-from gmlst.core.types import CgmlstModeOverrides
+from gmlst.core.types import CGMLST_SCHEME_TYPES, CgmlstModeOverrides
 
 
 def prefilter_is_confident_impl(
@@ -147,13 +147,13 @@ def cgmlst_mode_overrides_impl(
     backend: str,
     logger: logging.Logger,
 ) -> CgmlstModeOverrides:
-    """Build the pipeline overrides table for a cgMLST mode.
+    """Build the pipeline overrides table for a cgMLST/wgMLST mode.
 
-    Only cgMLST + minimap2 gets mode-specific overrides; every other
+    Only cgMLST/wgMLST + minimap2 gets mode-specific overrides; every other
     scheme/backend combination gets all-``None`` values so environment
     defaults apply. Unknown modes warn and fall back to ``fast``.
     """
-    if scheme_type != "cgmlst" or backend != "minimap2":
+    if scheme_type not in CGMLST_SCHEME_TYPES or backend != "minimap2":
         return CgmlstModeOverrides(
             exact_hash_prefilter=False,
             minimap2_hash_prefilter=False,

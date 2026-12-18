@@ -13,6 +13,8 @@ from pathlib import Path
 
 from gmlst.readers.sample import SampleInput
 
+CGMLST_SCHEME_TYPES: frozenset[str] = frozenset({"cgmlst", "wgmlst"})
+
 
 @dataclass(frozen=True)
 class CgmlstModeOverrides:

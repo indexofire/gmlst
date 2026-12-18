@@ -10,14 +10,12 @@ from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
 from gmlst.calling.allele import LocusCall
-from gmlst.core.types import CgmlstModeOverrides
+from gmlst.core.types import CGMLST_SCHEME_TYPES, CgmlstModeOverrides
 from gmlst.core_config import candidate_max_alleles_per_locus
 from gmlst.database.cache import DatabaseCache
 from gmlst.readers.sample import SampleInput
 
-# Only KMA -mem_mode strict confirmation extends to wgMLST (matching
-# pipeline_setup.py where kma_fastq_mem_mode already includes wgMLST).
-_KMA_MEM_CONFIRM_SCHEME_TYPES = frozenset({"cgmlst", "wgmlst"})
+_KMA_MEM_CONFIRM_SCHEME_TYPES = CGMLST_SCHEME_TYPES
 _VALID_FALLBACK_BACKENDS = frozenset({"none", "blastn", "kma", "nucmer"})
 
 
@@ -243,7 +241,7 @@ def refine_bsr_minimap2_confirmation(
     )
     confirmed_loci: set[str] = set()
     if (
-        scheme_type == "cgmlst"
+        scheme_type in CGMLST_SCHEME_TYPES
         and backend == "minimap2"
         and sample.input_type == "fasta"
         and bsr_confirm_max_loci > 0
@@ -325,7 +323,7 @@ def refine_ultrafast_second_pass(
     already_confirmed_loci: set[str] | frozenset[str] | None = None,
 ) -> None:
     if (
-        scheme_type == "cgmlst"
+        scheme_type in CGMLST_SCHEME_TYPES
         and backend == "minimap2"
         and sample.input_type == "fasta"
         and minimap2_representative_main_alignment
@@ -481,7 +479,7 @@ def refine_evidence_fallback(
         cgmlst_evidence_fallback_backend_fn,
     )
     if (
-        scheme_type == "cgmlst"
+        scheme_type in CGMLST_SCHEME_TYPES
         and backend == "minimap2"
         and fallback_backend != "none"
         and fallback_backend != backend

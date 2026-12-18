@@ -347,7 +347,7 @@ def test_representative_index_handles_empty_reps_and_non_dict_meta_and_concurren
 # ---------------------------------------------------------------------------
 
 
-def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
+def test_wgmlst_shares_cgmlst_mode_overrides_and_refinements(
     tmp_path: Path,
 ) -> None:
     sample = SampleInput(sample_id="s1", path=tmp_path / "s1.fastq", input_type="fastq")
@@ -366,7 +366,7 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
             call_type="closest",
             confidence=0.96,
             best_match=AlleleMatch(
-                locus="a", allele_id="1", identity=98.0, coverage=0.98, score=96.0
+                locus="a", allele_id="1", identity=97.0, coverage=0.97, score=94.0
             ),
         )
     }
@@ -394,20 +394,34 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
     )
     assert confirmed == [["a"]]
 
-    # Other cgMLST overrides and refinement passes remain strictly cgmlst-only.
-    ov = prefilter.cgmlst_mode_overrides_impl(
+    # wgMLST receives the same mode overrides as cgMLST for every mode.
+    for mode in ("fast", "ultrafast", "balanced"):
+        wg_ov = prefilter.cgmlst_mode_overrides_impl(
+            cgmlst_mode=mode,
+            scheme_type="wgmlst",
+            backend="minimap2",
+            logger=_TEST_LOGGER,
+        )
+        cg_ov = prefilter.cgmlst_mode_overrides_impl(
+            cgmlst_mode=mode,
+            scheme_type="cgmlst",
+            backend="minimap2",
+            logger=_TEST_LOGGER,
+        )
+        assert wg_ov == cg_ov
+
+    # Classic MLST still receives no cgMLST mode overrides.
+    mlst_ov = prefilter.cgmlst_mode_overrides_impl(
         cgmlst_mode="fast",
-        scheme_type="wgmlst",
+        scheme_type="mlst",
         backend="minimap2",
         logger=_TEST_LOGGER,
     )
-    assert ov.exact_hash_prefilter is False
-    assert ov.minimap2_hash_prefilter is False
-    assert ov.evidence_fallback_backend is None
+    assert mlst_ov.exact_hash_prefilter is False
+    assert mlst_ov.minimap2_hash_prefilter is False
+    assert mlst_ov.evidence_fallback_backend is None
 
-    def _forbidden(**_kw: Any) -> Any:
-        raise AssertionError("wgmlst must not enter cgMLST-only refinement passes")
-
+    bsr_calls: list[list[str]] = []
     bsr_confirmed = refinement_passes.refine_bsr_minimap2_confirmation(
         locus_calls=calls,
         scheme_type="wgmlst",
@@ -426,11 +440,15 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
         low_confidence_loci_fn=ranking._low_confidence_loci,
         ultrafast_confirmation_rank_fn=ranking._ultrafast_confirmation_rank,
         call_rank_fn=ranking._call_rank,
-        confirm_loci_with_tuned_aligner_fn=_forbidden,
+        confirm_loci_with_tuned_aligner_fn=lambda **kw: bsr_calls.append(
+            list(kw["candidate_loci"])
+        ),
         logger=_TEST_LOGGER,
     )
-    assert bsr_confirmed == set()
+    assert bsr_confirmed == {"a"}
+    assert bsr_calls == [["a"]]
 
+    second_pass_calls: list[list[str]] = []
     refinement_passes.refine_ultrafast_second_pass(
         locus_calls=calls,
         scheme_type="wgmlst",
@@ -449,9 +467,20 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
             ranking._adaptive_ultrafast_second_pass_budget
         ),
         ultrafast_second_pass_rank_fn=ranking._ultrafast_second_pass_rank,
-        confirm_loci_with_tuned_aligner_fn=_forbidden,
+        confirm_loci_with_tuned_aligner_fn=lambda **kw: second_pass_calls.append(
+            list(kw["candidate_loci"])
+        ),
         logger=_TEST_LOGGER,
     )
+    assert second_pass_calls == [["a"]]
+
+    fallback_merged: list[list[str]] = []
+
+    class _DummyBlastn:
+        supports_fastq = False
+
+        def check_dependencies(self) -> None:
+            return None
 
     refinement_passes.refine_evidence_fallback(
         locus_calls=calls,
@@ -466,7 +495,7 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
         min_identity=95.0,
         min_coverage=0.95,
         effective_min_depth=0.0,
-        cache=object(),  # type: ignore[arg-type]  # unreachable for wgmlst
+        cache=object(),  # type: ignore[arg-type]  # dummy cache for mocked aligner
         scheme_name="w",
         provider="pubmlst",
         allele_fastas=[],
@@ -474,10 +503,32 @@ def test_wgmlst_enables_only_kma_fastq_mem_strict_confirmation(
         cgmlst_evidence_fallback_backend_fn=lambda: "blastn",
         cgmlst_evidence_fallback_max_loci_fn=lambda: 100,
         low_confidence_loci_fn=ranking._low_confidence_loci,
-        get_aligner_fn=_forbidden,
-        align_evidence_fallback_loci_fn=_forbidden,
-        merge_calls_from_alignment_fn=_forbidden,
+        get_aligner_fn=lambda *_a, **_kw: _DummyBlastn(),
+        align_evidence_fallback_loci_fn=lambda **kw: (
+            AlignmentResult(sample_id="s1", matches=[], backend="blastn"),
+            0.01,
+        ),
+        merge_calls_from_alignment_fn=lambda **kw: fallback_merged.append(
+            list(kw["loci"])
+        ),
         logger=_TEST_LOGGER,
+    )
+    assert fallback_merged == [["a"]]
+
+    # Clustered Stage-0 CDS check also accepts wgmlst.
+    from gmlst.core.cluster_typing import _should_run_stage0_cds
+
+    assert _should_run_stage0_cds(
+        scheme_type="wgmlst",
+        n_loci=100,
+        cgmlst_mode="fast",
+        reps_fasta=tmp_path / "missing.fa",
+    )
+    assert not _should_run_stage0_cds(
+        scheme_type="mlst",
+        n_loci=100,
+        cgmlst_mode="fast",
+        reps_fasta=tmp_path / "missing.fa",
     )
 
 
