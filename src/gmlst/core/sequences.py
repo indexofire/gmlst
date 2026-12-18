@@ -11,26 +11,47 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
+from gmlst.aligners.base import split_allele_header
 from gmlst.fasta_io import iter_fasta_records, iter_fasta_sequences
 from gmlst.scheme_load_cache import memoized, register_memo
 
 SplitAlleleHeaderFn = Callable[[str], tuple[str, str]]
+AlleleOrderKeyFn = Callable[[str], Any]
 
 # Shared per-process: results are immutable after build and never mutated.
-_ALLELE_SEQUENCE_MEMO: OrderedDict[tuple, dict[str, dict[str, str]]] = OrderedDict()
+_ALLELE_SEQUENCE_MEMO: OrderedDict[tuple[Any, ...], dict[str, dict[str, str]]] = (
+    OrderedDict()
+)
 register_memo("allele_sequences", _ALLELE_SEQUENCE_MEMO)
 
 
-def split_allele_header_impl(header: str) -> tuple[str, str]:
-    """Split a ``<locus>_<allele_id>`` FASTA header into its two parts.
+def split_allele_header_impl(
+    header: str,
+    locus: str | None = None,
+) -> tuple[str, str]:
+    """Split an allele FASTA header into ``(locus, allele_id)``.
 
-    Headers without an underscore yield ``(header, "")``.
+    Delegates to :func:`gmlst.aligners.base.split_allele_header`, supporting
+    both ``_`` and ``-`` separators (or exact ``<locus>`` prefix when *locus*
+    is provided) and preserving bare tokens as ``allele_id`` instead of
+    collapsing them to ``""``.
     """
-    if "_" in header:
-        locus, allele_id = header.rsplit("_", 1)
-        return locus, allele_id
-    return header, ""
+    return split_allele_header(header, locus=locus)
+
+
+def _extract_allele_id(
+    header: str,
+    locus: str,
+    split_allele_header_fn: SplitAlleleHeaderFn,
+) -> str:
+    """Extract allele ID for *locus*, using locus-aware splitting when default."""
+    if split_allele_header_fn is split_allele_header_impl:
+        _, allele_id = split_allele_header(header, locus=locus)
+        return allele_id
+    _, allele_id = split_allele_header_fn(header)
+    return allele_id
 
 
 def iter_fasta_sequences_impl(path: Path) -> Iterator[str]:
@@ -42,7 +63,7 @@ def _allele_files_stat_key(
     allele_files: dict[str, Path],
     split_allele_header_fn: SplitAlleleHeaderFn,
     max_per_locus: int,
-) -> tuple:
+) -> tuple[Any, ...]:
     """Build a memo key from per-file ``(size, mtime_ns)`` identity."""
     stats = []
     for locus, path in sorted(allele_files.items()):
@@ -54,7 +75,7 @@ def _allele_files_stat_key(
 def load_scheme_allele_sequences_impl(
     allele_files: dict[str, Path],
     *,
-    split_allele_header_fn,
+    split_allele_header_fn: SplitAlleleHeaderFn,
     max_per_locus: int = 0,
 ) -> dict[str, dict[str, str]]:
     """Load all allele FASTAs into ``locus -> allele_id -> sequence``.
@@ -70,7 +91,7 @@ def load_scheme_allele_sequences_impl(
         for locus, path in allele_files.items():
             locus_seqs: dict[str, str] = {}
             for count, (header, sequence) in enumerate(iter_fasta_records(path)):
-                _, allele_id = split_allele_header_fn(header)
+                allele_id = _extract_allele_id(header, locus, split_allele_header_fn)
                 locus_seqs[allele_id] = sequence
                 if max_per_locus > 0 and count + 1 >= max_per_locus:
                     break
@@ -84,8 +105,8 @@ def load_scheme_allele_sequences_impl(
 def load_representative_allele_sequences_impl(
     allele_files: dict[str, Path],
     *,
-    split_allele_header_fn,
-    allele_order_key_fn,
+    split_allele_header_fn: SplitAlleleHeaderFn,
+    allele_order_key_fn: AlleleOrderKeyFn,
 ) -> dict[tuple[str, str], str]:
     """Stream allele FASTAs, keeping only the lowest-ordered allele per locus."""
     representatives: dict[tuple[str, str], str] = {}
@@ -93,7 +114,7 @@ def load_representative_allele_sequences_impl(
         best_allele_id: str | None = None
         best_sequence: str | None = None
         for header, sequence in iter_fasta_records(path):
-            _, allele_id = split_allele_header_fn(header)
+            allele_id = _extract_allele_id(header, locus, split_allele_header_fn)
             if best_allele_id is None or allele_order_key_fn(
                 allele_id
             ) < allele_order_key_fn(best_allele_id):
@@ -107,7 +128,7 @@ def load_representative_allele_sequences_impl(
 def representatives_from_nested_alleles_impl(
     allele_sequences: dict[str, dict[str, str]],
     *,
-    allele_order_key_fn,
+    allele_order_key_fn: AlleleOrderKeyFn,
 ) -> dict[tuple[str, str], str]:
     """Keep the lowest-ordered allele per locus from in-memory sequences."""
     representatives: dict[tuple[str, str], str] = {}

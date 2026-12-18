@@ -8,7 +8,6 @@ through a bounded LRU cache to avoid loading multi-GB allele databases into RAM.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -19,8 +18,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import overload
 
+from gmlst.aligners.base import split_allele_header
 from gmlst.fasta_io import iter_fasta_records
-from gmlst.scheme_load_cache import memoized, register_memo
+from gmlst.scheme_load_cache import _MEMO_LOCK, memo_store, register_memo
 
 _ChewMetadataKey = tuple[tuple[str, str, int, int], ...]
 _ChewStatsMap = dict[str, tuple[int, int, int]]
@@ -35,19 +35,16 @@ _STATS_CACHE_VERSION = 2
 _AlleleSeqKey = tuple[str, int, int, str]
 _CHEW_ALLELE_SEQ_CACHE: OrderedDict[_AlleleSeqKey, str | None] = OrderedDict()
 _CHEW_ALLELE_SEQ_MAX = 8192
-_CHEW_LOCK = threading.Lock()
+_CHEW_BUILD_LOCK = threading.RLock()
 register_memo("chew_allele_seq", _CHEW_ALLELE_SEQ_CACHE)
 
 _IterRecordsFn = Callable[[Path], Iterable[tuple[str, str]]]
 
 
 def resolve_allele_id(locus: str, header: str) -> str:
-    """Strip the locus prefix from a FASTA header if present."""
-    if "_" in header:
-        maybe_locus, maybe_id = header.rsplit("_", 1)
-        if maybe_locus == locus:
-            return maybe_id
-    return header
+    """Extract the allele identifier from a FASTA header for *locus*."""
+    _, allele_id = split_allele_header(header, locus=locus)
+    return allele_id
 
 
 def _mode(values: list[int]) -> int:
@@ -72,7 +69,7 @@ def lookup_allele_sequence(
     except OSError:
         return None
     cache_key: _AlleleSeqKey = (str(path), st.st_size, st.st_mtime_ns, allele_id)
-    with _CHEW_LOCK:
+    with _MEMO_LOCK:
         if cache_key in _CHEW_ALLELE_SEQ_CACHE:
             _CHEW_ALLELE_SEQ_CACHE.move_to_end(cache_key)
             return _CHEW_ALLELE_SEQ_CACHE[cache_key]
@@ -83,7 +80,7 @@ def lookup_allele_sequence(
             found = sequence.upper()
             break
 
-    with _CHEW_LOCK:
+    with _MEMO_LOCK:
         _CHEW_ALLELE_SEQ_CACHE[cache_key] = found
         _CHEW_ALLELE_SEQ_CACHE.move_to_end(cache_key)
         while len(_CHEW_ALLELE_SEQ_CACHE) > _CHEW_ALLELE_SEQ_MAX:
@@ -262,22 +259,15 @@ def _save_persisted_stats(
             raise
     except OSError:
         # Read-only scheme directory: keep stats in memory only.
-        with contextlib.suppress(OSError):
-            pass
+        return
 
 
 def _metadata_key(allele_files: dict[str, Path]) -> _ChewMetadataKey:
-    return tuple(
-        sorted(
-            (
-                locus,
-                str(path),
-                path.stat().st_size,
-                path.stat().st_mtime_ns,
-            )
-            for locus, path in allele_files.items()
-        )
-    )
+    entries: list[tuple[str, str, int, int]] = []
+    for locus, path in sorted(allele_files.items()):
+        st = path.stat()
+        entries.append((locus, str(path), st.st_size, st.st_mtime_ns))
+    return tuple(entries)
 
 
 def _compute_stats_and_max_ids(
@@ -313,6 +303,29 @@ def _compute_stats_and_max_ids(
     return stats, max_ids
 
 
+def _load_chew_bundle(
+    allele_files: dict[str, Path],
+    key: _ChewMetadataKey,
+    iter_records_fn: _IterRecordsFn,
+) -> _ChewBundle:
+    with _CHEW_BUILD_LOCK:
+        with _MEMO_LOCK:
+            cached_stats = _CHEW_METADATA_CACHE.get(key)
+            cached_max_ids = _CHEW_MAX_IDS_CACHE.get(key)
+            if cached_stats is not None and cached_max_ids is not None:
+                _CHEW_METADATA_CACHE.move_to_end(key)
+                _CHEW_MAX_IDS_CACHE.move_to_end(key)
+                return cached_stats, cached_max_ids
+
+        stats, max_ids = _compute_stats_and_max_ids(allele_files, key, iter_records_fn)
+        with _MEMO_LOCK:
+            memo_store(_CHEW_METADATA_CACHE, key, stats)
+            _CHEW_METADATA_CACHE.move_to_end(key)
+            memo_store(_CHEW_MAX_IDS_CACHE, key, max_ids)
+            _CHEW_MAX_IDS_CACHE.move_to_end(key)
+        return stats, max_ids
+
+
 def load_chew_metadata(
     allele_files: dict[str, Path],
     *,
@@ -324,13 +337,12 @@ def load_chew_metadata(
 ]:
     """Load per-locus length stats (memoized + persisted) and lazy allele maps."""
     key = _metadata_key(allele_files)
-
-    def _build() -> _ChewStatsMap:
-        stats, max_ids = _compute_stats_and_max_ids(allele_files, key, iter_records_fn)
-        _CHEW_MAX_IDS_CACHE[key] = max_ids
-        return stats
-
-    stats = memoized(_CHEW_METADATA_CACHE, key, _build)
+    with _MEMO_LOCK:
+        stats = _CHEW_METADATA_CACHE.get(key)
+        if stats is not None:
+            _CHEW_METADATA_CACHE.move_to_end(key)
+    if stats is None:
+        stats, _ = _load_chew_bundle(allele_files, key, iter_records_fn)
     return (
         stats,
         LazyAlleleHashMap(allele_files, iter_records_fn=iter_records_fn),
@@ -345,10 +357,10 @@ def load_chew_max_allele_ids(
 ) -> dict[str, int]:
     """Return ``{locus: max_numeric_allele_id}`` (memoized + persisted)."""
     key = _metadata_key(allele_files)
-
-    def _build() -> _ChewMaxIdsMap:
-        stats, max_ids = _compute_stats_and_max_ids(allele_files, key, iter_records_fn)
-        _CHEW_METADATA_CACHE[key] = stats
-        return max_ids
-
-    return memoized(_CHEW_MAX_IDS_CACHE, key, _build)
+    with _MEMO_LOCK:
+        max_ids = _CHEW_MAX_IDS_CACHE.get(key)
+        if max_ids is not None:
+            _CHEW_MAX_IDS_CACHE.move_to_end(key)
+    if max_ids is None:
+        _, max_ids = _load_chew_bundle(allele_files, key, iter_records_fn)
+    return max_ids

@@ -242,16 +242,60 @@ class Aligner(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def split_allele_header(
+    header: str,
+    locus: str | None = None,
+    *,
+    bare_as_locus: bool = False,
+) -> tuple[str, str]:
+    """Split an allele FASTA header into ``(locus, allele_id)``.
+
+    Uses only the first whitespace-delimited token (dropping any FASTA
+    description). Rules in priority order:
+
+    1. When *locus* is provided, match an exact ``<locus>_<id>`` or
+       ``<locus>-<id>`` prefix (case-preserving), or bare ``<locus>``
+       (yielding ``(locus, "1")``).
+    2. Otherwise split from the right at the rightmost ``_`` or ``-``.
+    3. For bare tokens containing neither ``_`` nor ``-``:
+       - if *locus* is provided, return ``(locus, token)``;
+       - else if *bare_as_locus* is ``True`` (aligner merged-FASTA mode),
+         return ``(token, "1")``;
+       - otherwise return ``("", token)`` so the bare token is kept as
+         ``allele_id`` instead of collapsing to ``""``.
+    """
+    parts = header.split(None, 1)
+    if not parts:
+        return (locus or "", "")
+    token = parts[0]
+
+    if locus:
+        for sep in ("_", "-"):
+            prefix = f"{locus}{sep}"
+            if token.startswith(prefix):
+                return locus, token[len(prefix) :]
+        if token == locus:
+            return locus, "1"
+
+    sep_idx = max(token.rfind("_"), token.rfind("-"))
+    if sep_idx >= 0:
+        return token[:sep_idx], token[sep_idx + 1 :]
+
+    if locus:
+        return locus, token
+    if bare_as_locus:
+        return token, "1"
+    return "", token
+
+
 def split_allele_id(qseqid: str) -> tuple[str, str]:
     """Split ``arcC_1`` → ``("arcC", "1")``.
 
-    Handles both ``_`` and ``-`` separators.
+    Splits on the rightmost ``_`` or ``-`` separator via
+    :func:`split_allele_header`. Bare template identifiers with no separator
+    (e.g. ``arcC``) map to ``(qseqid, "1")``.
     """
-    for sep in ("_", "-"):
-        if sep in qseqid:
-            locus, allele_id = qseqid.rsplit(sep, 1)
-            return locus, allele_id
-    return qseqid, "1"
+    return split_allele_header(qseqid, bare_as_locus=True)
 
 
 _MAX_FRAGMENTS_PER_LOCUS = 100
