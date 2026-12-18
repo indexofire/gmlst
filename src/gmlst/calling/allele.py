@@ -113,6 +113,36 @@ def call_best_allele(
             if retry.call_type != "missing" and retry.best_match is joined.synthetic:
                 retry.fragments = joined.fragment_coords
                 return retry
+        # Full-coverage, depth-eligible hits below min_identity represent
+        # divergent novel alleles rather than truncated partial hits.
+        novel_candidates = [
+            m
+            for m in matches
+            if m.coverage >= min_coverage and (m.depth is None or m.depth >= min_depth)
+        ]
+        if novel_candidates:
+            best = _rank_matches(novel_candidates)[0]
+            call_type = classify_match(
+                best, min_identity=min_identity, min_coverage=min_coverage
+            )
+            novel_sequence: str | None = None
+            if (
+                call_type == CallType.NOVEL
+                and hasattr(best, "sequence")
+                and best.sequence
+            ):
+                cleaned = best.sequence.replace("-", "")
+                novel_sequence = cleaned or None
+            return LocusCall(
+                locus=locus,
+                allele_id=best.allele_id,
+                call_type=call_type,
+                confidence=_confidence(best),
+                best_match=best,
+                allele_ids=[best.allele_id],
+                copy_count=best.copy_count,
+                novel_sequence=novel_sequence,
+            )
         # Check whether anything came close (partial coverage and depth-eligible)
         partial_candidates = [
             m
@@ -192,7 +222,8 @@ def call_best_allele(
     # Extract sequence for novel alleles
     novel_sequence = None
     if call_type == CallType.NOVEL and hasattr(best, "sequence") and best.sequence:
-        novel_sequence = best.sequence.replace("-", "")  # Remove gaps
+        cleaned = best.sequence.replace("-", "")  # Remove gaps
+        novel_sequence = cleaned or None
 
     return LocusCall(
         locus=locus,

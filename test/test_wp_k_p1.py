@@ -41,8 +41,8 @@ def _revcomp(seq: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_divergent_full_coverage_hit_remains_partial_per_plan_constraint() -> None:
-    """Keep identity < min_identity with coverage >= min_coverage as partial (X?)."""
+def test_divergent_full_coverage_hit_is_classified_as_novel() -> None:
+    """identity < min_identity with coverage >= min_coverage yields novel (~X)."""
     match = AlleleMatch(
         locus="adk",
         allele_id="7",
@@ -50,14 +50,45 @@ def test_divergent_full_coverage_hit_remains_partial_per_plan_constraint() -> No
         coverage=1.0,
         score=92.0,
         alignment_length=400,
-        sequence="ATGC" * 100,
+        sequence="AT-GC" * 80,
     )
     call = call_best_allele([match], min_identity=95.0, min_coverage=0.95)
-    assert call.call_type == "partial"
+    assert call.call_type == "novel"
     assert call.allele_id == "7"
+    assert call.allele_ids == ["7"]
+    assert call.novel_sequence == "ATGC" * 80
 
     res = STResult(sample_id="s1", scheme="demo", st=None, locus_calls={"adk": call})
-    assert res.format_tsv_row(["adk"]) == "s1\tdemo\t-\t7?"
+    assert res.format_tsv_row(["adk"]) == "s1\tdemo\t-\t~7"
+
+    # Low-depth FASTQ full-coverage hit below min_depth is gated to missing.
+    low_depth = AlleleMatch(
+        locus="adk",
+        allele_id="7",
+        identity=92.0,
+        coverage=1.0,
+        score=92.0,
+        depth=3.0,
+        sequence="ATGC" * 100,
+    )
+    low_call = call_best_allele(
+        [low_depth], min_identity=95.0, min_coverage=0.95, min_depth=10.0
+    )
+    assert low_call.call_type == "missing"
+    assert low_call.novel_sequence is None
+
+    # Gap-only sequence produces novel_sequence=None rather than empty string.
+    gap_only = AlleleMatch(
+        locus="adk",
+        allele_id="8",
+        identity=90.0,
+        coverage=0.96,
+        score=90.0,
+        sequence="----",
+    )
+    gap_call = call_best_allele([gap_only], min_identity=95.0, min_coverage=0.95)
+    assert gap_call.call_type == "novel"
+    assert gap_call.novel_sequence is None
 
 
 def test_partial_fallback_ignores_micro_hits_and_low_depth_hits() -> None:
