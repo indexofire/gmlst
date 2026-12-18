@@ -56,6 +56,7 @@ benchmarks/cgmlst_paper/datasets/
 benchmarks/cgmlst_paper/schemes/
 benchmarks/cgmlst_paper/work/
 benchmarks/cgmlst_paper/results/
+benchmarks/
 
 # Ruff cache
 .ruff_cache/
