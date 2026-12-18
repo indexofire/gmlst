@@ -987,8 +987,8 @@ def test_stage2a_preserves_min_dp_score_and_promotes_exact_matches(
             )
 
     class _MainAligner:
-        fasta_emit_cigar = True
-        fasta_speed_profile = "default"
+        fasta_emit_cigar = False
+        fasta_speed_profile = "fast"
         min_dp_score = None
 
     def _fake_get_aligner(backend: str, **kwargs: Any) -> _Stage2Aligner:
@@ -1028,9 +1028,9 @@ def test_stage2a_preserves_min_dp_score_and_promotes_exact_matches(
     )
 
     assert len(stage2_get_aligner_kwargs) == 1
-    assert stage2_get_aligner_kwargs[0]["min_dp_score"] == 40
+    assert "min_dp_score" not in stage2_get_aligner_kwargs[0]
     assert stage2_get_aligner_kwargs[0]["fasta_emit_cigar"] is True
-    assert stage2_get_aligner_kwargs[0]["fasta_speed_profile"] == "default"
+    assert stage2_get_aligner_kwargs[0]["fasta_speed_profile"] == "fast"
 
     # locPromoted was promoted to exact allele "42" and stripped from Stage-2 aln
     assert list(exact) == ["locPromoted"]

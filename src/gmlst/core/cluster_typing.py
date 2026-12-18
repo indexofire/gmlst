@@ -376,8 +376,6 @@ def run_clustered_alignment_phase_impl(
 
     # Tier 2 & 3 — fast (reps only) / balanced (reps + selective full-.tfa rescue)
     stage2_aligner = aligner
-    stage1_min_dp = getattr(stage1_aligner, "min_dp_score", None)
-    target_min_dp = stage1_min_dp if stage1_min_dp is not None else 40
     aligner_emit_cigar = bool(getattr(aligner, "fasta_emit_cigar", True))
     aligner_min_dp = getattr(aligner, "min_dp_score", None)
     core_mod = getattr(ctx, "core", None)
@@ -386,21 +384,17 @@ def run_clustered_alignment_phase_impl(
         backend == "minimap2"
         and ctx.scheme_type == "cgmlst"
         and callable(get_aligner_fn)
-        and (not aligner_emit_cigar or aligner_min_dp != target_min_dp)
+        and not aligner_emit_cigar
     ):
-        stage2_profile = (
-            "fast"
-            if not aligner_emit_cigar
-            else str(getattr(aligner, "fasta_speed_profile", "default"))
-        )
-        stage2_aligner = get_aligner_fn(
-            "minimap2",
-            threads=ctx.threads,
-            count_same_copy=count_same_copy,
-            fasta_emit_cigar=True,
-            fasta_speed_profile=stage2_profile,
-            min_dp_score=target_min_dp,
-        )
+        stage2_kwargs: dict[str, Any] = {
+            "threads": ctx.threads,
+            "count_same_copy": count_same_copy,
+            "fasta_emit_cigar": True,
+            "fasta_speed_profile": "fast",
+        }
+        if aligner_min_dp is not None:
+            stage2_kwargs["min_dp_score"] = aligner_min_dp
+        stage2_aligner = get_aligner_fn("minimap2", **stage2_kwargs)
 
     stage2_mode_label = "full-tfa"
     stage2_input_count = len(stage2_loci)

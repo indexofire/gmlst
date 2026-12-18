@@ -43,6 +43,17 @@ def _call_rank(call: LocusCall) -> tuple[int, int, float, float, float]:
     # Do not penalize genuine multi-copy exact paralogs so single-hit fallback
     # aligners cannot displace them.
     single_hit_rank = 1 if (call.call_type == "exact" or not call.multiple_hits) else 0
+    if call.call_type == "partial":
+        # For partial hits, combined identity * coverage (confidence) must take
+        # precedence so a short 100%-id fragment cannot displace a near-full
+        # 99%-id partial hit.
+        return (
+            priority.get(call.call_type, 0),
+            single_hit_rank,
+            call.confidence,
+            coverage,
+            identity,
+        )
     return (
         priority.get(call.call_type, 0),
         single_hit_rank,

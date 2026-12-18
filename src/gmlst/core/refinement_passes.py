@@ -167,13 +167,21 @@ def refine_kma_fastq_mem_strict(
     ):
         confirm_max_loci = kma_fastq_mem_confirm_max_loci_fn()
         if confirm_max_loci > 0:
+            # Prioritize multi-hit and lowest-confidence closest calls (e.g.
+            # depth-penalized near-exact hits in KMA mem_mode) rather than
+            # lowest-identity divergent alleles, so strict confirmation spends
+            # its budget where exact alleles are most recoverable.
             confirm_loci = sorted(
                 (
                     locus
                     for locus, call in locus_calls.items()
                     if call.call_type == "closest"
                 ),
-                key=lambda locus: call_rank_fn(locus_calls[locus]),
+                key=lambda locus: (
+                    0 if locus_calls[locus].multiple_hits else 1,
+                    locus_calls[locus].confidence,
+                    locus,
+                ),
             )[:confirm_max_loci]
             if confirm_loci:
                 logger.info(

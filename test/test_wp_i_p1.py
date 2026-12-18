@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -580,6 +581,108 @@ def test_call_rank_prioritizes_id_cov_over_depth_confidence() -> None:
     # Merging lower-identity call with higher depth-confidence does NOT override.
     adapters_refinement.merge_fallback_calls_impl(base, {"a": lower_id_good_depth})
     assert base["a"].allele_id == "2"
+
+
+def test_call_rank_partial_prefers_combined_confidence_over_tiny_100pct_fragment() -> (
+    None
+):
+    short_high_id = LocusCall(
+        locus="a",
+        allele_id="1",
+        call_type="partial",
+        confidence=0.20,
+        best_match=AlleleMatch(
+            locus="a",
+            allele_id="1",
+            identity=100.0,
+            coverage=0.20,
+            score=20.0,
+        ),
+    )
+    long_partial = LocusCall(
+        locus="a",
+        allele_id="2",
+        call_type="partial",
+        confidence=0.891,
+        best_match=AlleleMatch(
+            locus="a",
+            allele_id="2",
+            identity=99.0,
+            coverage=0.90,
+            score=89.1,
+        ),
+    )
+    assert ranking._call_rank(long_partial) > ranking._call_rank(short_high_id)
+    base = {"a": long_partial}
+    adapters_refinement.merge_fallback_calls_impl(base, {"a": short_high_id})
+    assert base["a"].allele_id == "2"
+
+
+def test_kma_mem_strict_confirmation_prioritizes_low_confidence_over_low_identity(
+    tmp_path: Path,
+) -> None:
+    sample = SampleInput(sample_id="s1", path=tmp_path / "s1.fastq", input_type="fastq")
+    scheme = SimpleNamespace(
+        loci=["divergent", "depth_penalized"],
+        allele_files={
+            "divergent": tmp_path / "divergent.tfa",
+            "depth_penalized": tmp_path / "depth_penalized.tfa",
+        },
+    )
+    calls = {
+        "divergent": LocusCall(
+            locus="divergent",
+            allele_id="1",
+            call_type="closest",
+            confidence=0.95,
+            best_match=AlleleMatch(
+                locus="divergent",
+                allele_id="1",
+                identity=95.0,
+                coverage=1.0,
+                score=95.0,
+                depth=50.0,
+            ),
+        ),
+        "depth_penalized": LocusCall(
+            locus="depth_penalized",
+            allele_id="2",
+            call_type="closest",
+            confidence=0.66,
+            best_match=AlleleMatch(
+                locus="depth_penalized",
+                allele_id="2",
+                identity=99.8,
+                coverage=1.0,
+                score=99.8,
+                depth=20.0,
+            ),
+        ),
+    }
+    captured: list[list[str]] = []
+
+    def _capture_confirm(**kwargs: Any) -> None:
+        captured.append(list(kwargs["candidate_loci"]))
+
+    refinement_passes.refine_kma_fastq_mem_strict(
+        locus_calls=calls,
+        scheme_type="cgmlst",
+        backend="kma",
+        sample=sample,
+        sample_source=sample.path,
+        scheme=scheme,
+        kma_fastq_mem_mode=True,
+        threads=2,
+        count_same_copy=False,
+        min_identity=95.0,
+        min_coverage=0.95,
+        effective_min_depth=10.0,
+        kma_fastq_mem_confirm_max_loci_fn=lambda: 1,
+        call_rank_fn=ranking._call_rank,
+        confirm_loci_with_tuned_aligner_fn=_capture_confirm,
+        logger=_TEST_LOGGER,
+    )
+    assert captured == [["depth_penalized"]]
 
 
 # ---------------------------------------------------------------------------
