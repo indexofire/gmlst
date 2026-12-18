@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from gmlst.commands.scheme_common import (
 from gmlst.database.cache import DatabaseCache
 from gmlst.database.providers import AVAILABLE_PROVIDERS
 from gmlst.schema_versions import SCHEME_OP_V1
+
+logger = logging.getLogger(__name__)
 
 
 @click.command("update", context_settings=HELP_SETTINGS, no_args_is_help=True)
@@ -101,6 +104,16 @@ def cmd_update(
             refresh_all_catalogs(cache, token=token)
 
         provider, match_info = resolve_scheme_or_exit(cache, scheme, include_local=True)
+        if provider == "local":
+            err_console.print(
+                f"[red]Error:[/red] Scheme '{scheme}' is a local custom scheme "
+                "and cannot be updated from a remote provider."
+            )
+            err_console.print(
+                f"Use [bold]gmlst scheme update-custom {scheme} "
+                "--data-dir <dir>[/bold] to add novel alleles or profiles."
+            )
+            sys.exit(1)
         scheme_type = match_info.compute_type or match_info.scheme_type or "mlst"
 
         status_console.print(
@@ -143,6 +156,7 @@ def cmd_update(
             err_console.print(f"Run [bold]gmlst scheme download {scheme}[/bold] first.")
             sys.exit(1)
         except Exception as exc:
+            logger.debug("Scheme update failed for '%s'", scheme, exc_info=True)
             err_console.print(f"[red]Error:[/red] {exc}")
             err_console.print(
                 "[dim]Hint: check network connectivity to the provider, "
@@ -150,15 +164,33 @@ def cmd_update(
             )
             sys.exit(1)
     elif update_all_schemes:
-        cached_schemes = cache.list_cached()
-        if not cached_schemes:
-            status_console.print("[yellow]No cached schemes found.[/yellow]")
+        all_cached = cache.list_cached()
+        local_schemes = [
+            item for item in all_cached if str(item.get("provider", "")) == "local"
+        ]
+        cached_schemes = [
+            item for item in all_cached if str(item.get("provider", "")) != "local"
+        ]
+        if local_schemes:
+            local_names = ", ".join(str(item["scheme"]) for item in local_schemes)
             status_console.print(
-                "Run [bold]gmlst scheme download <scheme_name>[/bold] to download."
+                f"[dim]Skipping {len(local_schemes)} local custom scheme(s): "
+                f"{local_names} (use 'gmlst scheme update-custom' instead).[/dim]"
             )
+        if not cached_schemes:
+            if local_schemes:
+                status_console.print(
+                    "[yellow]No remote cached schemes to update.[/yellow]"
+                )
+            else:
+                status_console.print("[yellow]No cached schemes found.[/yellow]")
+                status_console.print(
+                    "Run [bold]gmlst scheme download <scheme_name>[/bold] to download."
+                )
             if output_format == "json":
                 emit_versioned_json(
                     {
+                        "total": 0,
                         "updated": 0,
                         "unchanged": 0,
                         "failed": 0,
@@ -227,6 +259,12 @@ def cmd_update(
                         max_connections=connections,
                     )
                 except Exception as exc:
+                    logger.debug(
+                        "Failed updating scheme '%s' (%s)",
+                        scheme_name,
+                        provider,
+                        exc_info=True,
+                    )
                     failed_count += 1
                     results.append(
                         {
@@ -306,6 +344,11 @@ def cmd_update(
                         f"  [green]{prov}:[/green] {len(schemes)} schemes"
                     )
                 except Exception as exc:
+                    logger.debug(
+                        "Failed refreshing catalog for provider '%s'",
+                        prov,
+                        exc_info=True,
+                    )
                     failed_providers += 1
                     provider_results.append(
                         {"provider": prov, "status": "failed", "error": str(exc)}

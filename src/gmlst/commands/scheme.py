@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import json
+import logging
 import re
 import shutil
 import sys
@@ -60,6 +62,8 @@ from gmlst.utils import setup_logging
 
 # Scheme type filters shared by `scheme list` and `scheme search`.
 SCHEME_TYPE_CHOICES = ["mlst", "cgmlst", "wgmlst", "rmlst", "other", "all"]
+
+logger = logging.getLogger(__name__)
 
 
 @click.group(
@@ -151,23 +155,18 @@ def cmd_list(
         all_schemes = [
             s for s in all_schemes if cache.is_downloaded(s.scheme_name, s.provider)
         ]
-        if not all_schemes:
-            status_console.print("[yellow]No downloaded schemes found.[/yellow]")
-            status_console.print(
-                "Run [bold]gmlst scheme download <scheme_name>[/bold] to download."
-            )
-            return
+        downloaded = {(s.provider, s.scheme_name) for s in all_schemes}
+    else:
+        downloaded = {
+            (s.provider, s.scheme_name)
+            for s in all_schemes
+            if cache.is_downloaded(s.scheme_name, s.provider)
+        }
 
     # Sort schemes by name (natural sort: _1, _2, _10 instead of _1, _10, _2)
-    downloaded = {
-        s.scheme_name
-        for s in all_schemes
-        if cache.is_downloaded(s.scheme_name, s.provider)
-    }
-
     all_schemes.sort(
         key=lambda s: (
-            s.scheme_name not in downloaded,
+            (s.provider, s.scheme_name) not in downloaded,
             _natural_sort_key(s.scheme_name),
         )
     )
@@ -188,7 +187,7 @@ def cmd_list(
             "provider": s.provider,
             "display_name": s.display_name,
             "extra": s.extra,
-            "downloaded": s.scheme_name in downloaded,
+            "downloaded": (s.provider, s.scheme_name) in downloaded,
         }
         for s in all_schemes
     ]
@@ -204,7 +203,13 @@ def cmd_list(
         return
 
     if not all_schemes:
-        status_console.print("[yellow]No schemes found.[/yellow]")
+        if available:
+            status_console.print("[yellow]No downloaded schemes found.[/yellow]")
+            status_console.print(
+                "Run [bold]gmlst scheme download <scheme_name>[/bold] to download."
+            )
+        else:
+            status_console.print("[yellow]No schemes found.[/yellow]")
         return
 
     title = f"Available Schemes ({len(all_schemes)} total)"
@@ -382,8 +387,10 @@ def _gather_locus_stats(
                         "avg_len": round(sum(lengths) / len(lengths)),
                     }
                 )
-    except (FileNotFoundError, OSError):
-        pass
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning(
+            "Could not gather locus stats for '%s' (%s): %s", scheme, provider, exc
+        )
     return stats
 
 
@@ -451,10 +458,16 @@ def cmd_show(
 
     _, scheme_info = resolve_scheme_or_exit(cache, scheme, include_local=True)
 
-    is_downloaded = cache.is_downloaded(scheme, scheme_info.provider)
-    scheme_dir = (
-        str(cache.scheme_dir(scheme, scheme_info.provider)) if is_downloaded else None
-    )
+    try:
+        is_downloaded = cache.is_downloaded(scheme, scheme_info.provider)
+        scheme_dir = (
+            str(cache.scheme_dir(scheme, scheme_info.provider))
+            if is_downloaded
+            else None
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
     scheme_meta = cache.get_scheme_metadata(scheme, scheme_info.provider)
     n_profiles: int | None = None
     if is_downloaded:
@@ -462,9 +475,14 @@ def cmd_show(
             loaded = cache.load_scheme(scheme, scheme_info.provider)
             if loaded.profile_file is not None and loaded.profile_file.exists():
                 n_profiles = count_profile_rows(loaded.profile_file)
-        except FileNotFoundError:
-            # scheme not downloaded yet — n_profiles stays None
-            pass
+        except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+            # Missing allele files or corrupt metadata — keep n_profiles as None.
+            logger.warning(
+                "Could not load cached scheme '%s' (%s): %s",
+                scheme,
+                scheme_info.provider,
+                exc,
+            )
     payload = {
         "scheme_name": scheme_info.scheme_name,
         "organism": scheme_info.organism,
@@ -601,7 +619,7 @@ def cmd_download(
         if output_format == "json":
             meta = cache.get_scheme_metadata(scheme, detected_provider) or {}
             loci_meta = meta.get("loci")
-            loci_count = (
+            n_loci = (
                 len(loci_meta)
                 if isinstance(loci_meta, list)
                 else int(match_info.n_loci or 0)
@@ -610,9 +628,10 @@ def cmd_download(
                 {
                     "scheme": scheme,
                     "provider": detected_provider,
-                    "loci_count": loci_count,
-                    "cached": True,
+                    "scheme_type": detected_type,
                     "path": str(dest),
+                    "n_loci": n_loci,
+                    "cached": True,
                 },
                 None,
                 SCHEME_OP_V1,
@@ -651,6 +670,7 @@ def cmd_download(
                 SCHEME_OP_V1,
             )
     except Exception as exc:
+        logger.debug("Scheme download failed for '%s'", scheme, exc_info=True)
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
 
@@ -827,23 +847,27 @@ def cmd_export(
         raise click.UsageError("Scheme name is required.")
     cache = DatabaseCache(cache_dir)
 
-    provider = next(
-        (
-            prov
-            for prov in [*AVAILABLE_PROVIDERS, "local"]
-            if cache.is_downloaded(scheme, prov)
-        ),
-        None,
-    )
-    scheme_obj = None
-    if provider is not None:
-        try:
-            scheme_obj = cache.load_scheme(scheme, provider=provider)
-        except (OSError, ValueError, KeyError):
-            scheme_obj = None
+    try:
+        provider = next(
+            (
+                prov
+                for prov in [*AVAILABLE_PROVIDERS, "local"]
+                if cache.is_downloaded(scheme, prov)
+            ),
+            None,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(1)
 
-    if not scheme_obj:
+    if provider is None:
         err_console.print(f"[red]Error:[/red] Scheme '{scheme}' not found.")
+        sys.exit(1)
+
+    try:
+        scheme_obj = cache.load_scheme(scheme, provider=provider)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        err_console.print(f"[red]Error:[/red] Failed to load scheme '{scheme}': {exc}")
         sys.exit(1)
 
     if not scheme_obj.profile_file or not scheme_obj.profile_file.exists():
@@ -852,32 +876,38 @@ def cmd_export(
 
     console.print(f"Exporting [cyan]{scheme}[/cyan] to {format} format...")
 
-    if format.lower() == "original":
-        shutil.copy(scheme_obj.profile_file, output)
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if format.lower() == "original":
+            shutil.copy(scheme_obj.profile_file, output)
+        elif format.lower() == "grapetree":
+            # GrapeTree format: TSV with header starting with #
+            # First column is strain ID, ST column is optional
+            with scheme_obj.profile_file.open(encoding="utf-8") as f_in:
+                reader = csv.DictReader(f_in, delimiter="\t", restval="")
 
-    elif format.lower() == "grapetree":
-        # GrapeTree format: TSV with header starting with #
-        # First column is strain ID, ST column is optional
-        with open(scheme_obj.profile_file) as f_in:
-            reader = csv.DictReader(f_in, delimiter="\t")
+                with output.open("w", encoding="utf-8") as f_out:
+                    # Write header with # prefix (GrapeTree convention)
+                    header = ["Strain"] + scheme_obj.loci
+                    f_out.write("#" + "\t".join(header) + "\n")
 
-            with open(output, "w") as f_out:
-                # Write header with # prefix (GrapeTree convention)
-                header = ["Strain"] + scheme_obj.loci
-                f_out.write("#" + "\t".join(header) + "\n")
+                    # Write data rows
+                    for row in reader:
+                        st = (row.get("ST") or "").strip() or "-"
+                        # Use ST as strain ID prefix
+                        strain_id = f"ST{st}" if st != "-" else "Unknown"
 
-                # Write data rows
-                for row in reader:
-                    st = row.get("ST", "-")
-                    # Use ST as strain ID prefix
-                    strain_id = f"ST{st}" if st != "-" else "Unknown"
+                        parts = [strain_id]
+                        for locus in scheme_obj.loci:
+                            allele = (row.get(locus) or "").strip() or "-"
+                            parts.append(allele)
 
-                    parts = [strain_id]
-                    for locus in scheme_obj.loci:
-                        allele = row.get(locus, "-")
-                        parts.append(allele)
-
-                    f_out.write("\t".join(parts) + "\n")
+                        f_out.write("\t".join(parts) + "\n")
+    except OSError as exc:
+        err_console.print(
+            f"[red]Error:[/red] Failed to export '{scheme}' to '{output}': {exc}"
+        )
+        sys.exit(1)
 
     console.print(f"[green]Exported to:[/green] {output}")
     console.print(f"  Format: {format}")

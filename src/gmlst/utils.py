@@ -54,7 +54,7 @@ def setup_logging(
         gmlst_logger.addHandler(console_handler)
 
     if log_file:
-        file_handler = logging.FileHandler(log_file, mode="w")
+        file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(formatter)
         gmlst_logger.addHandler(file_handler)
@@ -83,7 +83,7 @@ def run_cmd(
     capture:
         If ``True``, capture stdout/stderr; otherwise inherit from parent.
     check:
-        If ``True``, raise :class:`subprocess.CalledProcessError` on failure.
+        If ``True``, raise :class:`RuntimeError` on non-zero exit status.
 
     Returns
     -------
@@ -96,13 +96,16 @@ def run_cmd(
         cwd=str(cwd) if cwd else None,
         capture_output=capture,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if check and result.returncode != 0:
+        stderr_text = (result.stderr or "").strip()
         raise RuntimeError(
             f"Command failed (exit {result.returncode}):\n"
             f"  cmd : {' '.join(str(c) for c in cmd)}\n"
-            f"  stderr: {result.stderr.strip()}"
+            f"  stderr: {stderr_text}"
         )
     return result
 
@@ -187,14 +190,19 @@ def get_temp_root() -> Path | None:
 
 
 @contextmanager
-def open_text(path: str | Path) -> Iterator[TextIO]:
+def open_text(
+    path: str | Path,
+    *,
+    encoding: str = "utf-8",
+    errors: str = "replace",
+) -> Iterator[TextIO]:
     """Open a text file for reading, transparently handling .gz compression."""
     path = Path(path)
     if path.suffix.lower() == ".gz":
-        with gzip.open(path, "rt") as fh:
+        with gzip.open(path, "rt", encoding=encoding, errors=errors) as fh:
             yield fh
     else:
-        with open(path) as fh:
+        with path.open("r", encoding=encoding, errors=errors) as fh:
             yield fh
 
 

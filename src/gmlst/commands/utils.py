@@ -35,6 +35,7 @@ from gmlst.commands.utils_extract import (
 )
 from gmlst.core import run_typing as run_typing
 from gmlst.database.cache import DatabaseCache as DatabaseCache
+from gmlst.genbank_io import ensure_fasta_samples
 from gmlst.readers.fasta import FastaReader
 from gmlst.readers.sample import prepare_sample_inputs
 
@@ -73,7 +74,7 @@ def cmd_check(backend: str) -> None:
     "--input",
     "input_path",
     "-i",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     required=True,
     help="Typing result file (.json/.tsv) or sample genome FASTA.",
 )
@@ -88,6 +89,7 @@ def cmd_check(backend: str) -> None:
     "-b",
     default="blastn",
     show_default=True,
+    type=click.Choice(AVAILABLE_BACKENDS, case_sensitive=False),
     help="Backend used for allele extraction from sample FASTA.",
 )
 @click.option(
@@ -163,16 +165,22 @@ def cmd_extract(
     "--input",
     "input_path",
     "-i",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     required=True,
     help="FASTA file containing extracted allele records.",
 )
 @click.option(
-    "--output", "-o", type=click.Path(path_type=Path), help="Output FASTA path."
+    "--output",
+    "-o",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Output FASTA path.",
 )
 def cmd_concat(input_path: Path, output: Path | None) -> None:
     """Concatenate multi-record FASTA into one sequence record."""
-    records = list(FastaReader(input_path).records())
+    try:
+        records = list(FastaReader(input_path).records())
+    except (OSError, ValueError) as exc:
+        raise click.UsageError(f"Invalid FASTA input '{input_path}': {exc}") from exc
     if not records:
         raise click.UsageError(f"No FASTA records found in '{input_path}'")
 
@@ -192,9 +200,15 @@ def cmd_concat(input_path: Path, output: Path | None) -> None:
     help="Benchmark multiple alignment backends on sample inputs.",
 )
 @click.argument(
-    "samples", nargs=-1, type=click.Path(exists=True, path_type=Path), required=True
+    "samples",
+    nargs=-1,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
 )
 @click.option("--scheme", "-s", required=True, help="MLST scheme name.")
+@click.option(
+    "--provider", "-p", default=None, help="Provider (auto-detected if omitted)."
+)
 @click.option(
     "--backends",
     "-b",
@@ -233,7 +247,7 @@ def cmd_concat(input_path: Path, output: Path | None) -> None:
 )
 @click.option(
     "--gate-details-output",
-    type=click.Path(path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     help="Write cgMLST gate mismatch details to file.",
 )
 @click.option(
@@ -246,7 +260,7 @@ def cmd_concat(input_path: Path, output: Path | None) -> None:
 @click.option(
     "--output",
     "-o",
-    type=click.Path(path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     help="Write benchmark output to file.",
 )
 @cache_dir_option
@@ -254,6 +268,7 @@ def cmd_concat(input_path: Path, output: Path | None) -> None:
 def cmd_benchmark(
     samples: tuple[Path, ...],
     scheme: str,
+    provider: str | None,
     backends: str,
     repeat: int,
     output_format: str,
@@ -267,6 +282,8 @@ def cmd_benchmark(
 ) -> None:
     """Benchmark multiple alignment backends on sample inputs."""
     backend_list = [b.strip().lower() for b in backends.split(",") if b.strip()]
+    if not backend_list:
+        raise click.UsageError("At least one backend must be specified.")
     unknown_backends = sorted(set(backend_list) - set(AVAILABLE_BACKENDS))
     if unknown_backends:
         raise click.UsageError(
@@ -278,13 +295,16 @@ def cmd_benchmark(
         if len(backend_list) != 1:
             raise click.UsageError("--cgmlst-gate requires exactly one backend")
         try:
-            gate_result = run_cgmlst_gate(
-                scheme_name=scheme,
-                sample_paths=prepare_sample_inputs(list(samples)),
-                backend=backend_list[0],
-                cache_root=cache_dir,
-                force_reindex=force_reindex,
-            )
+            with ensure_fasta_samples(list(samples)) as fasta_samples:
+                prepared_samples = prepare_sample_inputs(list(fasta_samples))
+                gate_result = run_cgmlst_gate(
+                    scheme_name=scheme,
+                    sample_paths=prepared_samples,
+                    backend=backend_list[0],
+                    provider=provider,
+                    cache_root=cache_dir,
+                    force_reindex=force_reindex,
+                )
         except Exception as exc:
             err_console.print(f"[red]Error:[/red] {exc}")
             sys.exit(1)
@@ -341,16 +361,18 @@ def cmd_benchmark(
             )
         return
 
-    prepared_samples = prepare_sample_inputs(list(samples))
     try:
-        result = run_benchmark(
-            scheme_name=scheme,
-            sample_paths=prepared_samples,
-            backends=backend_list,
-            repeat=repeat,
-            cache_root=cache_dir,
-            force_reindex=force_reindex,
-        )
+        with ensure_fasta_samples(list(samples)) as fasta_samples:
+            prepared_samples = prepare_sample_inputs(list(fasta_samples))
+            result = run_benchmark(
+                scheme_name=scheme,
+                sample_paths=prepared_samples,
+                backends=backend_list,
+                provider=provider,
+                repeat=repeat,
+                cache_root=cache_dir,
+                force_reindex=force_reindex,
+            )
     except Exception as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)

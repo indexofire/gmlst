@@ -6,6 +6,7 @@ import json
 import logging
 import resource
 import statistics
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 import click
 
 from gmlst.commands.common import render_delimited_rows
+from gmlst.commands.scheme_common import resolve_effective_scheme_type
 from gmlst.database.cache import DatabaseCache
 from gmlst.readers.sample import SampleInput
 from gmlst.schema_versions import BENCHMARK_V1
@@ -89,7 +91,14 @@ def run_benchmark(
     """
     cache = DatabaseCache(cache_root)
     resolved_provider = provider or cache.detect_provider(scheme_name) or "pubmlst"
-    cache.ensure_scheme(scheme_name, provider=resolved_provider)
+    resolved_scheme_type = resolve_effective_scheme_type(
+        cache, scheme_name, resolved_provider
+    )
+    cache.ensure_scheme(
+        scheme_name,
+        provider=resolved_provider,
+        scheme_type=resolved_scheme_type,
+    )
     result = BenchmarkResult(scheme=scheme_name, samples=sample_paths)
 
     repeats = max(1, repeat)
@@ -100,8 +109,10 @@ def run_benchmark(
             n_samples=len(sample_paths),
             n_repeats=repeats,
         )
+        recorded_counts = False
         for run_index in range(repeats):
             t_wall_start = time.perf_counter()
+            run_succeeded = True
             try:
                 from gmlst.core import run_typing
 
@@ -110,6 +121,7 @@ def run_benchmark(
                     scheme_name=scheme_name,
                     backend=backend_name,
                     provider=resolved_provider,
+                    scheme_type=resolved_scheme_type,
                     cache_root=cache_root,
                     force_reindex=force_reindex,
                 )
@@ -123,30 +135,45 @@ def run_benchmark(
                 )
                 metrics.n_failed_runs += 1
                 backend_results = []
+                run_succeeded = False
             elapsed = time.perf_counter() - t_wall_start
             metrics.repeat_wall_times.append(elapsed)
             metrics.total_wall_time += elapsed
 
-            if metrics.n_exact_sts + metrics.n_novel_sts + metrics.n_failed:
+            if not run_succeeded or recorded_counts:
                 continue
 
             for st_result in backend_results:
-                if st_result.st is not None and not st_result.is_novel:
+                is_novel = bool(getattr(st_result, "is_novel", False))
+                is_complete = bool(getattr(st_result, "is_complete", False))
+                has_conflict = bool(
+                    getattr(st_result, "has_conflicting_multicopy", False)
+                )
+                locus_calls = getattr(st_result, "locus_calls", None)
+                has_loci = locus_calls is None or bool(locus_calls)
+                if st_result.st is not None and not is_novel and not has_conflict:
                     metrics.n_exact_sts += 1
-                elif st_result.st is not None:
+                elif (
+                    has_loci
+                    and is_complete
+                    and not has_conflict
+                    and (st_result.st is None or is_novel)
+                ):
                     metrics.n_novel_sts += 1
                 else:
                     metrics.n_failed += 1
 
             if len(backend_results) < len(sample_paths):
                 metrics.n_failed += len(sample_paths) - len(backend_results)
+            recorded_counts = True
 
-        if metrics.n_exact_sts + metrics.n_novel_sts + metrics.n_failed == 0:
+        if not recorded_counts:
             metrics.n_failed = len(sample_paths)
 
         try:
             ru = resource.getrusage(resource.RUSAGE_SELF)
-            metrics.peak_memory_mb = ru.ru_maxrss / 1024
+            divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+            metrics.peak_memory_mb = ru.ru_maxrss / divisor
         except AttributeError:
             # resource.getrusage not available on Windows
             pass
@@ -255,11 +282,24 @@ def to_json(result: BenchmarkResult) -> str:
     return json.dumps({"schema_version": BENCHMARK_V1, "data": payload}, indent=2)
 
 
+def _index_results_by_sample_id(results: list[Any], *, label: str) -> dict[str, Any]:
+    indexed: dict[str, Any] = {}
+    for result in results:
+        sample_id = str(result.sample_id)
+        if sample_id in indexed:
+            raise ValueError(
+                f"Duplicate sample_id '{sample_id}' in cgmlst-gate {label} results"
+            )
+        indexed[sample_id] = result
+    return indexed
+
+
 def run_cgmlst_gate(
     *,
     scheme_name: str,
     sample_paths: list[Path | SampleInput],
     backend: str,
+    provider: str | None = None,
     cache_root: Path | None = None,
     force_reindex: bool = False,
 ) -> dict[str, Any]:
@@ -272,10 +312,18 @@ def run_cgmlst_gate(
     """
     from gmlst.core import run_typing
 
+    cache = DatabaseCache(cache_root)
+    resolved_provider = (
+        provider
+        or cache.detect_provider(scheme_name, prefer_type="cgmlst")
+        or "pubmlst"
+    )
+
     on_results = run_typing(
         sample_paths=sample_paths,
         scheme_name=scheme_name,
         backend=backend,
+        provider=resolved_provider,
         scheme_type="cgmlst",
         cache_root=cache_root,
         force_reindex=force_reindex,
@@ -285,13 +333,14 @@ def run_cgmlst_gate(
         sample_paths=sample_paths,
         scheme_name=scheme_name,
         backend=backend,
+        provider=resolved_provider,
         scheme_type="cgmlst",
         cache_root=cache_root,
         force_reindex=force_reindex,
         prefilter_enabled=False,
     )
-    by_sample_on = {result.sample_id: result for result in on_results}
-    by_sample_off = {result.sample_id: result for result in off_results}
+    by_sample_on = _index_results_by_sample_id(on_results, label="prefilter-on")
+    by_sample_off = _index_results_by_sample_id(off_results, label="prefilter-off")
     sample_ids = sorted(set(by_sample_on) | set(by_sample_off))
 
     mismatches: list[str] = []
@@ -333,20 +382,53 @@ def run_cgmlst_gate(
     }
 
 
+def _locus_call_signature(
+    call: Any,
+) -> tuple[str, str | None, bool, tuple[str, ...]]:
+    if call is None:
+        return ("", None, False, ())
+    allele_id = str(getattr(call, "allele_id", "") or "")
+    raw_call_type = getattr(call, "call_type", None)
+    call_type = str(raw_call_type) if raw_call_type is not None else None
+    multiple_hits = bool(getattr(call, "multiple_hits", False))
+    raw_allele_ids = getattr(call, "allele_ids", None) or ()
+    allele_ids = tuple(sorted(str(item) for item in raw_allele_ids))
+    return (allele_id, call_type, multiple_hits, allele_ids)
+
+
+def _format_locus_call(
+    signature: tuple[str, str | None, bool, tuple[str, ...]],
+    *,
+    include_allele_ids: bool = False,
+) -> str:
+    allele_id, call_type, multiple_hits, allele_ids = signature
+    base = ",".join(allele_ids) if multiple_hits and allele_ids else allele_id
+    qualifiers: list[str] = []
+    if call_type is not None:
+        qualifiers.append(call_type)
+    if multiple_hits:
+        qualifiers.append("multiple_hits")
+    if include_allele_ids and allele_ids and not multiple_hits:
+        qualifiers.append(f"allele_ids={','.join(allele_ids)}")
+    if qualifiers:
+        suffix = f"({', '.join(qualifiers)})"
+        return f"{base} {suffix}" if base else suffix
+    return base
+
+
 def _diff_loci(result_on: Any, result_off: Any) -> list[dict[str, str]]:
-    by_locus_on = {
-        locus: str(getattr(call, "allele_id", "") or "")
-        for locus, call in result_on.locus_calls.items()
-    }
-    by_locus_off = {
-        locus: str(getattr(call, "allele_id", "") or "")
-        for locus, call in result_off.locus_calls.items()
-    }
+    on_calls = result_on.locus_calls
+    off_calls = result_off.locus_calls
     diffs: list[dict[str, str]] = []
-    for locus in sorted(set(by_locus_on) | set(by_locus_off)):
-        on_value = by_locus_on.get(locus, "")
-        off_value = by_locus_off.get(locus, "")
-        if on_value != off_value:
+    for locus in sorted(set(on_calls) | set(off_calls)):
+        sig_on = _locus_call_signature(on_calls.get(locus))
+        sig_off = _locus_call_signature(off_calls.get(locus))
+        if sig_on != sig_off:
+            on_value = _format_locus_call(sig_on)
+            off_value = _format_locus_call(sig_off)
+            if on_value == off_value:
+                on_value = _format_locus_call(sig_on, include_allele_ids=True)
+                off_value = _format_locus_call(sig_off, include_allele_ids=True)
             diffs.append({"locus": locus, "on": on_value, "off": off_value})
     return diffs
 

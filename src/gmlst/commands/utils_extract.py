@@ -11,9 +11,12 @@ from pathlib import Path
 import click
 
 from gmlst.commands.common import emit_output_text, err_console
+from gmlst.commands.scheme_common import resolve_effective_scheme_type
 from gmlst.database.cache import DatabaseCache
+from gmlst.genbank_io import ensure_fasta_samples
 from gmlst.novel import NovelAlleleWriter, NovelProfileWriter
 from gmlst.novel.service import is_novel_st_candidate, resolve_novel_profile_allele
+from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
 
@@ -44,20 +47,29 @@ def _extract_alleles_from_sample(
     cache_dir: Path | None,
 ) -> None:
     cache = DatabaseCache(cache_dir)
-    if provider is None:
-        provider = "pubmlst"
 
     try:
-        scheme_obj = cache.ensure_scheme(scheme_name, provider=provider)
+        resolved_provider = provider or cache.detect_provider(scheme_name) or "pubmlst"
+        scheme_type = resolve_effective_scheme_type(
+            cache, scheme_name, resolved_provider
+        )
+        scheme_obj = cache.ensure_scheme(
+            scheme_name,
+            provider=resolved_provider,
+            scheme_type=scheme_type,
+        )
         from gmlst.core import run_typing
 
-        results = run_typing(
-            sample_paths=[sample_path],
-            scheme_name=scheme_name,
-            backend=backend,
-            provider=provider,
-            cache_root=cache_dir,
-        )
+        with ensure_fasta_samples([sample_path]) as fasta_paths:
+            typing_paths: list[Path | SampleInput] = list(fasta_paths)
+            results = run_typing(
+                sample_paths=typing_paths,
+                scheme_name=scheme_name,
+                backend=backend,
+                provider=resolved_provider,
+                scheme_type=scheme_type,
+                cache_root=cache_dir,
+            )
     except Exception as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
@@ -156,11 +168,15 @@ def _extract_novel_from_json(
     data_dir: Path,
 ) -> None:
     try:
-        payload = json.loads(input_path.read_text())
+        payload = json.loads(input_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise click.UsageError(
             f"Invalid JSON in input file {input_path}: {exc.msg} "
             f"(line {exc.lineno}, column {exc.colno})"
+        ) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise click.UsageError(
+            f"Could not read input file {input_path}: {exc}"
         ) from exc
     if isinstance(payload, dict) and isinstance(payload.get("data"), list):
         # gmlst-typing-v1 envelope emitted by `typing --format json`.
@@ -226,8 +242,8 @@ def _extract_novel_from_json(
 
 
 def _extract_novel_profile_from_tsv(*, input_path: Path, data_dir: Path) -> None:
-    with input_path.open() as f:
-        reader = csv.DictReader(f, delimiter="\t")
+    with input_path.open(encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t", restval="")
         if not reader.fieldnames:
             raise click.UsageError("TSV has no header")
         fields = list(reader.fieldnames)
@@ -257,14 +273,16 @@ def _extract_novel_profile_from_tsv(*, input_path: Path, data_dir: Path) -> None
 
         writer = NovelProfileWriter(data_dir, loci)
         for row in reader:
-            sample = str(row.get(sample_field, ""))
+            sample = (row.get(sample_field) or "").strip()
+            if not sample:
+                continue
             allele_calls: dict[str, str] = {}
             for locus in loci:
-                value = str(row.get(locus, "")).strip()
+                value = (row.get(locus) or "").strip()
                 allele_calls[locus] = _normalize_rendered_allele(value)
             # Novel ST candidates: no resolved ST and every locus value
             # screened to a valid allele id (no ~/?/,/- markers left).
-            st_value = str(row.get("ST", "")).strip()
+            st_value = (row.get("ST") or "").strip()
             has_unresolved = any(value == "-" for value in allele_calls.values())
             if st_value.isdigit() or has_unresolved:
                 continue
@@ -284,8 +302,8 @@ def _extract_novel_from_tsv_with_retyping(
     novel_profile: bool,
 ) -> None:
     sample_ids: list[str] = []
-    with input_path.open() as f:
-        reader = csv.DictReader(f, delimiter="\t")
+    with input_path.open(encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t", restval="")
         if not reader.fieldnames:
             raise click.UsageError("TSV must contain a header")
         sample_field = (
@@ -296,7 +314,7 @@ def _extract_novel_from_tsv_with_retyping(
         if sample_field is None:
             raise click.UsageError("TSV must contain a 'sample' or 'FILE' column")
         for row in reader:
-            sample = str(row.get(sample_field, "")).strip()
+            sample = (row.get(sample_field) or "").strip()
             if sample:
                 sample_ids.append(sample)
 
@@ -304,13 +322,16 @@ def _extract_novel_from_tsv_with_retyping(
         return
 
     sample_paths = _resolve_sample_paths(sample_ids, samples_dir)
-    chosen_provider = provider or "pubmlst"
     cache = DatabaseCache(cache_dir)
     try:
-        scheme_obj = cache.ensure_scheme(scheme_name, provider=chosen_provider)
+        chosen_provider = provider or cache.detect_provider(scheme_name) or "pubmlst"
+        scheme_type = resolve_effective_scheme_type(cache, scheme_name, chosen_provider)
+        scheme_obj = cache.ensure_scheme(
+            scheme_name,
+            provider=chosen_provider,
+            scheme_type=scheme_type,
+        )
         from gmlst.core import run_typing
-        from gmlst.genbank_io import ensure_fasta_samples
-        from gmlst.readers.sample import SampleInput
 
         with ensure_fasta_samples(sample_paths) as fasta_paths:
             typing_paths: list[Path | SampleInput] = list(fasta_paths)
@@ -319,6 +340,7 @@ def _extract_novel_from_tsv_with_retyping(
                 scheme_name=scheme_name,
                 backend=backend,
                 provider=chosen_provider,
+                scheme_type=scheme_type,
                 cache_root=cache_dir,
             )
     except Exception as exc:

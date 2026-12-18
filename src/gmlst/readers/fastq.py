@@ -20,7 +20,13 @@ class FastqRecord:
     @property
     def read_id(self) -> str:
         """Read identifier without the leading ``@``."""
-        return self.header.split()[0].lstrip("@")
+        parts = self.header.split()
+        if not parts:
+            raise ValueError("FASTQ record has an empty header")
+        identifier = parts[0].removeprefix("@")
+        if not identifier:
+            raise ValueError("FASTQ record has an empty read identifier")
+        return identifier
 
     @property
     def length(self) -> int:
@@ -38,17 +44,62 @@ class FastqReader:
         self.path = path
 
     def records(self) -> Generator[FastqRecord, None, None]:
-        """Yield :class:`FastqRecord` objects one at a time."""
+        """Yield :class:`FastqRecord` objects one at a time.
+
+        Skips blank lines between records and raises ``ValueError`` if any
+        record is truncated or malformed.
+        """
         with open_text(self.path) as fh:
+            record_num = 0
             while True:
-                header = fh.readline().rstrip()
-                if not header:
+                raw_header = fh.readline()
+                if raw_header == "":
                     break
-                sequence = fh.readline().rstrip().upper()
-                fh.readline()  # '+' separator line
-                quality = fh.readline().rstrip()
+                header = raw_header.rstrip("\r\n")
+                if not header.strip():
+                    continue
+
+                record_num += 1
+                if not header.startswith("@"):
+                    raise ValueError(
+                        f"Malformed FASTQ record #{record_num} in '{self.path}': "
+                        f"expected header starting with '@', got {header!r}"
+                    )
+                if not header[1:].strip():
+                    raise ValueError(
+                        f"Malformed FASTQ record #{record_num} in '{self.path}': "
+                        "empty read header after '@'"
+                    )
+
+                raw_seq = fh.readline()
+                raw_sep = fh.readline()
+                raw_qual = fh.readline()
+                if raw_seq == "" or raw_sep == "" or raw_qual == "":
+                    raise ValueError(
+                        f"Truncated FASTQ record #{record_num} ({header!r}) "
+                        f"in '{self.path}'"
+                    )
+
+                sequence = raw_seq.rstrip("\r\n").upper()
+                separator = raw_sep.rstrip("\r\n")
+                quality = raw_qual.rstrip("\r\n")
+
+                if not separator.startswith("+"):
+                    raise ValueError(
+                        f"Malformed FASTQ record #{record_num} ({header!r}) "
+                        f"in '{self.path}': expected '+' separator, got {separator!r}"
+                    )
                 if not sequence:
-                    break
+                    raise ValueError(
+                        f"Malformed FASTQ record #{record_num} ({header!r}) "
+                        f"in '{self.path}': empty sequence"
+                    )
+                if len(quality) != len(sequence):
+                    raise ValueError(
+                        f"Malformed FASTQ record #{record_num} ({header!r}) "
+                        f"in '{self.path}': sequence length ({len(sequence)}) "
+                        f"does not match quality length ({len(quality)})"
+                    )
                 yield FastqRecord(header, sequence, quality)
 
     def estimate_coverage(self, genome_size: int) -> float:

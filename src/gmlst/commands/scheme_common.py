@@ -121,7 +121,8 @@ def _find_catalog_scheme_matches(
         for item in scheme_dicts:
             if item.get("scheme_name") == scheme_name:
                 normalized = dict(item)
-                normalized.setdefault("provider", prov)
+                if not normalized.get("provider"):
+                    normalized["provider"] = prov
                 matches.append((prov, SchemeInfo.from_dict(normalized)))
                 break
     return matches
@@ -173,12 +174,21 @@ def _load_schemes(
     scheme_type: str,
 ) -> list[SchemeInfo]:
     """Load schemes from cache, filtered by provider, type, and blocked list."""
-    providers_to_check = AVAILABLE_PROVIDERS if provider == "all" else [provider]
+    normalized_provider = provider.lower()
+    providers_to_check = (
+        _catalog_providers(include_local=True)
+        if normalized_provider == "all"
+        else [normalized_provider]
+    )
     all_schemes: list[SchemeInfo] = []
     for prov in providers_to_check:
         scheme_dicts = cache.load_catalog(prov)
         if scheme_dicts:
-            all_schemes.extend(SchemeInfo.from_dict(d) for d in scheme_dicts)
+            for item in scheme_dicts:
+                normalized = dict(item)
+                if not normalized.get("provider"):
+                    normalized["provider"] = prov
+                all_schemes.append(SchemeInfo.from_dict(normalized))
 
     if scheme_type != "all":
         target_type = scheme_type.lower()
@@ -248,6 +258,28 @@ def resolve_scheme_or_exit(
     return provider, match_info
 
 
+def resolve_effective_scheme_type(
+    cache: DatabaseCache,
+    scheme_name: str,
+    provider: str,
+) -> str:
+    """Resolve scheme typing mode from catalogs or cached metadata (default: 'mlst')."""
+    matches = _find_catalog_scheme_matches(
+        cache, scheme_name, include_local=True, ignore_catalog_errors=True
+    )
+    for prov, info in matches:
+        if prov != provider:
+            continue
+        value = (info.compute_type or info.scheme_type or "").strip().lower()
+        if value in {"mlst", "cgmlst", "wgmlst"}:
+            return value
+    meta = cache.get_scheme_metadata(scheme_name, provider)
+    meta_type = str(meta.get("scheme_type", "")).strip().lower()
+    if meta_type in {"mlst", "cgmlst", "wgmlst"}:
+        return meta_type
+    return "mlst"
+
+
 def refresh_all_catalogs(
     cache: DatabaseCache,
     token: str | None = None,
@@ -256,7 +288,8 @@ def refresh_all_catalogs(
     for prov in _catalog_providers():
         try:
             cache.update_catalog(prov, scheme_type="all", token=token)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Failed to refresh catalog for provider '%s': %s", prov, exc)
             continue
 
 

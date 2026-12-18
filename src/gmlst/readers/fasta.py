@@ -19,7 +19,10 @@ class FastaRecord:
     @property
     def seq_id(self) -> str:
         """First whitespace-delimited token of the header."""
-        return self.header.split()[0]
+        parts = self.header.split()
+        if not parts:
+            raise ValueError("FASTA record has an empty header")
+        return parts[0]
 
     @property
     def length(self) -> int:
@@ -44,15 +47,21 @@ class FastaReader:
             return None
 
         with open_text(self.path) as fh:
-            for line in fh:
-                line = line.rstrip()
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.rstrip()
                 if not line:
                     continue
                 if line.startswith(">"):
+                    header_text = line[1:].strip()
+                    if not header_text:
+                        raise ValueError(
+                            f"Malformed FASTA file '{self.path}' (line {line_no}): "
+                            "empty record header"
+                        )
                     record = _emit()
                     if record is not None:
                         yield record
-                    current_header = line[1:]
+                    current_header = header_text
                     seq_parts = []
                 else:
                     seq_parts.append(line.upper())

@@ -9,10 +9,13 @@ gmlst-internal imports.
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -257,9 +260,73 @@ ENV_FILE_CANDIDATES = [
 
 def find_env_file() -> Path | None:
     for p in ENV_FILE_CANDIDATES:
-        if p.exists():
-            return p
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
     return None
+
+
+def _parse_export_line(line: str) -> tuple[str, str] | None:
+    """Parse one ``export NAME=VALUE`` line using POSIX shell word rules."""
+    stripped = line.lstrip()
+    if not stripped.startswith("export"):
+        return None
+    rest = stripped[len("export") :]
+    if not rest or not rest[0].isspace():
+        return None
+    assignment = rest.lstrip()
+    if "=" not in assignment:
+        return None
+    name, raw = assignment.split("=", 1)
+    if (
+        not name
+        or not (name[0].isalpha() or name[0] == "_")
+        or not all(ch.isalnum() or ch == "_" for ch in name)
+    ):
+        return None
+
+    raw_value = raw.rstrip("\r\n")
+    if not raw_value or raw_value[0].isspace():
+        return name, ""
+
+    lexer = shlex.shlex(raw_value, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        token = lexer.get_token()
+    except ValueError:
+        # Malformed quoting in a user-edited file; skip this line.
+        return None
+    if token is None:
+        return name, ""
+    return name, token
+
+
+def read_env_file_exports(env_file: Path | None = None) -> dict[str, str]:
+    """Parse all ``export NAME=VALUE`` lines from *env_file* once.
+
+    Returns an empty dict (logging a warning) when the file is absent,
+    unreadable, or not valid UTF-8 so CLI startup never crashes. Later
+    exports for the same variable win, matching shell semantics.
+    """
+    target = env_file if env_file is not None else find_env_file()
+    if target is None:
+        return {}
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Ignoring unreadable config file %s: %s", target, exc)
+        return {}
+
+    exports: dict[str, str] = {}
+    for line in text.splitlines():
+        parsed = _parse_export_line(line)
+        if parsed is not None:
+            key, value = parsed
+            exports[key] = value
+    return exports
 
 
 def env_file_export_value(name: str) -> str | None:
@@ -271,23 +338,7 @@ def env_file_export_value(name: str) -> str | None:
     closest available provenance heuristic. Later exports win, matching
     shell semantics.
     """
-    env_file = find_env_file()
-    if env_file is None:
-        return None
-    prefix = f"export {name}="
-    value: str | None = None
-    for line in env_file.read_text().splitlines():
-        stripped = line.strip()
-        if not stripped.startswith(prefix):
-            continue
-        raw = stripped[len(prefix) :]
-        try:
-            tokens = shlex.split(raw, comments=True)
-        except ValueError:
-            # Malformed quoting in a user-edited file; skip this line.
-            continue
-        value = " ".join(tokens)
-    return value
+    return read_env_file_exports().get(name)
 
 
 def load_env_file_into_environ() -> dict[str, str]:
@@ -300,13 +351,14 @@ def load_env_file_into_environ() -> dict[str, str]:
     Explicit environment variables always win. Returns the injected
     mapping.
     """
-    if find_env_file() is None:
+    exports = read_env_file_exports()
+    if not exports:
         return {}
     injected: dict[str, str] = {}
     for entry in CONFIG_REGISTRY:
         if os.environ.get(entry.name):
             continue
-        value = env_file_export_value(entry.name)
+        value = exports.get(entry.name)
         if value:
             os.environ[entry.name] = value
             injected[entry.name] = value
