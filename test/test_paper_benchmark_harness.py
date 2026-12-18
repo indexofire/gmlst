@@ -8,9 +8,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+pytest.importorskip(
+    "benchmarks.mlst_paper",
+    reason="local-only benchmarks/ directory is not tracked in git",
+)
 
 from benchmarks.mlst_paper.adapter_base import (  # noqa: E402  # repo root added for non-src benchmarks package
     normalize_st_value,
