@@ -5,9 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.5] - 2026-12-18
+
+### Added
+
+- **Clustered `xxh3_128` cgMLST/wgMLST typing engine.** Introduced a 3-tier
+  speed/accuracy ladder (`ultrafast`, `fast`, `balanced`) combining Stage-0
+  Pyrodigal CDS exact-hash resolution, Stage-1 byte-sliced representative
+  alignment, and selective Stage-2/3 rescue, backed by `ProcessPoolExecutor`
+  with `-j/--jobs` multi-sample parallelism.
+- **`minimap2` FASTQ backend & KMA memory/accuracy hardening.** Added native
+  `minimap2` FASTQ typing (SQLite exact-hash + pileup consensus), KMA host-RAM
+  pre-flight memory guard, and KMA `.fsa`/`.frag.gz` consensus post-processing.
+- **chewBBACA call-policy parity.** Matched chewBBACA CDS-gated novel allele
+  inference and unique `INF-<id>`/`<id>` numbering across multi-sample batches.
+- **`tgmlst` CLI/TSV unification & 5×–9× acceleration.** Unified scheme-free
+  CLI options and TSV output with `mlst`/`cgmlst`, added order-invariant
+  clustering and multi-copy reporting, and accelerated backend execution.
+- **Visual MST & frontend upgrades.** Aligned `grapetree_v2` with GrapeTree
+  3.0.0, optimized Edmonds MST and 60fps canvas layout, added
+  `--multicopy-as-missing`, redesigned matrix/heatmap/studio views, and added
+  complete `zh`/`en` i18n.
 
 ### Changed
+
+- **Unified on `gseek` alignment engine.** Removed the deprecated
+  legacy/shadow alignment engine switch and refactored oversized core,
+  aligner, calling, and visual modules into focused submodules.
+- **CLI `-j/--jobs` option.** Renamed `--max-workers` to `-j/--jobs` (keeping
+  a hidden backward-compatible alias).
 
 - **Duplicate `sample_id` detection.** Passing inputs that resolve to the same
   `sample_id` (including same-named files across different directories) now
