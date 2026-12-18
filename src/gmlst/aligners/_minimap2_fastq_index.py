@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -19,6 +20,12 @@ _REP_LOCK = threading.Lock()
 MAX_IN_MEMORY_ALLELES_BYTES = 64 * 1024 * 1024  # 64 MB -> use SQLite hash index
 _HASH_DIGEST_BYTES = 12
 _MAX_CACHED_LENGTHS_PER_LOCUS = 32
+_REP_META_FILENAME = ".fastq_reps.meta.json"
+
+
+def sqlite_readonly_uri(db_path: Path) -> str:
+    """Return a percent-encoded ``file:`` SQLite URI with ``mode=ro``."""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
 
 
 def _seq_hash(seq: str) -> bytes:
@@ -27,6 +34,147 @@ def _seq_hash(seq: str) -> bytes:
 
 def _iter_source_fastas(sources: list[Path]) -> list[Path]:
     return [p for p in sources if p.is_file()]
+
+
+def _resolve_sources(alleles_source: Path | list[Path]) -> list[Path]:
+    """Validate and normalize *alleles_source* into a non-empty list of files."""
+    if isinstance(alleles_source, Path):
+        if not alleles_source.is_file():
+            raise FileNotFoundError(f"Allele FASTA not found: {alleles_source}")
+        return [alleles_source]
+    sources = _iter_source_fastas(alleles_source)
+    if not sources:
+        raise FileNotFoundError("No existing allele FASTA files provided")
+    return sources
+
+
+def _compute_source_stamp(sources: list[Path]) -> dict[str, int | str]:
+    """Summarize source identity, count, total bytes, inodes, and newest mtime."""
+    entries: list[tuple[str, int]] = []
+    total_size = 0
+    latest_mtime_ns = 0
+    for src in sources:
+        st = src.stat()
+        total_size += st.st_size
+        if st.st_mtime_ns > latest_mtime_ns:
+            latest_mtime_ns = st.st_mtime_ns
+        entries.append((str(src.resolve()), st.st_ino))
+    entries.sort()
+    source_hash = hashlib.blake2b(
+        "\0".join(path for path, _ in entries).encode("utf-8"),
+        digest_size=_HASH_DIGEST_BYTES,
+    ).hexdigest()
+    inode_hash = hashlib.blake2b(
+        "\0".join(f"{path}:{ino}" for path, ino in entries).encode("utf-8"),
+        digest_size=_HASH_DIGEST_BYTES,
+    ).hexdigest()
+    return {
+        "source_hash": source_hash,
+        "inode_hash": inode_hash,
+        "count": len(sources),
+        "total_size": total_size,
+        "latest_mtime_ns": latest_mtime_ns,
+    }
+
+
+def _is_artifact_stale(
+    artifact: Path,
+    recorded: dict[str, int | str] | None,
+    current: dict[str, int | str],
+) -> bool:
+    """Return True when *artifact* is missing, empty, older, or source-mismatched."""
+    if not artifact.is_file():
+        return True
+    try:
+        art_stat = artifact.stat()
+    except OSError:
+        return True
+    if art_stat.st_size == 0:
+        return True
+    if art_stat.st_mtime_ns < int(current["latest_mtime_ns"]):
+        return True
+    if recorded is not None and recorded.get("source_hash") == current["source_hash"]:
+        return (
+            recorded.get("total_size") != current["total_size"]
+            or recorded.get("latest_mtime_ns") != current["latest_mtime_ns"]
+            or recorded.get("count") != current["count"]
+            or recorded.get("inode_hash") != current["inode_hash"]
+        )
+    return False
+
+
+def _read_rep_meta(out_dir: Path) -> dict[str, int | str] | None:
+    meta_path = out_dir / _REP_META_FILENAME
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        return {
+            "source_hash": str(raw["source_hash"]),
+            "inode_hash": str(raw["inode_hash"]),
+            "count": int(raw["count"]),
+            "total_size": int(raw["total_size"]),
+            "latest_mtime_ns": int(raw["latest_mtime_ns"]),
+        }
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _write_rep_meta(out_dir: Path, stamp: dict[str, int | str]) -> None:
+    meta_path = out_dir / _REP_META_FILENAME
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".fastq_reps_meta_", suffix=".json", dir=out_dir
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(stamp, fh, sort_keys=True)
+        os.replace(tmp_path, meta_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_sqlite_meta(db_path: Path) -> tuple[bool, dict[str, int | str] | None]:
+    """Check DB validity and read optional source metadata from ``meta`` table."""
+    if not db_path.is_file():
+        return False, None
+    try:
+        if db_path.stat().st_size == 0:
+            return False, None
+    except OSError:
+        return False, None
+    try:
+        conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
+    except (sqlite3.Error, OSError):
+        return False, None
+    try:
+        has_alleles = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alleles'"
+        ).fetchone()
+        if has_alleles is None:
+            return False, None
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        except sqlite3.OperationalError:
+            # Legacy database without a meta table: fall back to mtime comparison.
+            return True, None
+        try:
+            return True, {
+                "source_hash": str(rows["source_hash"]),
+                "inode_hash": str(rows["inode_hash"]),
+                "count": int(rows["count"]),
+                "total_size": int(rows["total_size"]),
+                "latest_mtime_ns": int(rows["latest_mtime_ns"]),
+            }
+        except (KeyError, ValueError, TypeError):
+            return True, None
+    except sqlite3.DatabaseError:
+        return False, None
+    finally:
+        conn.close()
 
 
 def load_rep_fasta_subset(
@@ -77,20 +225,15 @@ def ensure_fastq_rep_fasta(
     Returns ``(rep_fasta_path, rep_seqs_by_locus, rep_ids_by_locus)`` with one
     modal-length representative sequence for each locus present in *loci*.
     """
-    sources = (
-        [alleles_source]
-        if isinstance(alleles_source, Path)
-        else _iter_source_fastas(alleles_source)
-    )
+    sources = _resolve_sources(alleles_source)
     out_dir = index_dir if index_dir is not None else sources[0].parent
     out_dir.mkdir(parents=True, exist_ok=True)
     rep_fasta = out_dir / "fastq_reps.fasta"
-    latest_src_ns = max((p.stat().st_mtime_ns for p in sources), default=0)
+    current_stamp = _compute_source_stamp(sources)
 
     with _REP_LOCK:
-        needs_build = (
-            not rep_fasta.is_file() or rep_fasta.stat().st_mtime_ns < latest_src_ns
-        )
+        recorded_stamp = _read_rep_meta(out_dir)
+        needs_build = _is_artifact_stale(rep_fasta, recorded_stamp, current_stamp)
         if needs_build:
             len_counts: dict[str, Counter[int]] = {}
             first_by_len: dict[str, dict[int, tuple[str, str]]] = {}
@@ -147,6 +290,7 @@ def ensure_fastq_rep_fasta(
                         aid, seq = chosen[locus]
                         fh.write(f">{locus} {aid}\n{seq}\n")
                 os.replace(tmp_path, rep_fasta)
+                _write_rep_meta(out_dir, current_stamp)
             except BaseException:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -161,19 +305,16 @@ def ensure_fastq_exact_hash_db(
     index_dir: Path | None = None,
 ) -> Path:
     """Build or reuse ``fastq_exact_hashes.sqlite`` for low-RAM cgMLST lookup."""
-    sources = (
-        [alleles_source]
-        if isinstance(alleles_source, Path)
-        else _iter_source_fastas(alleles_source)
-    )
+    sources = _resolve_sources(alleles_source)
     out_dir = index_dir if index_dir is not None else sources[0].parent
     out_dir.mkdir(parents=True, exist_ok=True)
     db_path = out_dir / "fastq_exact_hashes.sqlite"
-    latest_src_ns = max((p.stat().st_mtime_ns for p in sources), default=0)
+    current_stamp = _compute_source_stamp(sources)
 
     with _REP_LOCK:
-        needs_build = (
-            not db_path.is_file() or db_path.stat().st_mtime_ns < latest_src_ns
+        db_valid, recorded_stamp = _read_sqlite_meta(db_path)
+        needs_build = not db_valid or _is_artifact_stale(
+            db_path, recorded_stamp, current_stamp
         )
         if needs_build:
             fd, tmp_name = tempfile.mkstemp(
@@ -214,6 +355,16 @@ def ensure_fastq_exact_hash_db(
                             "INSERT OR IGNORE INTO alleles VALUES (?, ?, ?)",
                             batch,
                         )
+                    conn.execute(
+                        "CREATE TABLE meta ("
+                        "key TEXT PRIMARY KEY, "
+                        "value TEXT NOT NULL"
+                        ") WITHOUT ROWID"
+                    )
+                    conn.executemany(
+                        "INSERT INTO meta VALUES (?, ?)",
+                        [(k, str(v)) for k, v in current_stamp.items()],
+                    )
                     conn.commit()
                 finally:
                     conn.close()
@@ -246,6 +397,13 @@ class SqliteLocusLookup(Mapping[str, str]):
             (self._locus, _seq_hash(key)),
         ).fetchone()
         return str(row[0]) if row is not None else default
+
+    def __bool__(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM alleles WHERE locus = ? LIMIT 1",
+            (self._locus,),
+        ).fetchone()
+        return row is not None
 
     def __iter__(self) -> Iterator[str]:
         return iter(())

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -29,7 +30,10 @@ from gmlst._gseek_adapters import (
     tool_resolver,
 )
 from gmlst._gseek_parsers import parse_kma_res_fast, split_cached
-from gmlst.aligners._kma_consensus import refine_kma_matches
+from gmlst.aligners._kma_consensus import (
+    _filter_low_ratio_secondary_hits,
+    refine_kma_matches,
+)
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.fasta_io import merge_fasta_files
 from gmlst.readers.sample import SampleInput
@@ -39,9 +43,29 @@ from gmlst.readers.sample import SampleInput
 _KMA_INDEX_RAM_MULTIPLIER = 5.5
 _KMA_MIN_GUARD_INPUT_BYTES = 512 * 1024 * 1024  # Only guard >= 512 MiB schemes
 _KMA_HOST_RAM_SAFETY_FRACTION = 0.80
+_KMA_DB_REQUIRED_FILES = (
+    "kma_db.name",
+    "kma_db.length.b",
+    "kma_db.seq.b",
+    "kma_db.comp.b",
+)
 
 # Re-exported for parser unit tests.
 _parse_kma_res = parse_kma_res_fast
+
+
+def _has_complete_kma_db(index_path: Path) -> bool:
+    """Return True when all four required KMA DB files exist and are non-empty."""
+    if not index_path.is_dir():
+        return False
+    for name in _KMA_DB_REQUIRED_FILES:
+        artifact = index_path / name
+        try:
+            if not artifact.is_file() or artifact.stat().st_size == 0:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _host_available_ram_bytes() -> int | None:
@@ -101,7 +125,7 @@ def _check_kma_index_memory_guard(allele_fastas: list[Path]) -> None:
 class KmaAligner:
     """MLST/cgMLST aligner using KMA via gseek (raw FASTQ reads and assemblies)."""
 
-    def __init__(self, threads: int = 1, **kwargs) -> None:
+    def __init__(self, threads: int = 1, **kwargs: Any) -> None:
         self.threads = threads
         self.fastq_mem_mode = bool(kwargs.get("fastq_mem_mode", False))
 
@@ -165,7 +189,10 @@ class KmaAligner:
         base_params: dict[str, Any] = (
             {"mem_mode": True} if input_type == "fastq" and self.fastq_mem_mode else {}
         )
-        has_prebuilt_db = (index_path / "kma_db.name").is_file()
+        alleles_fasta = (
+            (index_path / "alleles.fasta") if index_path.is_dir() else index_path
+        )
+        has_prebuilt_db = _has_complete_kma_db(index_path)
         started = time.perf_counter()
 
         if has_prebuilt_db:
@@ -173,7 +200,7 @@ class KmaAligner:
             query_kind = InputKind.FASTA if input_type == "fasta" else InputKind.FASTQ
             request = AlignRequest(
                 query=query_paths,
-                target=(index_path / "alleles.fasta",),
+                target=(alleles_fasta,),
                 query_kind=query_kind,
                 paired=isinstance(sample, tuple),
                 params={**base_params, "external_db": str(index_path / "kma_db")},
@@ -187,41 +214,89 @@ class KmaAligner:
                 matches = refine_kma_matches(
                     matches,
                     res_path=res_path,
-                    alleles_fasta=index_path / "alleles.fasta",
+                    alleles_fasta=alleles_fasta,
                     loci=loci,
                     input_type=input_type,
                 )
         else:
-            records = gseek.iter_align(
-                adapter=fast_kma_adapter(),
-                query=sample,
-                target=index_path / "alleles.fasta",
-                query_kind=input_type,
-                paired=isinstance(sample, tuple),
-                params=base_params,
-                index="auto",
-                resolver=tool_resolver(),
-                executor=shared_executor(),
-                prepare_refs=False,
-                threads=self.threads,
-            )
-            loci_set = set(loci)
-            matches = []
-            for record in records:
-                locus, allele_id = split_cached(record.target_id)
-                if locus not in loci_set:
-                    continue
-                matches.append(
-                    AlleleMatch(
-                        locus=locus,
-                        allele_id=allele_id,
-                        identity=record.identity or 0.0,
-                        coverage=record.target_coverage or 0.0,
-                        score=record.score or 0.0,
-                        depth=record.depth if input_type == "fastq" else None,
-                        alignment_length=record.target_length or 0,
-                    )
+            _check_kma_index_memory_guard([alleles_fasta])
+            tmp_root = os.getenv("GMLST_TMPDIR") or None
+            if tmp_root is not None:
+                Path(tmp_root).mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="gmlst-kma-fallback-", dir=tmp_root
+            ) as fallback_tmp:
+                records = gseek.iter_align(
+                    adapter=fast_kma_adapter(),
+                    query=sample,
+                    target=alleles_fasta,
+                    query_kind=input_type,
+                    paired=isinstance(sample, tuple),
+                    params=base_params,
+                    index="auto",
+                    work_dir=fallback_tmp,
+                    keep_work=True,
+                    resolver=tool_resolver(),
+                    executor=shared_executor(),
+                    prepare_refs=False,
+                    threads=self.threads,
                 )
+                loci_set = set(loci)
+                matches = []
+                for record in records:
+                    locus, allele_id = split_cached(record.target_id)
+                    if locus not in loci_set:
+                        continue
+                    t_id = record.identity if record.identity is not None else 0.0
+                    q_id_raw = (
+                        record.tags.get("query_identity") if record.tags else None
+                    )
+                    identity = t_id
+                    if q_id_raw is not None:
+                        try:
+                            identity = min(t_id, float(q_id_raw))
+                        except ValueError:
+                            identity = t_id
+                    t_cov = (
+                        record.target_coverage
+                        if record.target_coverage is not None
+                        else 0.0
+                    )
+                    coverage = (
+                        min(t_cov, record.query_coverage)
+                        if record.query_coverage is not None
+                        else t_cov
+                    )
+                    matches.append(
+                        AlleleMatch(
+                            locus=locus,
+                            allele_id=allele_id,
+                            identity=identity,
+                            coverage=coverage,
+                            score=record.score or 0.0,
+                            depth=record.depth if input_type == "fastq" else None,
+                            alignment_length=record.target_length or 0,
+                        )
+                    )
+                res_path = next(Path(fallback_tmp).rglob("*.res"), None)
+                if res_path is not None:
+                    matches = refine_kma_matches(
+                        matches,
+                        res_path=res_path,
+                        alleles_fasta=alleles_fasta,
+                        loci=loci,
+                        input_type=input_type,
+                    )
+                else:
+                    if input_type == "fastq":
+                        matches = _filter_low_ratio_secondary_hits(matches)
+                    matches = refine_kma_matches(
+                        matches,
+                        res_path=Path(fallback_tmp) / "out.res",
+                        alleles_fasta=alleles_fasta,
+                        loci=loci,
+                        input_type=input_type,
+                    )
 
         called = {match.locus for match in matches}
         return AlignmentResult(

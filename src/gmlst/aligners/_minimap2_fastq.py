@@ -20,6 +20,7 @@ from gmlst.aligners._minimap2_fastq_index import (
     ensure_fastq_exact_hash_db,
     ensure_fastq_rep_fasta,
     load_rep_fasta_subset,
+    sqlite_readonly_uri,
 )
 from gmlst.aligners._minimap2_fastq_pileup import (
     build_locus_matches,
@@ -73,21 +74,25 @@ def align_fastq_minimap2(
 
     alleles_fasta = index_path / "alleles.fasta"
     db_path = index_path / "fastq_exact_hashes.sqlite"
+    has_alleles_fasta = alleles_fasta.is_file()
     use_sqlite = db_path.is_file() or (
-        alleles_fasta.is_file()
-        and alleles_fasta.stat().st_size > MAX_IN_MEMORY_ALLELES_BYTES
+        has_alleles_fasta and alleles_fasta.stat().st_size > MAX_IN_MEMORY_ALLELES_BYTES
     )
 
     if use_sqlite:
         rep_fasta = index_path / "fastq_reps.fasta"
-        if rep_fasta.is_file():
-            rep_seqs, rep_ids = load_rep_fasta_subset(rep_fasta, loci)
-        else:
+        if has_alleles_fasta:
             rep_fasta, rep_seqs, rep_ids = ensure_fastq_rep_fasta(
                 alleles_fasta, loci, index_dir=index_path
             )
-        if not db_path.is_file():
             db_path = ensure_fastq_exact_hash_db(alleles_fasta, index_dir=index_path)
+        else:
+            if not rep_fasta.is_file():
+                raise FileNotFoundError(
+                    f"Prebuilt FASTQ index in '{index_path}' is missing "
+                    f"'{rep_fasta.name}' and source '{alleles_fasta.name}'"
+                )
+            rep_seqs, rep_ids = load_rep_fasta_subset(rep_fasta, loci)
 
         counts, ins_counts = stream_minimap2_pileup(
             sample=sample,
@@ -97,7 +102,7 @@ def align_fastq_minimap2(
             minimap2_bin=minimap2_bin,
             popen_fn=subprocess.Popen,
         )
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
         try:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA mmap_size = 67108864")

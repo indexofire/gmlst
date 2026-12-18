@@ -39,14 +39,6 @@ from gmlst.utils import require_tool, run_cmd
 
 logger = logging.getLogger(__name__)
 
-_COMPLEMENT = str.maketrans("ACGTUNacgtun", "TGCAANtgcaan")
-
-
-def _revcomp(seq: str) -> str:
-    """Reverse-complement a nucleotide string."""
-    return seq.translate(_COMPLEMENT)[::-1]
-
-
 _FASTA_PRESET = os.getenv("GMLST_MINIMAP2_FASTA_PRESET", "asm5")
 _FASTA_SPEED_PROFILES: dict[str, list[str]] = {
     "default": [],
@@ -72,7 +64,7 @@ _parse_paf = parse_minimap2_paf_fast
 class Minimap2Aligner:
     """MLST/cgMLST aligner using minimap2 (FASTA assemblies and FASTQ reads)."""
 
-    def __init__(self, threads: int = 1, **kwargs) -> None:
+    def __init__(self, threads: int = 1, **kwargs: Any) -> None:
         self.threads = threads
         raw_fasta_emit_cigar = kwargs.get(
             "fasta_emit_cigar",
@@ -203,7 +195,7 @@ class Minimap2Aligner:
         if isinstance(sample, tuple):
             raise ValueError("Minimap2Aligner does not support paired FASTA input")
 
-        alleles = index_path / "alleles.fasta"
+        alleles = index_path if index_path.is_file() else index_path / "alleles.fasta"
         started = time.perf_counter()
         request = AlignRequest(
             query=(alleles,),

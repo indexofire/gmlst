@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import gseek
 
@@ -14,20 +15,48 @@ from gmlst._gseek_adapters import (
     shared_executor,
     tool_resolver,
 )
-from gmlst._gseek_parsers import split_cached
-from gmlst.aligners.base import AlignmentResult, AlleleMatch
-from gmlst.fasta_io import merge_fasta_files
+from gmlst._gseek_parsers import _revcomp, split_cached
+from gmlst.aligners.base import (
+    AlignmentResult,
+    AlleleMatch,
+    build_alignment_result,
+    cap_fragments,
+    select_best_matches,
+)
+from gmlst.fasta_io import iter_fasta_records, merge_fasta_files
+from gmlst.readers.sample import SampleInput
 from gmlst.utils import require_tool
 
 logger = logging.getLogger(__name__)
 
 _NUCMER_PARAMS = {"maxmatch": True, "min_cluster": 20, "min_match": 20}
+_FASTA_PATH_SUFFIXES = frozenset({".fasta", ".fa", ".fna", ".tfa", ".gz"})
+
+
+def _extract_sample_id(sample: Path) -> str:
+    """Derive sample ID without truncating multi-dot names."""
+    try:
+        return SampleInput.from_path(sample).sample_id
+    except ValueError:
+        p = sample
+        if p.suffix.lower() in {".gz", ".bz2", ".xz"}:
+            p = p.with_suffix("")
+        return p.stem if p.suffix else p.name
+
+
+def _resolve_alleles_fasta(index_path: Path) -> Path:
+    """Resolve an allele FASTA path from a directory, file, or prefix path."""
+    if index_path.is_dir():
+        return index_path / "alleles.fasta"
+    if index_path.is_file() or index_path.suffix.lower() in _FASTA_PATH_SUFFIXES:
+        return index_path
+    return index_path.parent / "alleles.fasta"
 
 
 class NucmerAligner:
     """MLST/cgMLST aligner using MUMmer4 ``nucmer`` via gseek."""
 
-    def __init__(self, threads: int = 1, **kwargs) -> None:
+    def __init__(self, threads: int = 1, **kwargs: Any) -> None:
         self.threads = threads
 
     @property
@@ -46,9 +75,7 @@ class NucmerAligner:
         """Merge allele FASTAs into one file and return the merged FASTA path."""
         index_dir.mkdir(parents=True, exist_ok=True)
         merged = index_dir / "alleles.fasta"
-        if not merged.exists():
-            merge_fasta_files(allele_fastas, merged)
-        return merged
+        return merge_fasta_files(allele_fastas, merged)
 
     def align(
         self,
@@ -65,10 +92,22 @@ class NucmerAligner:
                 "NucmerAligner does not support FASTQ input. Use kma backend."
             )
 
+        sample_id = _extract_sample_id(sample)
+        if not loci:
+            return build_alignment_result(
+                sample_id=sample_id,
+                backend=self.name,
+                matches=[],
+                fragments=[],
+                loci=[],
+                runtime_seconds=0.0,
+            )
+
+        alleles_fasta = _resolve_alleles_fasta(index_path)
         started = time.perf_counter()
         records = gseek.iter_align(
             backend="mummer",
-            query=index_path,
+            query=alleles_fasta,
             target=sample,
             params=_NUCMER_PARAMS,
             index="none",
@@ -80,35 +119,70 @@ class NucmerAligner:
         )
 
         loci_set = set(loci)
-        best: dict[tuple[str, str], AlleleMatch] = {}
+        frags: list[AlleleMatch] = []
         for record in records:
             locus, allele_id = split_cached(record.query_id)
             if locus not in loci_set:
                 continue
             coverage = record.query_coverage or 0.0
             identity = record.identity or 0.0
-            key = (locus, allele_id)
-            existing = best.get(key)
-            if (
-                existing is None
-                or identity > existing.identity
-                or (identity == existing.identity and coverage > existing.coverage)
-            ):
-                best[key] = AlleleMatch(
+            tstart = record.target_start
+            tend = record.target_end
+            if tstart is not None and tend is not None and tstart > tend:
+                tstart, tend = tend, tstart
+            qstart = record.query_start
+            qend = record.query_end
+            if qstart is not None and qend is not None and qstart > qend:
+                qstart, qend = qend, qstart
+            strand = (
+                record.strand.value
+                if hasattr(record.strand, "value")
+                else str(record.strand)
+            )
+            frags.append(
+                AlleleMatch(
                     locus=locus,
                     allele_id=allele_id,
                     identity=identity,
                     coverage=coverage,
+                    strand=strand,
                     alignment_length=record.aligned_length or 0,
-                    score=identity * coverage / 100.0,
+                    score=identity * coverage,
+                    query_contig=record.target_id,
+                    query_contig_length=record.target_length,
+                    query_start=tstart,
+                    query_end=tend,
+                    allele_length=record.query_length,
+                    allele_start=qstart,
+                    allele_end=qend,
                 )
+            )
 
-        matches = list(best.values())
-        called = {match.locus for match in matches}
-        return AlignmentResult(
-            sample_id=sample.stem.split(".")[0],
-            matches=matches,
-            failed_loci=[locus for locus in loci if locus not in called],
+        matches = select_best_matches(frags)
+        raw_capped = cap_fragments(frags)
+        if raw_capped and sample.is_file():
+            contigs = dict(iter_fasta_records(sample))
+            capped: list[AlleleMatch] = []
+            for frag in raw_capped:
+                contig_seq = contigs.get(frag.query_contig or "")
+                block: str | None = None
+                if (
+                    contig_seq
+                    and frag.query_start is not None
+                    and frag.query_end is not None
+                ):
+                    block = contig_seq[frag.query_start : frag.query_end]
+                    if frag.strand == "-":
+                        block = _revcomp(block)
+                capped.append(dataclasses.replace(frag, sequence=block))
+        else:
+            capped = raw_capped
+
+        return build_alignment_result(
+            sample_id=sample_id,
             backend=self.name,
+            matches=matches,
+            fragments=capped,
+            loci=loci,
             runtime_seconds=time.perf_counter() - started,
         )

@@ -14,6 +14,14 @@ from gmlst.aligners.kma import KmaAligner
 from gmlst.readers.sample import SampleInput
 
 
+def _write_dummy_kma_db(index_dir: Path, name_text: str) -> None:
+    """Create the four non-empty KMA DB artifacts required for prebuilt-DB detection."""
+    (index_dir / "kma_db.name").write_text(name_text, encoding="utf-8")
+    (index_dir / "kma_db.length.b").write_bytes(b"\x01")
+    (index_dir / "kma_db.seq.b").write_bytes(b"\x01")
+    (index_dir / "kma_db.comp.b").write_bytes(b"\x01")
+
+
 def _patch_kma_align(
     monkeypatch: pytest.MonkeyPatch,
     fake_run: Callable[..., object],
@@ -68,7 +76,7 @@ def test_kma_align_parses_res(monkeypatch, tmp_path: Path) -> None:
     sample.write_text("@r1\nATGC\n+\n####\n")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("abc_1\n")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     called_cmd: list[str] = []
 
@@ -108,7 +116,7 @@ def test_kma_align_fasta_ignores_depth_threshold_field(
     sample.write_text(">s\nATGCATGC\n")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("abc_1\n")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     called_cmd: list[str] = []
 
@@ -140,7 +148,7 @@ def test_kma_align_fastq_mem_mode_adds_flag(monkeypatch, tmp_path: Path) -> None
     sample.write_text("@r1\nATGC\n+\n####\n")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("abc_1\n")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     called_cmd: list[str] = []
 
@@ -171,7 +179,7 @@ def test_kma_align_fastq_pair_preserves_normalized_sample_id(
     r2.write_text("@r2\nATGC\n+\n####\n")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("abc_1\n")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -197,7 +205,7 @@ def test_kma_parse_res_guards_against_insertion_over_100_coverage(
     sample.write_text("@r1\nATGC\n+\n####\n")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("dapE_1\n")
+    _write_dummy_kma_db(index_dir, "dapE_1\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -235,7 +243,7 @@ def test_kma_refine_remaps_fsa_exact_allele_and_rescues_boundary(
     (index_dir / "alleles.fasta").write_text(
         f">glpF_1\n{glpf_1}\n>glpF_57\n{glpf_57}\n>arcC_10\n{arcc_10}\n"
     )
-    (index_dir / "kma_db.name").write_text("glpF_1\n")
+    _write_dummy_kma_db(index_dir, "glpF_1\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -281,7 +289,7 @@ def test_kma_refine_resolves_lowercase_unconfirmed_bases_via_frag(
     (index_dir / "alleles.fasta").write_text(
         f">arcC_3\n{arcc_3}\n>arcC_1124\n{arcc_1124}\n"
     )
-    (index_dir / "kma_db.name").write_text("arcC_3\n")
+    _write_dummy_kma_db(index_dir, "arcC_3\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -322,7 +330,7 @@ def test_kma_refine_filters_ghost_secondary_hit_but_keeps_true_mixture(
     (index_dir / "alleles.fasta").write_text(
         f">abc_1\n{abc_1}\n>abc_2\n{abc_2}\n>def_1\n{def_1}\n>def_2\n{def_2}\n"
     )
-    (index_dir / "kma_db.name").write_text("abc_1\n")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -362,7 +370,7 @@ def test_kma_refine_rescues_high_depth_hit_despite_low_depth_exact_hit(
     (index_dir / "alleles.fasta").write_text(
         f">aroC_5\n{aroc_5}\n>aroC_617\n{aroc_617}\n"
     )
-    (index_dir / "kma_db.name").write_text("aroC_5\n")
+    _write_dummy_kma_db(index_dir, "aroC_5\n")
 
     def _fake_run(cmd, **kwargs):
         out_prefix = Path(cmd[cmd.index("-o") + 1])
@@ -643,7 +651,7 @@ def test_kma_align_empty_loci_short_circuits(
     sample.write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
     index_dir = tmp_path / "idx"
     index_dir.mkdir()
-    (index_dir / "kma_db.name").write_text("abc_1\n", encoding="utf-8")
+    _write_dummy_kma_db(index_dir, "abc_1\n")
 
     def _fail_plan(*_a: object, **_k: object) -> object:
         raise AssertionError("KMA should not run when loci is empty")

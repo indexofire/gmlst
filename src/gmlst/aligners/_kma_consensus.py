@@ -118,8 +118,15 @@ def load_allele_lookup(
 def load_allele_lookup_for_loci(
     alleles_fasta: Path,
     needed_loci: set[str],
+    *,
+    max_bytes: int | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    """Load allele maps for *needed_loci*, reusing full cache or streaming subset."""
+    """Load allele maps for *needed_loci*, reusing full cache or streaming subset.
+
+    When *max_bytes* is set and the streamed *needed_loci* subset exceeds
+    *max_bytes* of sequence data, aborts early and returns ``({}, {})`` so
+    massive schemes never exhaust RAM.
+    """
     if not needed_loci:
         return {}, {}
     resolved = alleles_fasta.resolve()
@@ -132,16 +139,23 @@ def load_allele_lookup_for_loci(
             _ALLELE_LOOKUP_CACHE.move_to_end(key)
             return cached
 
-    if st.st_size <= _SUBSET_LOAD_MIN_BYTES:
+    if st.st_size <= _SUBSET_LOAD_MIN_BYTES and (
+        max_bytes is None or st.st_size <= max_bytes
+    ):
         return load_allele_lookup(resolved)
 
     # Stream only the requested loci to avoid pinning a full cgMLST dict in RAM.
     seq_to_id: dict[str, dict[str, str]] = {}
     id_to_seq: dict[str, dict[str, str]] = {}
+    loaded_bytes = 0
     for header, seq in iter_fasta_records(resolved):
         locus, allele_id = split_allele_id(header)
         if not allele_id or locus not in needed_loci:
             continue
+        if max_bytes is not None:
+            loaded_bytes += len(seq) + len(allele_id)
+            if loaded_bytes > max_bytes:
+                return {}, {}
         seq_to_id.setdefault(locus, {}).setdefault(seq, allele_id)
         id_to_seq.setdefault(locus, {})[allele_id] = seq
     return seq_to_id, id_to_seq
@@ -221,32 +235,6 @@ def _merge_duplicate_matches(matches: list[AlleleMatch]) -> list[AlleleMatch]:
     return list(merged.values())
 
 
-def _collect_frag_reads_for_loci(
-    frag_path: Path, target_loci: set[str]
-) -> dict[str, list[str]]:
-    """Stream KMA ``.frag.gz`` and keep read sequences for *target_loci* only."""
-    reads_by_locus: dict[str, list[str]] = {locus: [] for locus in target_loci}
-    if not target_loci or not frag_path.is_file():
-        return reads_by_locus
-    tpl_cache: dict[bytes, str | None] = {}
-    with gzip.open(frag_path, "rb") as handle:
-        for raw_line in handle:
-            cols = raw_line.split(b"\t", 6)
-            if len(cols) < 6:
-                continue
-            tpl_b = cols[5].strip()
-            locus = tpl_cache.get(tpl_b)
-            if locus is None and tpl_b not in tpl_cache:
-                parsed, _ = split_allele_id(tpl_b.decode("utf-8", errors="replace"))
-                locus = parsed if parsed in target_loci else None
-                tpl_cache[tpl_b] = locus
-            if locus is not None:
-                reads_by_locus[locus].append(
-                    cols[0].decode("ascii", errors="replace").upper()
-                )
-    return reads_by_locus
-
-
 @dataclasses.dataclass(slots=True, frozen=True)
 class _CompiledUnconfirmedPattern:
     """Precomputed uppercase runs and lowercase positions of a ``.fsa`` consensus."""
@@ -316,23 +304,6 @@ def _match_compiled_pattern(
             unconfirmed.extend(offset + pos for pos in compiled.lower_positions)
         unconfirmed.extend(range(offset + fsa_len, ref_len))
         return offset, unconfirmed
-
-
-def _match_unconfirmed_pattern(
-    raw_fsa: str, ref_seq: str
-) -> tuple[int, list[int]] | None:
-    """Match *raw_fsa* (uppercase=confirmed, lowercase=wildcard) against *ref_seq*.
-
-    Returns ``(offset, unconfirmed_ref_positions)`` if every uppercase base of
-    *raw_fsa* matches *ref_seq* at some boundary-clipped offset, else ``None``.
-    """
-    delta = len(ref_seq) - len(raw_fsa)
-    if delta < 0 or delta > _MAX_BOUNDARY_TRUNCATION_BP:
-        return None
-    compiled = _compile_unconfirmed_pattern(raw_fsa)
-    if compiled is None:
-        return None
-    return _match_compiled_pattern(compiled, ref_seq)
 
 
 def _kmer_windows_for_positions(ref_len: int, positions: list[int]) -> list[int]:
@@ -584,8 +555,6 @@ def refine_kma_matches(
         return matches
     if alleles_fasta is None or not alleles_fasta.is_file():
         return matches
-    if alleles_fasta.stat().st_size > _MAX_IN_MEMORY_ALLELES_BYTES:
-        return _filter_low_ratio_secondary_hits(matches)
 
     needed_headers = {
         f"{match.locus}{sep}{match.allele_id}"
@@ -612,7 +581,13 @@ def refine_kma_matches(
     if not needed_loci:
         return _filter_low_ratio_secondary_hits(_merge_duplicate_matches(matches))
 
-    seq_to_id, id_to_seq = load_allele_lookup_for_loci(alleles_fasta, needed_loci)
+    seq_to_id, id_to_seq = load_allele_lookup_for_loci(
+        alleles_fasta,
+        needed_loci,
+        max_bytes=_MAX_IN_MEMORY_ALLELES_BYTES,
+    )
+    if not seq_to_id:
+        return _filter_low_ratio_secondary_hits(_merge_duplicate_matches(matches))
     remapped: list[AlleleMatch] = []
     for match in matches:
         if match.locus in needed_loci:

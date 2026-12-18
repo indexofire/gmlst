@@ -19,7 +19,10 @@ from gmlst.aligners.base import (
 )
 from gmlst.fasta_io import iter_fasta_records
 
-_COMPLEMENT = str.maketrans("ACGTUNacgtun", "TGCAANtgcaan")
+_COMPLEMENT = str.maketrans(
+    "ACGTURYKMSWBDHVNacgturykmswbdhvn",
+    "TGCAAYRMKSWVHDBNtgcaayrmkswvhdbn",
+)
 _ALLELE_ID_CACHE: dict[str, tuple[str, str]] = {}
 _ALLELE_ID_CACHE_MAX = 250_000
 
@@ -115,11 +118,11 @@ def parse_minimap2_paf_fast(
                 identity = max(0.0, min(100.0, (1.0 - dv) * 100.0))
             else:
                 identity = (nmatch / blen * 100.0) if blen > 0 else 0.0
-            coverage = ((qend - qstart) / qlen) if qlen > 0 else 0.0
             if tstart > tend:
                 tstart, tend = tend, tstart
             if qstart > qend:
                 qstart, qend = qend, qstart
+            coverage = ((qend - qstart) / qlen) if qlen > 0 else 0.0
 
             frag = AlleleMatch(
                 locus=locus,
@@ -289,6 +292,11 @@ def parse_kma_res_fast(
     qid_idx: int | None = 6
     qcov_idx: int | None = 7
     dep_idx = 8
+    min_cols = (
+        max(t_idx, sc_idx, len_idx, id_idx, cov_idx, dep_idx) + 1
+        if keep_depth
+        else max(t_idx, sc_idx, len_idx, id_idx, cov_idx) + 1
+    )
     header_seen = False
 
     with res_path.open(encoding="utf-8", errors="replace") as handle:
@@ -307,13 +315,22 @@ def parse_kma_res_fast(
                 qid_idx = col_map.get("Query_Identity")
                 qcov_idx = col_map.get("Query_Coverage")
                 dep_idx = col_map.get("Depth", 8)
+                min_cols = (
+                    max(t_idx, sc_idx, len_idx, id_idx, cov_idx, dep_idx) + 1
+                    if keep_depth
+                    else max(t_idx, sc_idx, len_idx, id_idx, cov_idx) + 1
+                )
                 header_seen = True
                 continue
             if not header_seen:
                 continue
 
             cols = line.split("\t")
+            if len(cols) < min_cols:
+                continue
             template = cols[t_idx].strip()
+            if not template:
+                continue
             pair = id_cache.get(template)
             if pair is None:
                 pair = split_cached(template)
@@ -321,27 +338,40 @@ def parse_kma_res_fast(
             if locus not in loci_set:
                 continue
 
-            t_id = float(cols[id_idx])
-            t_cov = float(cols[cov_idx])
-            identity = (
-                min(t_id, float(cols[qid_idx]))
-                if qid_idx is not None and qid_idx < len(cols)
-                else t_id
-            )
-            coverage = (
-                min(t_cov, float(cols[qcov_idx])) / 100.0
-                if qcov_idx is not None and qcov_idx < len(cols)
-                else t_cov / 100.0
-            )
+            try:
+                t_id = float(cols[id_idx])
+                t_cov = float(cols[cov_idx])
+                score = float(cols[sc_idx])
+                alignment_length = int(float(cols[len_idx]))
+                depth = float(cols[dep_idx]) if keep_depth else None
+                if (
+                    qid_idx is not None
+                    and qid_idx < len(cols)
+                    and cols[qid_idx].strip()
+                ):
+                    identity = min(t_id, float(cols[qid_idx]))
+                else:
+                    identity = t_id
+                if (
+                    qcov_idx is not None
+                    and qcov_idx < len(cols)
+                    and cols[qcov_idx].strip()
+                ):
+                    coverage = min(t_cov, float(cols[qcov_idx])) / 100.0
+                else:
+                    coverage = t_cov / 100.0
+            except ValueError:
+                continue
+
             matches.append(
                 AlleleMatch(
                     locus=locus,
                     allele_id=allele_id,
                     identity=identity,
                     coverage=coverage,
-                    score=float(cols[sc_idx]),
-                    depth=float(cols[dep_idx]) if keep_depth else None,
-                    alignment_length=int(float(cols[len_idx])),
+                    score=score,
+                    depth=depth,
+                    alignment_length=alignment_length,
                 )
             )
     return matches

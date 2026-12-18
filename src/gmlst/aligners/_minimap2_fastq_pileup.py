@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import numpy as np
 
@@ -43,7 +46,49 @@ _OP_EQ = 61  # '='
 _OP_X = 88  # 'X'
 _OP_I = 73  # 'I'
 _OP_D = 68  # 'D'
+_OP_N = 78  # 'N'
 _OP_S = 83  # 'S'
+_QUERY_CONSUMING_OPS = frozenset((_OP_M, _OP_EQ, _OP_X, _OP_I, _OP_S))
+_STDERR_TAIL_BYTES = 65_536
+_PROC_TERM_TIMEOUT_S = 5.0
+
+
+def _read_stderr_tail(
+    stderr_file: IO[bytes], max_bytes: int = _STDERR_TAIL_BYTES
+) -> bytes:
+    """Read at most the trailing *max_bytes* bytes from *stderr_file*."""
+    stderr_file.seek(0, os.SEEK_END)
+    size = stderr_file.tell()
+    stderr_file.seek(max(0, size - max_bytes))
+    return stderr_file.read()
+
+
+def _terminate_process(proc: Any) -> None:
+    """Terminate and reap a child process cleanly without hanging."""
+    poll_fn = getattr(proc, "poll", None)
+    is_running = True if not callable(poll_fn) else poll_fn() is None
+    if is_running:
+        terminate_fn = getattr(proc, "terminate", None)
+        if callable(terminate_fn):
+            with suppress(OSError):
+                # Process may have exited between poll() and terminate().
+                terminate_fn()
+    wait_fn = getattr(proc, "wait", None)
+    if callable(wait_fn):
+        try:
+            wait_fn(timeout=_PROC_TERM_TIMEOUT_S)
+        except TypeError:
+            # Minimal test doubles implement wait() without a timeout parameter.
+            wait_fn()
+        except subprocess.TimeoutExpired:
+            kill_fn = getattr(proc, "kill", None)
+            if callable(kill_fn):
+                with suppress(OSError):
+                    # Process may have exited just before SIGKILL.
+                    kill_fn()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                # Best-effort reap after SIGKILL.
+                wait_fn(timeout=_PROC_TERM_TIMEOUT_S)
 
 
 def find_closest_allele(
@@ -308,6 +353,10 @@ def _accumulate_span(
         return
     rp0 = rstart + lo
     qp0 = qstart + lo
+    if qp0 < 0 or qp0 + n > len(seq_bytes):
+        return
+    if has_qual and qp0 + n > len(qual_bytes):
+        has_qual = False
     bases = np.frombuffer(seq_bytes, dtype=np.uint8, count=n, offset=qp0)
     bi = _BASE_LUT[bases]
     if has_qual:
@@ -428,17 +477,21 @@ def stream_minimap2_pileup(
         n = hi - lo
         if n <= 0:
             return
+        qp0 = qstart + lo
+        qp1 = qp0 + n
+        if qp0 < 0 or qp1 > len(seq_bytes):
+            return
+        if has_qual and qp1 > len(qual_bytes):
+            has_qual = False
         if not has_qual:
             _accumulate_span(
                 loc_cnt, rstart, seq_bytes, qual_bytes, qstart, length, False
             )
             return
-        qp0 = qstart + lo
-        if qp0 == 0 and n == len(seq_bytes):
+        if qp0 == 0 and n == len(seq_bytes) and n == len(qual_bytes):
             b_seq[bid].append(seq_bytes)
             b_qual[bid].append(qual_bytes)
         else:
-            qp1 = qp0 + n
             b_seq[bid].append(seq_bytes[qp0:qp1])
             b_qual[bid].append(qual_bytes[qp0:qp1])
         b_starts[bid].append(rel_pos + rstart + lo)
@@ -494,115 +547,92 @@ def stream_minimap2_pileup(
     else:
         cmd.append(str(sample))
 
-    proc = popen_fn(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=1 << 20,
-    )
-    assert proc.stdout is not None
+    tmp_root = os.getenv("GMLST_TMPDIR") or None
+    if tmp_root is not None and not Path(tmp_root).is_dir():
+        tmp_root = None
+
     cigar_findall = _CIGAR_BYTES_RE.findall
-    cigar_cache: dict[bytes, tuple[tuple[int, int], ...]] = {}
+    cigar_cache: dict[bytes, tuple[tuple[tuple[int, int], ...], int]] = {}
     info_get = locus_info.get
-    try:
-        for raw_line in proc.stdout:
-            line = raw_line.encode("utf-8") if isinstance(raw_line, str) else raw_line
-            if not line or line[0] == 64:  # '@'
-                continue
-            cols = line.split(b"\t", 11)
-            if len(cols) < 11:
-                continue
-            if int(cols[1]) & 0x904:  # unmapped | secondary | supplementary
-                continue
-            entry = info_get(cols[2])
-            if entry is None:
-                continue
-            rname, bid, rel_pos, loc_len, loc_cnt = entry
-            pos = int(cols[3]) - 1
-            cigar = cols[5]
-            seq_bytes = cols[9]
-            qual_bytes = cols[10]
-            if len(cols) == 11:
-                qual_bytes = qual_bytes.rstrip(b"\r\n")
-            has_qual = qual_bytes != b"*" and len(qual_bytes) == len(seq_bytes)
+    stderr_bytes: bytes | str = b""
+    rc = 0
+    aborted = False
 
-            ops = cigar_cache.get(cigar)
-            if ops is None:
-                ops = tuple(
-                    (int(length_b), op_b[0]) for length_b, op_b in cigar_findall(cigar)
+    with tempfile.TemporaryFile(mode="w+b", dir=tmp_root) as stderr_file:
+        proc = popen_fn(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            bufsize=1 << 20,
+        )
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line = (
+                    raw_line.encode("utf-8") if isinstance(raw_line, str) else raw_line
                 )
-                if len(cigar_cache) >= _CIGAR_CACHE_MAX:
-                    cigar_cache.clear()
-                cigar_cache[cigar] = ops
+                if not line or line[0] == 64:  # '@'
+                    continue
+                cols = line.split(b"\t", 11)
+                if len(cols) < 11:
+                    continue
+                if int(cols[1]) & 0x904:  # unmapped | secondary | supplementary
+                    continue
+                entry = info_get(cols[2])
+                if entry is None:
+                    continue
+                rname, bid, rel_pos, loc_len, loc_cnt = entry
+                pos = int(cols[3]) - 1
+                cigar = cols[5]
+                seq_bytes = cols[9]
+                if not cigar or cigar == b"*" or not seq_bytes or seq_bytes == b"*":
+                    continue
+                qual_bytes = cols[10]
+                if len(cols) == 11:
+                    qual_bytes = qual_bytes.rstrip(b"\r\n")
+                has_qual = qual_bytes != b"*" and len(qual_bytes) == len(seq_bytes)
 
-            if len(ops) == 1:
-                length, op = ops[0]
-                if op in (_OP_M, _OP_EQ, _OP_X):
-                    _queue_span(
-                        bid,
-                        rel_pos,
-                        loc_len,
-                        loc_cnt,
-                        pos,
-                        seq_bytes,
-                        qual_bytes,
-                        0,
-                        length,
-                        has_qual,
+                cached_cigar = cigar_cache.get(cigar)
+                if cached_cigar is None:
+                    ops = tuple(
+                        (int(length_b), op_b[0])
+                        for length_b, op_b in cigar_findall(cigar)
                     )
+                    q_span = sum(
+                        op_len
+                        for op_len, op_code in ops
+                        if op_code in _QUERY_CONSUMING_OPS
+                    )
+                    cached_cigar = (ops, q_span)
+                    if len(cigar_cache) >= _CIGAR_CACHE_MAX:
+                        cigar_cache.clear()
+                    cigar_cache[cigar] = cached_cigar
+                ops, q_span = cached_cigar
+                if not ops or len(seq_bytes) < q_span:
                     continue
 
-            rpos = pos
-            qpos = 0
-            last_idx = len(ops) - 1
-            for op_idx, (length, op) in enumerate(ops):
-                if op in (_OP_M, _OP_EQ, _OP_X):
-                    _queue_span(
-                        bid,
-                        rel_pos,
-                        loc_len,
-                        loc_cnt,
-                        rpos,
-                        seq_bytes,
-                        qual_bytes,
-                        qpos,
-                        length,
-                        has_qual,
-                    )
-                    rpos += length
-                    qpos += length
-                elif op == _OP_I:
-                    if 0 < rpos < loc_len:
-                        ins_seq = (
-                            seq_bytes[qpos : qpos + length].decode("ascii").upper()
-                        )
-                        ins_counts.setdefault(rname, {}).setdefault(rpos, Counter())[
-                            ins_seq
-                        ] += 1
-                    qpos += length
-                elif op == _OP_D:
-                    lo = max(0, rpos)
-                    hi = min(loc_len, rpos + length)
-                    if hi > lo:
-                        loc_cnt[lo:hi, 4] += 1
-                    rpos += length
-                elif op == _OP_S:
-                    if op_idx == 0 and rpos > 0:
-                        back = min(length, rpos)
+                if len(ops) == 1:
+                    length, op = ops[0]
+                    if op in (_OP_M, _OP_EQ, _OP_X):
                         _queue_span(
                             bid,
                             rel_pos,
                             loc_len,
                             loc_cnt,
-                            rpos - back,
+                            pos,
                             seq_bytes,
                             qual_bytes,
-                            qpos + length - back,
-                            back,
+                            0,
+                            length,
                             has_qual,
                         )
-                    elif op_idx == last_idx and rpos < loc_len:
-                        fwd = min(length, loc_len - rpos)
+                        continue
+
+                rpos = pos
+                qpos = 0
+                last_idx = len(ops) - 1
+                for op_idx, (length, op) in enumerate(ops):
+                    if op in (_OP_M, _OP_EQ, _OP_X):
                         _queue_span(
                             bid,
                             rel_pos,
@@ -612,16 +642,84 @@ def stream_minimap2_pileup(
                             seq_bytes,
                             qual_bytes,
                             qpos,
-                            fwd,
+                            length,
                             has_qual,
                         )
-                    qpos += length
-    finally:
-        proc.stdout.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-        if proc.stderr is not None:
-            proc.stderr.close()
-        rc = proc.wait()
+                        rpos += length
+                        qpos += length
+                    elif op == _OP_I:
+                        if 0 < rpos < loc_len and qpos + length <= len(seq_bytes):
+                            ins_seq = (
+                                seq_bytes[qpos : qpos + length]
+                                .decode("ascii", errors="replace")
+                                .upper()
+                            )
+                            ins_counts.setdefault(rname, {}).setdefault(
+                                rpos, Counter()
+                            )[ins_seq] += 1
+                        qpos += length
+                    elif op == _OP_D:
+                        lo = max(0, rpos)
+                        hi = min(loc_len, rpos + length)
+                        if hi > lo:
+                            loc_cnt[lo:hi, 4] += 1
+                        rpos += length
+                    elif op == _OP_N:
+                        rpos += length
+                    elif op == _OP_S:
+                        if op_idx == 0 and rpos > 0:
+                            back = min(length, rpos)
+                            _queue_span(
+                                bid,
+                                rel_pos,
+                                loc_len,
+                                loc_cnt,
+                                rpos - back,
+                                seq_bytes,
+                                qual_bytes,
+                                qpos + length - back,
+                                back,
+                                has_qual,
+                            )
+                        elif op_idx == last_idx and rpos < loc_len:
+                            fwd = min(length, loc_len - rpos)
+                            _queue_span(
+                                bid,
+                                rel_pos,
+                                loc_len,
+                                loc_cnt,
+                                rpos,
+                                seq_bytes,
+                                qual_bytes,
+                                qpos,
+                                fwd,
+                                has_qual,
+                            )
+                        qpos += length
+        except BaseException:
+            aborted = True
+            raise
+        finally:
+            with suppress(OSError):
+                # Pipe may already be closed on process exit.
+                proc.stdout.close()
+            if aborted:
+                if proc.stderr is not None:
+                    with suppress(OSError):
+                        # Avoid blocking on stderr.read() during aborted teardown.
+                        proc.stderr.close()
+                _terminate_process(proc)
+            else:
+                if proc.stderr is not None:
+                    try:
+                        stderr_bytes = proc.stderr.read()
+                    finally:
+                        with suppress(OSError):
+                            # Ignore close errors after draining mock stderr.
+                            proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0 and not stderr_bytes:
+                    stderr_bytes = _read_stderr_tail(stderr_file)
 
     if rc != 0:
         stderr_text = (
