@@ -133,9 +133,8 @@ def _iter_genbank(path: Path) -> Iterator[tuple[str, str]]:
             elif in_origin:
                 compact = "".join(raw_line.split())
                 chunks.append(compact.lstrip("0123456789"))
-            elif _starts_with_keyword(raw_line, "ORIGIN"):
-                if locus is not None:
-                    in_origin = True
+            elif _starts_with_keyword(raw_line, "ORIGIN") and locus is not None:
+                in_origin = True
     if locus is not None:
         raise ValueError(
             f"Malformed GenBank file '{path}': record '{locus}' is not terminated by //"
