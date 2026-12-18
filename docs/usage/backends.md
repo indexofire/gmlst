@@ -28,7 +28,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 ## Alignment engine (gseek)
 
 All four alignment backends (`blastn`, `kma`, `minimap2`, `nucmer`) run through
-[gseek](https://github.com/indexofire/gseek) (`gseek>=0.10.3`, a core dependency)
+[gseek](https://github.com/indexofire/gseek) (`gseek>=0.10.8`, a core dependency)
 with gmlst's single-pass fast parsers (`src/gmlst/_gseek_parsers.py`) and custom
 FASTQ consensus modules.
 

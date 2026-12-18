@@ -28,7 +28,7 @@
 ## 比对引擎（gseek）
 
 四种比对后端（`blastn`、`kma`、`minimap2`、`nucmer`）统一通过核心依赖
-[gseek](https://github.com/indexofire/gseek)（`gseek>=0.10.3`）调度执行，并搭配
+[gseek](https://github.com/indexofire/gseek)（`gseek>=0.10.8`）调度执行，并搭配
 gmlst 的单遍快速解析器（`src/gmlst/_gseek_parsers.py`）与 FASTQ 共识模块。
 
 ## BLASTN (`blastn`)

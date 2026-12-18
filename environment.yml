@@ -39,6 +39,6 @@ dependencies:
 
   - pip
   - pip:
-      - gmlst>=0.6.1
+      - gmlst>=0.6.5
       # Default alignment engine (required by gmlst).
-      - gseek>=0.10.3
+      - gseek>=0.10.8
