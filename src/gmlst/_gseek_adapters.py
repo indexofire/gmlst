@@ -21,6 +21,7 @@ from gseek.adapter import (
 from gseek.adapters import blast as _blast
 from gseek.adapters import kma as _kma
 from gseek.adapters import minimap2 as _mm2
+from gseek.adapters import mummer as _mummer
 from gseek.adapters.base import finite_float, float_or_none, result_lines
 from gseek.errors import ParseError, UnsupportedFeatureError
 from gseek.execution import CommandPlan, Executor, ToolResolver
@@ -302,6 +303,57 @@ class _FastKmaAdapter(_kma.KmaAdapter):
         return _file_plan(argv, "kma align", request.timeout_s, out.with_suffix(".res"))
 
 
+class _FastMummerAdapter(_mummer.MummerAdapter):
+    """MUMmer4 adapter avoiding per-sample target FASTA copies on direct inputs."""
+
+    def plan_align(
+        self, request: AlignRequest, index: IndexRef | None, ctx: PlanContext
+    ) -> AlignPlan:
+        if not _is_direct(request, index):
+            return super().plan_align(request, index, ctx)
+        self.check_align_request(request)
+        params = _mummer._validated_params(request.params)
+        prefix = ctx.path("nucmer")
+        delta = prefix.with_suffix(".delta")
+        nucmer_argv: list[str] = ["nucmer"]
+        if bool(params.get("maxmatch", True)):
+            nucmer_argv.append("--maxmatch")
+        nucmer_argv.extend(
+            [
+                "-c",
+                str(params.get("min_cluster", _mummer._DEFAULT_MIN_CLUSTER)),
+                "-l",
+                str(params.get("min_match", _mummer._DEFAULT_MIN_MATCH)),
+            ]
+        )
+        if request.threads > 1:
+            nucmer_argv.extend(["-t", str(request.threads)])
+        nucmer_argv.extend(
+            [
+                "-p",
+                str(prefix),
+                str(request.target[0].resolve()),
+                str(request.query[0].resolve()),
+            ]
+        )
+        coords_argv = ("show-coords", "-rcl", "-T", str(delta))
+        return AlignPlan(
+            commands=(
+                CommandPlan(
+                    argv=tuple(nucmer_argv),
+                    label="nucmer align",
+                    timeout_s=request.timeout_s,
+                ),
+                CommandPlan(
+                    argv=coords_argv,
+                    label="show-coords",
+                    timeout_s=request.timeout_s,
+                ),
+            ),
+            stream=True,
+        )
+
+
 class _LiveEnvExecutor(Executor):
     """Executor reading ``os.environ`` dynamically instead of snapshotting at import."""
 
@@ -329,7 +381,12 @@ def _env_snapshot() -> tuple[tuple[str, str], ...]:
     return tuple(sorted(os.environ.items()))
 
 
-_BLAST, _MM2, _KMA = _FastBlastAdapter(), _FastMinimap2Adapter(), _FastKmaAdapter()
+_BLAST, _MM2, _KMA, _MUMMER = (
+    _FastBlastAdapter(),
+    _FastMinimap2Adapter(),
+    _FastKmaAdapter(),
+    _FastMummerAdapter(),
+)
 _NO_INDEX: IndexStore = IndexStore(enabled=False)
 _EXECUTOR: Executor = _LiveEnvExecutor()
 _RESOLVER_LOCK = threading.Lock()
@@ -351,6 +408,10 @@ def fast_minimap2_adapter() -> _FastMinimap2Adapter:
 
 def fast_kma_adapter() -> _FastKmaAdapter:
     return _KMA
+
+
+def fast_mummer_adapter() -> _FastMummerAdapter:
+    return _MUMMER
 
 
 def disabled_index_store() -> IndexStore:

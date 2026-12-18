@@ -498,7 +498,7 @@ def _setup_typing_config(
     cluster_min_alleles = core._cluster_index_min_alleles()
     use_cluster_index = (
         prefilter_enabled
-        and backend in {"minimap2", "blastn"}
+        and backend in {"minimap2", "blastn", "nucmer"}
         and all_single_fasta
         and cluster_mode != "off"
         and not legacy_cgmlst_forced

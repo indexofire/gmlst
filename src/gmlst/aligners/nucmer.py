@@ -12,10 +12,12 @@ import gseek
 
 from gmlst._gseek_adapters import (
     disabled_index_store,
+    fast_mummer_adapter,
     shared_executor,
     tool_resolver,
 )
 from gmlst._gseek_parsers import _revcomp, split_cached
+from gmlst.aligners._nucmer_fast import align_nucmer_two_stage
 from gmlst.aligners.base import (
     AlignmentResult,
     AlleleMatch,
@@ -105,65 +107,86 @@ class NucmerAligner:
 
         alleles_fasta = _resolve_alleles_fasta(index_path)
         started = time.perf_counter()
-        records = gseek.iter_align(
-            backend="mummer",
-            query=alleles_fasta,
-            target=sample,
-            params=_NUCMER_PARAMS,
-            index="none",
-            resolver=tool_resolver(),
-            executor=shared_executor(),
-            store=disabled_index_store(),
-            prepare_refs=False,
-            threads=self.threads,
+        two_stage = (
+            align_nucmer_two_stage(
+                sample=sample,
+                alleles_fasta=alleles_fasta,
+                loci=loci,
+                threads=self.threads,
+                params=_NUCMER_PARAMS,
+                iter_align_fn=gseek.iter_align,
+            )
+            if sample.is_file() and alleles_fasta.is_file()
+            else None
         )
 
-        loci_set = set(loci)
-        frags: list[AlleleMatch] = []
-        for record in records:
-            locus, allele_id = split_cached(record.query_id)
-            if locus not in loci_set:
-                continue
-            coverage = record.query_coverage or 0.0
-            identity = record.identity or 0.0
-            tstart = record.target_start
-            tend = record.target_end
-            if tstart is not None and tend is not None and tstart > tend:
-                tstart, tend = tend, tstart
-            qstart = record.query_start
-            qend = record.query_end
-            if qstart is not None and qend is not None and qstart > qend:
-                qstart, qend = qend, qstart
-            strand = (
-                record.strand.value
-                if hasattr(record.strand, "value")
-                else str(record.strand)
+        contigs: dict[str, str] | None = None
+        if two_stage is not None:
+            frags, contigs = two_stage
+        else:
+            records = gseek.iter_align(
+                adapter=fast_mummer_adapter(),
+                query=alleles_fasta,
+                target=sample,
+                params=_NUCMER_PARAMS,
+                index="none",
+                resolver=tool_resolver(),
+                executor=shared_executor(),
+                store=disabled_index_store(),
+                prepare_refs=False,
+                threads=self.threads,
             )
-            frags.append(
-                AlleleMatch(
-                    locus=locus,
-                    allele_id=allele_id,
-                    identity=identity,
-                    coverage=coverage,
-                    strand=strand,
-                    alignment_length=record.aligned_length or 0,
-                    score=identity * coverage,
-                    query_contig=record.target_id,
-                    query_contig_length=record.target_length,
-                    query_start=tstart,
-                    query_end=tend,
-                    allele_length=record.query_length,
-                    allele_start=qstart,
-                    allele_end=qend,
+
+            loci_set = set(loci)
+            frags = []
+            for record in records:
+                locus, allele_id = split_cached(record.query_id)
+                if locus not in loci_set:
+                    continue
+                coverage = record.query_coverage or 0.0
+                identity = record.identity or 0.0
+                tstart = record.target_start
+                tend = record.target_end
+                if tstart is not None and tend is not None and tstart > tend:
+                    tstart, tend = tend, tstart
+                qstart = record.query_start
+                qend = record.query_end
+                if qstart is not None and qend is not None and qstart > qend:
+                    qstart, qend = qend, qstart
+                strand = (
+                    record.strand.value
+                    if hasattr(record.strand, "value")
+                    else str(record.strand)
                 )
-            )
+                frags.append(
+                    AlleleMatch(
+                        locus=locus,
+                        allele_id=allele_id,
+                        identity=identity,
+                        coverage=coverage,
+                        strand=strand,
+                        alignment_length=record.aligned_length or 0,
+                        score=identity * coverage,
+                        query_contig=record.target_id,
+                        query_contig_length=record.target_length,
+                        query_start=tstart,
+                        query_end=tend,
+                        allele_length=record.query_length,
+                        allele_start=qstart,
+                        allele_end=qend,
+                    )
+                )
 
         matches = select_best_matches(frags)
         raw_capped = cap_fragments(frags)
         if raw_capped and sample.is_file():
-            contigs = dict(iter_fasta_records(sample))
+            if contigs is None:
+                contigs = dict(iter_fasta_records(sample))
             capped: list[AlleleMatch] = []
             for frag in raw_capped:
+                if frag.sequence is not None:
+                    capped.append(frag)
+                    continue
                 contig_seq = contigs.get(frag.query_contig or "")
                 block: str | None = None
                 if (

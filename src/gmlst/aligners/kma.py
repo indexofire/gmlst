@@ -10,6 +10,7 @@ Supports raw FASTQ reads (single-end and paired-end) as well as assemblies:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ from gmlst._gseek_adapters import (
     tool_resolver,
 )
 from gmlst._gseek_parsers import parse_kma_res_fast, split_cached
+from gmlst.aligners._fasta_shred import max_allele_length_cached, shred_fasta_if_needed
 from gmlst.aligners._kma_consensus import (
     _filter_low_ratio_secondary_hits,
     refine_kma_matches,
@@ -49,6 +51,9 @@ _KMA_DB_REQUIRED_FILES = (
     "kma_db.seq.b",
     "kma_db.comp.b",
 )
+_KMA_FASTA_MIN_WINDOW = 50_000
+_KMA_FASTA_MIN_OVERLAP = 1_500
+_KMA_FASTA_MAX_OVERLAP = 12_000
 
 # Re-exported for parser unit tests.
 _parse_kma_res = parse_kma_res_fast
@@ -194,92 +199,63 @@ class KmaAligner:
         )
         has_prebuilt_db = _has_complete_kma_db(index_path)
         started = time.perf_counter()
+        # KMA's -asm path enters a mutex-heavy multi-threaded queue for -t >= 2
+        # that makes FASTA typing 1.7x-2.3x slower than lock-free -t 1.
+        effective_threads = 1 if input_type == "fasta" else self.threads
 
-        if has_prebuilt_db:
-            query_paths = sample if isinstance(sample, tuple) else (sample,)
-            query_kind = InputKind.FASTA if input_type == "fasta" else InputKind.FASTQ
-            request = AlignRequest(
-                query=query_paths,
-                target=(alleles_fasta,),
-                query_kind=query_kind,
-                paired=isinstance(sample, tuple),
-                params={**base_params, "external_db": str(index_path / "kma_db")},
-                threads=self.threads,
-                index_policy=IndexPolicy.NONE,
-            )
-            with run_adapter_plan(
-                fast_kma_adapter(), request, tool_resolver()
-            ) as res_path:
-                matches = parse_kma_res_fast(res_path, loci, input_type)
-                matches = refine_kma_matches(
-                    matches,
-                    res_path=res_path,
-                    alleles_fasta=alleles_fasta,
-                    loci=loci,
-                    input_type=input_type,
+        with contextlib.ExitStack() as stack:
+            effective_sample: Path | tuple[Path, Path] = sample
+            if input_type == "fasta" and isinstance(sample, Path) and sample.is_file():
+                max_allele = (
+                    max_allele_length_cached(alleles_fasta)
+                    if alleles_fasta.is_file()
+                    else 2_000
                 )
-        else:
-            _check_kma_index_memory_guard([alleles_fasta])
-            tmp_root = os.getenv("GMLST_TMPDIR") or None
-            if tmp_root is not None:
-                Path(tmp_root).mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(
-                prefix="gmlst-kma-fallback-", dir=tmp_root
-            ) as fallback_tmp:
-                records = gseek.iter_align(
-                    adapter=fast_kma_adapter(),
-                    query=sample,
-                    target=alleles_fasta,
-                    query_kind=input_type,
-                    paired=isinstance(sample, tuple),
-                    params=base_params,
-                    index="auto",
-                    work_dir=fallback_tmp,
-                    keep_work=True,
-                    resolver=tool_resolver(),
-                    executor=shared_executor(),
-                    prepare_refs=False,
-                    threads=self.threads,
+                overlap = max(
+                    _KMA_FASTA_MIN_OVERLAP,
+                    min(max_allele + 500, _KMA_FASTA_MAX_OVERLAP),
                 )
-                loci_set = set(loci)
-                matches = []
-                for record in records:
-                    locus, allele_id = split_cached(record.target_id)
-                    if locus not in loci_set:
-                        continue
-                    t_id = record.identity if record.identity is not None else 0.0
-                    q_id_raw = (
-                        record.tags.get("query_identity") if record.tags else None
-                    )
-                    identity = t_id
-                    if q_id_raw is not None:
-                        try:
-                            identity = min(t_id, float(q_id_raw))
-                        except ValueError:
-                            identity = t_id
-                    t_cov = (
-                        record.target_coverage
-                        if record.target_coverage is not None
-                        else 0.0
-                    )
-                    coverage = (
-                        min(t_cov, record.query_coverage)
-                        if record.query_coverage is not None
-                        else t_cov
-                    )
-                    matches.append(
-                        AlleleMatch(
-                            locus=locus,
-                            allele_id=allele_id,
-                            identity=identity,
-                            coverage=coverage,
-                            score=record.score or 0.0,
-                            depth=record.depth if input_type == "fastq" else None,
-                            alignment_length=record.target_length or 0,
+                window_size = max(_KMA_FASTA_MIN_WINDOW, overlap * 4)
+                tmp_root = os.getenv("GMLST_TMPDIR") or None
+                if tmp_root is not None:
+                    Path(tmp_root).mkdir(parents=True, exist_ok=True)
+                shred_dir = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix="gmlst-kma-shred-", dir=tmp_root
                         )
                     )
-                res_path = next(Path(fallback_tmp).rglob("*.res"), None)
-                if res_path is not None:
+                )
+                effective_sample, _ = shred_fasta_if_needed(
+                    sample,
+                    shred_dir / "shred.fna",
+                    max_contig_len=window_size,
+                    window_size=window_size,
+                    overlap=overlap,
+                )
+
+            if has_prebuilt_db:
+                query_paths = (
+                    effective_sample
+                    if isinstance(effective_sample, tuple)
+                    else (effective_sample,)
+                )
+                query_kind = (
+                    InputKind.FASTA if input_type == "fasta" else InputKind.FASTQ
+                )
+                request = AlignRequest(
+                    query=query_paths,
+                    target=(alleles_fasta,),
+                    query_kind=query_kind,
+                    paired=isinstance(effective_sample, tuple),
+                    params={**base_params, "external_db": str(index_path / "kma_db")},
+                    threads=effective_threads,
+                    index_policy=IndexPolicy.NONE,
+                )
+                with run_adapter_plan(
+                    fast_kma_adapter(), request, tool_resolver()
+                ) as res_path:
+                    matches = parse_kma_res_fast(res_path, loci, input_type)
                     matches = refine_kma_matches(
                         matches,
                         res_path=res_path,
@@ -287,16 +263,85 @@ class KmaAligner:
                         loci=loci,
                         input_type=input_type,
                     )
-                else:
-                    if input_type == "fastq":
-                        matches = _filter_low_ratio_secondary_hits(matches)
-                    matches = refine_kma_matches(
-                        matches,
-                        res_path=Path(fallback_tmp) / "out.res",
-                        alleles_fasta=alleles_fasta,
-                        loci=loci,
-                        input_type=input_type,
+            else:
+                _check_kma_index_memory_guard([alleles_fasta])
+                tmp_root = os.getenv("GMLST_TMPDIR") or None
+                if tmp_root is not None:
+                    Path(tmp_root).mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(
+                    prefix="gmlst-kma-fallback-", dir=tmp_root
+                ) as fallback_tmp:
+                    records = gseek.iter_align(
+                        adapter=fast_kma_adapter(),
+                        query=effective_sample,
+                        target=alleles_fasta,
+                        query_kind=input_type,
+                        paired=isinstance(effective_sample, tuple),
+                        params=base_params,
+                        index="auto",
+                        work_dir=fallback_tmp,
+                        keep_work=True,
+                        resolver=tool_resolver(),
+                        executor=shared_executor(),
+                        prepare_refs=False,
+                        threads=effective_threads,
                     )
+                    loci_set = set(loci)
+                    matches = []
+                    for record in records:
+                        locus, allele_id = split_cached(record.target_id)
+                        if locus not in loci_set:
+                            continue
+                        t_id = record.identity if record.identity is not None else 0.0
+                        q_id_raw = (
+                            record.tags.get("query_identity") if record.tags else None
+                        )
+                        identity = t_id
+                        if q_id_raw is not None:
+                            try:
+                                identity = min(t_id, float(q_id_raw))
+                            except ValueError:
+                                identity = t_id
+                        t_cov = (
+                            record.target_coverage
+                            if record.target_coverage is not None
+                            else 0.0
+                        )
+                        coverage = (
+                            min(t_cov, record.query_coverage)
+                            if record.query_coverage is not None
+                            else t_cov
+                        )
+                        matches.append(
+                            AlleleMatch(
+                                locus=locus,
+                                allele_id=allele_id,
+                                identity=identity,
+                                coverage=coverage,
+                                score=record.score or 0.0,
+                                depth=record.depth if input_type == "fastq" else None,
+                                alignment_length=record.target_length or 0,
+                            )
+                        )
+                    res_path = next(Path(fallback_tmp).rglob("*.res"), None)
+                    if res_path is not None:
+                        matches = refine_kma_matches(
+                            matches,
+                            res_path=res_path,
+                            alleles_fasta=alleles_fasta,
+                            loci=loci,
+                            input_type=input_type,
+                        )
+                    else:
+                        if input_type == "fastq":
+                            matches = _filter_low_ratio_secondary_hits(matches)
+                        matches = refine_kma_matches(
+                            matches,
+                            res_path=Path(fallback_tmp) / "out.res",
+                            alleles_fasta=alleles_fasta,
+                            loci=loci,
+                            input_type=input_type,
+                        )
 
         called = {match.locus for match in matches}
         return AlignmentResult(
