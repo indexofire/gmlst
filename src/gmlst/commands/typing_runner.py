@@ -53,6 +53,7 @@ def _make_progress(quiet: bool) -> Progress | None:
         TimeRemainingColumn(),
         transient=False,
         console=status_console,
+        redirect_stdout=False,
     )
 
 

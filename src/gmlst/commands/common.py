@@ -162,6 +162,7 @@ def make_progress() -> Progress:
         TaskProgressColumn(),
         TimeElapsedColumn(),
         console=status_console,
+        redirect_stdout=False,
     )
 
 

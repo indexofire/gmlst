@@ -114,6 +114,7 @@ def _make_tgmlst_progress(quiet: bool) -> Progress | None:
         TimeElapsedColumn(),
         transient=False,
         console=status_console,
+        redirect_stdout=False,
     )
 
 

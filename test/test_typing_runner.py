@@ -208,3 +208,19 @@ def test_should_use_process_pool_selection() -> None:
         )
         is False
     )
+
+
+def test_progress_bars_do_not_redirect_stdout_to_stderr() -> None:
+    """Rich Progress on stderr must not hijack stdout (breaks `gmlst ... > out.tsv`)."""
+    from gmlst.commands.common import make_progress
+    from gmlst.commands.typing_runner import _make_progress
+    from gmlst.commands.typing_schemefree import _make_tgmlst_progress
+
+    for progress in (
+        make_progress(),
+        _make_progress(quiet=False),
+        _make_tgmlst_progress(quiet=False),
+    ):
+        assert progress is not None
+        assert progress.live._redirect_stdout is False
+        assert progress.console.stderr is True

@@ -160,6 +160,7 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
     """Download with httpx async + Rich progress bar. Returns True on success."""
     try:
         import httpx  # type: ignore[import-not-found]  # httpx is an optional dependency, guarded by try/except ImportError
+        from rich.console import Console
         from rich.progress import (
             BarColumn,
             DownloadColumn,
@@ -189,6 +190,8 @@ async def _try_httpx_async(url: str, dest: Path, timeout: float) -> bool:
                 DownloadColumn(),
                 TransferSpeedColumn(),
                 TimeRemainingColumn(),
+                console=Console(stderr=True),
+                redirect_stdout=False,
             )
             with progress:
                 task_id = progress.add_task(
