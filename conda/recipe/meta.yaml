@@ -1,10 +1,5 @@
 {% set name = "gmlst" %}
-{% set version = "0.6.4" %}
-
-# NOTE: gmlst defaults to the gseek alignment engine. gseek is currently
-# distributed on PyPI only, so this recipe keeps the conda run dependencies
-# unchanged; install it with `pip install gseek` inside the environment.
-# Without gseek, gmlst logs a warning and falls back to the legacy engine.
+{% set version = "0.6.5" %}
 
 package:
   name: {{ name|lower }}
@@ -12,7 +7,7 @@ package:
 
 source:
   url: https://pypi.io/packages/source/{{ name[0] }}/{{ name }}/gmlst-{{ version }}.tar.gz
-  sha256: 298b1497224ecbed273d9f0bbdb46ecdbf32c1b83b2def97073c9e9ebb97fd1d
+  sha256: 211e44f7eff63692c25052965474db2ca2439e9c9b0428d0d3062419c3d34f0a
 
 build:
   number: 0
@@ -32,6 +27,7 @@ requirements:
     - python >=3.12,<3.13
     - click >=8.1
     - flask >=3.0
+    - gseek >=0.10.8
     - numba >=0.60
     - numpy >=1.26
     - pyrodigal >=3.4

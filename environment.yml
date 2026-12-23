@@ -36,9 +36,8 @@ dependencies:
   - kmc>=3.2.4,<4        # k-mer tooling, bundled by pixi.toml and the Docker image
   - samtools>=1.23.1,<2  # BAM temp files for minimap2 targeted validation
   - aria2>=1.36          # preferred downloader; curl/wget/httpx are fallbacks
+  - gseek>=0.10.8        # alignment engine (required by gmlst, from bioconda)
 
   - pip
   - pip:
       - gmlst>=0.6.5
-      # Default alignment engine (required by gmlst).
-      - gseek>=0.10.8
