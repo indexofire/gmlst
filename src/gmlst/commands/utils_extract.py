@@ -91,7 +91,7 @@ def _extract_alleles_from_sample(
             continue
 
         sequence: str | None = None
-        if call.call_type == "novel" and call.novel_sequence:
+        if call.call_type in ("novel", "closest") and call.novel_sequence:
             sequence = call.novel_sequence
         else:
             for allele_obj in scheme_obj.load_alleles(locus):

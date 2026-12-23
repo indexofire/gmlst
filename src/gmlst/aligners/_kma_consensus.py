@@ -538,6 +538,25 @@ def _filter_low_ratio_secondary_hits(matches: list[AlleleMatch]) -> list[AlleleM
     return filtered
 
 
+def _attach_non_exact_fsa_sequences(
+    matches: list[AlleleMatch], fsa_seqs: dict[str, str]
+) -> list[AlleleMatch]:
+    """Attach uppercase consensus sequences from ``.fsa`` to non-exact KMA hits."""
+    if not matches or not fsa_seqs:
+        return matches
+    attached: list[AlleleMatch] = []
+    for match in matches:
+        if match.sequence is None and not (
+            match.identity == 100.0 and match.coverage >= 1.0
+        ):
+            raw_fsa = _lookup_fsa_for_match(fsa_seqs, match.locus, match.allele_id)
+            if raw_fsa:
+                attached.append(dataclasses.replace(match, sequence=raw_fsa.upper()))
+                continue
+        attached.append(match)
+    return attached
+
+
 def refine_kma_matches(
     matches: list[AlleleMatch],
     *,
@@ -587,7 +606,10 @@ def refine_kma_matches(
         max_bytes=_MAX_IN_MEMORY_ALLELES_BYTES,
     )
     if not seq_to_id:
-        return _filter_low_ratio_secondary_hits(_merge_duplicate_matches(matches))
+        return _attach_non_exact_fsa_sequences(
+            _filter_low_ratio_secondary_hits(_merge_duplicate_matches(matches)),
+            fsa_seqs,
+        )
     remapped: list[AlleleMatch] = []
     for match in matches:
         if match.locus in needed_loci:
@@ -616,4 +638,7 @@ def refine_kma_matches(
         id_to_seq=id_to_seq,
         loci=loci,
     )
-    return _filter_low_ratio_secondary_hits(verified)
+    return _attach_non_exact_fsa_sequences(
+        _filter_low_ratio_secondary_hits(verified),
+        fsa_seqs,
+    )

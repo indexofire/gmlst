@@ -656,6 +656,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
             "allele_length": 480,
             "allele_start": 0,
             "allele_end": 480,
+            "seq_len": 480,
         },
         {
             "copy_count": 1,
@@ -673,6 +674,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
             "allele_length": 480,
             "allele_start": 0,
             "allele_end": 400,
+            "seq_len": 400,
         },
         {
             "copy_count": 1,
@@ -690,6 +692,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
             "allele_length": 480,
             "allele_start": 0,
             "allele_end": 300,
+            "seq_len": 300,
         },
         {
             "copy_count": 1,
@@ -707,6 +710,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
             "allele_length": 448,
             "allele_start": 0,
             "allele_end": 448,
+            "seq_len": 448,
         },
         {
             "copy_count": 1,
@@ -724,6 +728,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
             "allele_length": 500,
             "allele_start": 0,
             "allele_end": 500,
+            "seq_len": 500,
         },
     ]
     expected_fragments = [
@@ -892,8 +897,7 @@ def test_minimap2_parser_golden(tmp_path: Path) -> None:
     ]
     _assert_rows(matches, [dict(e) for e in expected_matches])
     _assert_rows(fragments, expected_fragments)
-    # minimap2 best rows never carry a sequence (schema locked); fragment
-    # sequences are allele-oriented contig slices, reverse-complemented on
-    # the minus strand.
-    assert all(m.sequence is None for m in matches)
+    # Both minimap2 best matches (used by --novel-allele) and fragments carry
+    # allele-oriented contig slices, reverse-complemented on the minus strand.
+    assert all(m.sequence is not None for m in matches)
     assert all(f.sequence is not None for f in fragments)

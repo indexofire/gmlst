@@ -16,7 +16,10 @@ from gmlst._gseek_adapters import (
     shared_executor,
     tool_resolver,
 )
-from gmlst._gseek_parsers import _revcomp, split_cached
+from gmlst._gseek_parsers import (
+    extract_contig_match_sequence,
+    split_cached,
+)
 from gmlst.aligners._nucmer_fast import align_nucmer_two_stage
 from gmlst.aligners.base import (
     AlignmentResult,
@@ -177,28 +180,35 @@ class NucmerAligner:
                     )
                 )
 
-        matches = select_best_matches(frags)
+        raw_matches = select_best_matches(frags)
         raw_capped = cap_fragments(frags)
-        if raw_capped and sample.is_file():
+        if (raw_matches or raw_capped) and sample.is_file():
             if contigs is None:
                 contigs = dict(iter_fasta_records(sample))
-            capped: list[AlleleMatch] = []
-            for frag in raw_capped:
-                if frag.sequence is not None:
-                    capped.append(frag)
-                    continue
-                contig_seq = contigs.get(frag.query_contig or "")
-                block: str | None = None
-                if (
-                    contig_seq
-                    and frag.query_start is not None
-                    and frag.query_end is not None
-                ):
-                    block = contig_seq[frag.query_start : frag.query_end]
-                    if frag.strand == "-":
-                        block = _revcomp(block)
-                capped.append(dataclasses.replace(frag, sequence=block))
+            matches = [
+                m
+                if m.sequence is not None
+                else dataclasses.replace(
+                    m,
+                    sequence=extract_contig_match_sequence(
+                        contigs, m, extend_clips=True
+                    ),
+                )
+                for m in raw_matches
+            ]
+            capped = [
+                frag
+                if frag.sequence is not None
+                else dataclasses.replace(
+                    frag,
+                    sequence=extract_contig_match_sequence(
+                        contigs, frag, extend_clips=False
+                    ),
+                )
+                for frag in raw_capped
+            ]
         else:
+            matches = raw_matches
             capped = raw_capped
 
         return build_alignment_result(

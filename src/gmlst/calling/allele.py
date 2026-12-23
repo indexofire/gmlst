@@ -34,7 +34,7 @@ class LocusCall:
     """All distinct allele IDs passing thresholds for this locus."""
     copy_count: int = 1
     novel_sequence: str | None = None
-    """Extracted sequence when call_type is 'novel'."""
+    """Extracted sequence when call_type is 'closest' or 'novel' (~X)."""
     fragments: list[dict[str, object]] | None = None
     """Per-fragment placement when joint fragment evidence informed the call."""
 
@@ -219,9 +219,13 @@ def call_best_allele(
         best, min_identity=min_identity, min_coverage=min_coverage
     )
 
-    # Extract sequence for novel alleles
+    # Extract sequence for non-exact full-coverage alleles (~X: closest or novel)
     novel_sequence = None
-    if call_type == CallType.NOVEL and hasattr(best, "sequence") and best.sequence:
+    if (
+        call_type in (CallType.CLOSEST, CallType.NOVEL)
+        and hasattr(best, "sequence")
+        and best.sequence
+    ):
         cleaned = best.sequence.replace("-", "")  # Remove gaps
         novel_sequence = cleaned or None
 

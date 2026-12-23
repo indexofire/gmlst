@@ -71,8 +71,10 @@ def test_parse_minimap2_paf_fast_matches_legacy_parser(tmp_path: Path) -> None:
 
     assert [_match_tuple(m) for m in fast_best] == [_match_tuple(m) for m in leg_best]
     assert [_match_tuple(m) for m in fast_cap] == [_match_tuple(m) for m in leg_cap]
-    # Matches must stay sequence=None while capped fragments carry sliced/revcomp seqs.
-    assert all(m.sequence is None for m in fast_best)
+    # Both best matches and capped fragments carry sliced/revcomp sequences.
+    assert all(m.sequence is not None for m in fast_best)
+    minus_best = [m for m in fast_best if m.locus == "abcZ" and m.allele_id == "2"]
+    assert minus_best and minus_best[0].sequence == "TTGGCCAATTGGCCAA"
     minus_frags = [f for f in fast_cap if f.locus == "abcZ" and f.allele_id == "2"]
     assert minus_frags and minus_frags[0].sequence == "TTGGCCAATTGGCCAA"
 

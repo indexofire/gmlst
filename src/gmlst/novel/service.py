@@ -154,13 +154,14 @@ def resolve_novel_profile_allele(
 ) -> str:
     """Resolve one locus call into an allele token for novel-profile output.
 
-    Only ``exact`` calls preserve *allele_id*. ``novel`` calls receive a newly
-    assigned ``nX`` identifier when *allele_writer* accepts a non-empty
-    *novel_sequence*. ``closest``, ``partial``, and unassigned or sequence-less
-    ``novel`` calls emit a warning and map to ``"-"`` so template allele IDs
-    are never recorded as exact calls.
+    Only ``exact`` calls preserve *allele_id*. Full-coverage non-exact calls
+    (``closest`` and ``novel``, rendered as ``~X``) receive a newly assigned
+    ``nX`` identifier when *allele_writer* accepts a non-empty
+    *novel_sequence*. ``partial`` calls and unassigned or sequence-less
+    ``closest``/``novel`` calls emit a warning and map to ``"-"`` so template
+    allele IDs are never recorded as exact calls.
     """
-    if call_type == "novel":
+    if call_type in ("novel", "closest"):
         if allele_writer is not None and novel_sequence:
             assigned = allele_writer.add_novel_allele(
                 locus=locus,
@@ -177,16 +178,18 @@ def resolve_novel_profile_allele(
                 )
                 return bare_id
             logger.warning(
-                "Skipping novel allele for sample %s locus %s; recording as '-' "
+                "Skipping %s allele for sample %s locus %s; recording as '-' "
                 "because locus, sample, or sequence is invalid.",
+                call_type,
                 sample,
                 locus,
             )
             return "-"
         if record_profile or not novel_sequence:
             logger.warning(
-                "Recording novel call without a valid assigned sequence as '-' "
+                "Recording %s call without a valid assigned sequence as '-' "
                 "for sample %s locus %s (template allele_id=%r is not used).",
+                call_type,
                 sample,
                 locus,
                 allele_id,

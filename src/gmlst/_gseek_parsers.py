@@ -53,6 +53,56 @@ def _cap_grouped_fragments(
     return capped
 
 
+def extract_contig_match_sequence(
+    contigs: dict[str, str],
+    match: AlleleMatch,
+    *,
+    extend_clips: bool = False,
+) -> str | None:
+    """Slice oriented allele sequence from *contigs* for *match*.
+
+    When *extend_clips* is True and *match* has small terminal soft-clips
+    (e.g. a 5'/3' boundary SNP clipped by minimap2/nucmer) that fit inside the
+    contig bounds, extend to the full allele span before slicing.
+    """
+    if match.sequence is not None:
+        return match.sequence
+    contig_seq = contigs.get(match.query_contig or "")
+    if not contig_seq or match.query_start is None or match.query_end is None:
+        return None
+    start = match.query_start
+    end = match.query_end
+    if (
+        extend_clips
+        and match.allele_length is not None
+        and match.allele_start is not None
+        and match.allele_end is not None
+        and match.allele_length > 0
+    ):
+        left_clip = match.allele_start
+        right_clip = match.allele_length - match.allele_end
+        max_clip = max(20, int(0.05 * match.allele_length))
+        if (
+            left_clip >= 0
+            and right_clip >= 0
+            and 0 < left_clip + right_clip <= max_clip
+        ):
+            if match.strand == "-":
+                ext_start = start - right_clip
+                ext_end = end + left_clip
+            else:
+                ext_start = start - left_clip
+                ext_end = end + right_clip
+            if 0 <= ext_start < ext_end <= len(contig_seq):
+                start, end = ext_start, ext_end
+    if start < 0 or end > len(contig_seq) or end <= start:
+        return None
+    block = contig_seq[start:end]
+    if match.strand == "-":
+        block = _revcomp(block)
+    return block
+
+
 def parse_minimap2_paf_fast(
     paf_path: Path,
     loci: list[str],
@@ -151,21 +201,26 @@ def parse_minimap2_paf_fast(
                 best[key] = frag
             grouped[locus].append(frag)
 
-    matches = list(best.values())
+    raw_matches = list(best.values())
     raw_capped = _cap_grouped_fragments(grouped)
-    if not raw_capped:
-        return matches, []
+    if not raw_matches and not raw_capped:
+        return [], []
 
     contigs = sample if isinstance(sample, dict) else dict(iter_fasta_records(sample))
-    capped: list[AlleleMatch] = []
-    for frag in raw_capped:
-        contig_seq = contigs.get(frag.query_contig or "")
-        block: str | None = None
-        if contig_seq and frag.query_start is not None and frag.query_end is not None:
-            block = contig_seq[frag.query_start : frag.query_end]
-            if frag.strand == "-":
-                block = _revcomp(block)
-        capped.append(dataclasses.replace(frag, sequence=block))
+    matches = [
+        dataclasses.replace(
+            m,
+            sequence=extract_contig_match_sequence(contigs, m, extend_clips=True),
+        )
+        for m in raw_matches
+    ]
+    capped = [
+        dataclasses.replace(
+            frag,
+            sequence=extract_contig_match_sequence(contigs, frag, extend_clips=False),
+        )
+        for frag in raw_capped
+    ]
     return matches, capped
 
 
