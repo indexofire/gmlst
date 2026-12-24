@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 
 from gmlst.cli import main
@@ -456,3 +457,116 @@ def test_cli_visual_mcp_and_top_level_mcp_help() -> None:
     res_top = runner.invoke(main, ["mcp", "--help"])
     assert res_top.exit_code == 0
     assert "--max-sessions" in res_top.output
+
+
+def test_visual_session_recluster_cache_layout_cache_heap_matrix_and_nodes_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gmlst.visual import render_svg as render_svg_mod
+    from gmlst.visual import session as session_mod
+
+    build_calls = 0
+    orig_build = session_mod.build_mst_from_tsv
+
+    def _counting_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(session_mod, "build_mst_from_tsv", _counting_build)
+
+    server = VisualMcpServer()
+    opened = _json_text(
+        server._call_tool(
+            "visual_open_session",
+            {
+                "tsv_text": PROFILE_TSV,
+                "metadata_text": META_TSV,
+                "cluster_threshold": 0,
+            },
+        )
+    )
+    sid = opened["session_id"]
+    assert build_calls == 1
+
+    # Changing only cluster_threshold reuses raw MST without calling build_mst_from_tsv
+    reclustered = _json_text(
+        server._call_tool(
+            "visual_build_mst",
+            {"session_id": sid, "cluster_threshold": 3},
+        )
+    )
+    assert build_calls == 1
+    assert reclustered["cluster_threshold"] == 3
+    assert reclustered["cluster_count"] < opened["cluster_count"]
+
+    # inspect_sample returns node_id; visual_inspect(target='nodes') returns node_id+x/y
+    nodes_resp = _json_text(
+        server._call_tool(
+            "visual_inspect",
+            {"session_id": sid, "target": "nodes", "limit": 10},
+        )
+    )
+    assert nodes_resp["total_nodes"] == opened["node_count"]
+    assert len(nodes_resp["nodes"]) == opened["node_count"]
+    first_node = nodes_resp["nodes"][0]
+    assert isinstance(first_node["node_id"], int)
+    assert isinstance(first_node["x"], float)
+    assert isinstance(first_node["y"], float)
+
+    sample_resp = _json_text(
+        server._call_tool(
+            "visual_inspect",
+            {
+                "session_id": sid,
+                "target": "sample",
+                "sample_id": first_node["sample_id"],
+            },
+        )
+    )
+    assert sample_resp["node_id"] == first_node["node_id"]
+
+    # Node ID from visual_inspect can drive custom_node_colors & layout cache stays warm
+    layout_calls = 0
+    orig_layout = render_svg_mod.compute_mst_layout
+
+    def _counting_layout(*args: Any, **kwargs: Any) -> Any:
+        nonlocal layout_calls
+        layout_calls += 1
+        return orig_layout(*args, **kwargs)
+
+    monkeypatch.setattr(render_svg_mod, "compute_mst_layout", _counting_layout)
+
+    server._call_tool(
+        "visual_configure",
+        {
+            "session_id": sid,
+            "options": {"custom_node_colors": {str(first_node["node_id"]): "#ff0000"}},
+        },
+    )
+    r_svg = _json_text(
+        server._call_tool(
+            "visual_render",
+            {"session_id": sid, "format": "svg", "include_svg_text": True},
+        )
+    )
+    assert "#ff0000" in r_svg["svg"]
+    assert (
+        layout_calls == 0
+    )  # precomputed layout from VisualSession._layout_cache reused!
+
+    # Bounded-heap inspect_matrix preserves exact (distance, left, right) top-K ordering
+    mat_top2 = _json_text(
+        server._call_tool(
+            "visual_inspect",
+            {"session_id": sid, "target": "matrix", "limit": 2},
+        )
+    )
+    mat_all = _json_text(
+        server._call_tool(
+            "visual_inspect",
+            {"session_id": sid, "target": "matrix", "limit": 100},
+        )
+    )
+    assert mat_top2["matching_pair_count"] == mat_all["matching_pair_count"]
+    assert mat_top2["pairs"] == mat_all["pairs"][:2]

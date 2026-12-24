@@ -61,8 +61,33 @@ def test_compare_allele_sequences_annotates_snps_codons_and_indels() -> None:
     assert indel_res["snp_count"] == 0
     assert indel_res["indel_events"] == 1
     assert indel_res["indel_bases"] == 3
+    assert indel_res["in_frame"] is True
     assert indel_res["mutations"][0]["kind"] == "deletion"
+    assert indel_res["mutations"][0]["effect"] == "inframe_deletion"
+    assert indel_res["mutations"][0]["aa_change"] == "Lys2del"
+    assert indel_res["mutations"][0]["codon_left"] == "AAA"
+    assert indel_res["mutations"][0]["codon_right"] == "---"
     assert indel_res["aligned_right"] == "ATG---GCTTAA"
+
+    # Bacterial Table 11 start codons (ATG -> GTG / TTG at codon 1 = synonymous Met1=)
+    start_res = compare_allele_sequences("ATGAAAGCTTAA", "GTGAAAGCTTAA")
+    assert start_res["mutations"][0]["effect"] == "synonymous"
+    assert start_res["mutations"][0]["aa_left"] == "Met"
+    assert start_res["mutations"][0]["aa_right"] == "Met"
+    assert start_res["mutations"][0]["aa_change"] == "Met1="
+
+    # 3-bp in-frame insertion + downstream missense SNP preserves codon annotation
+    ins_snp_res = compare_allele_sequences("ATGGCTTAA", "ATGAAAGTTTAA")
+    assert ins_snp_res["in_frame"] is True
+    assert ins_snp_res["indel_events"] == 1
+    assert ins_snp_res["snp_count"] == 1
+    ins_mut = next(m for m in ins_snp_res["mutations"] if m["kind"] == "insertion")
+    snp_mut = next(m for m in ins_snp_res["mutations"] if m["length"] == 1)
+    assert ins_mut["effect"] == "inframe_insertion"
+    assert ins_mut["aa_change"] == "ins2Lys"
+    assert snp_mut["effect"] == "missense"
+    assert snp_mut["aa_left"] == "Ala"
+    assert snp_mut["aa_right"] == "Val"
 
 
 def test_list_available_schemes_is_readonly_and_resolves_local_scheme(

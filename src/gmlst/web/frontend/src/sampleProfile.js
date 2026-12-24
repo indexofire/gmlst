@@ -87,8 +87,25 @@ export function extractLocusNamesFromTsv(tsvText, metadataFields = []) {
   return loci;
 }
 
+const _DEFAULT_INLINE_MAX_LOCI = 8;
+const _DEFAULT_INLINE_MAX_CHARS = 32;
+const _SUMMARY_CACHE_MAX = 4096;
+const _SUMMARY_CACHE = new Map();
+const _EMPTY_SUMMARY = Object.freeze({
+  total: 0,
+  called: 0,
+  missing: 0,
+  completenessPct: 0,
+  isCompact: true,
+  previewText: "-",
+  compactLabel: "-",
+});
+
 /**
  * Summarize a pipe-separated `profile_key` into compact table-friendly metrics.
+ *
+ * Uses an allocation-free scan for long cgMLST/wgMLST profile keys and a
+ * bounded LRU Map cache so repeated table renders stay O(1).
  *
  * @param {string} profileKey
  * @param {object} [options]
@@ -104,40 +121,73 @@ export function extractLocusNamesFromTsv(tsvText, metadataFields = []) {
  */
 export function summarizeProfileKey(
   profileKey,
-  { inlineMaxLoci = 8, inlineMaxChars = 32 } = {},
+  { inlineMaxLoci = _DEFAULT_INLINE_MAX_LOCI, inlineMaxChars = _DEFAULT_INLINE_MAX_CHARS } = {},
 ) {
   const raw = String(profileKey ?? "");
   if (!raw) {
-    return {
-      total: 0,
-      called: 0,
-      missing: 0,
-      completenessPct: 0,
-      isCompact: true,
-      previewText: "-",
-      compactLabel: "-",
-    };
+    return _EMPTY_SUMMARY;
   }
 
-  const parts = raw.split("|");
-  const total = parts.length;
-  let called = 0;
-  for (let i = 0; i < total; i += 1) {
-    if (parts[i].trim() !== "") {
-      called += 1;
+  const useCache =
+    inlineMaxLoci === _DEFAULT_INLINE_MAX_LOCI &&
+    inlineMaxChars === _DEFAULT_INLINE_MAX_CHARS;
+  if (useCache) {
+    const cached = _SUMMARY_CACHE.get(raw);
+    if (cached !== undefined) {
+      _SUMMARY_CACHE.delete(raw);
+      _SUMMARY_CACHE.set(raw, cached);
+      return cached;
     }
   }
+
+  let total = 0;
+  let called = 0;
+  let isCompact = false;
+  let previewText = "";
+
+  if (raw.length > inlineMaxChars) {
+    // Allocation-free single scan for long cgMLST/wgMLST keys (guaranteed non-compact).
+    total = 1;
+    let hasNonWs = false;
+    const len = raw.length;
+    for (let i = 0; i < len; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code === 124) {
+        if (hasNonWs) {
+          called += 1;
+          hasNonWs = false;
+        }
+        total += 1;
+      } else if (!hasNonWs && code > 32 && code !== 160 && code !== 65279) {
+        hasNonWs = true;
+      }
+    }
+    if (hasNonWs) {
+      called += 1;
+    }
+    isCompact = false;
+    previewText = `${called}/${total}`;
+  } else {
+    const parts = raw.split("|");
+    total = parts.length;
+    for (let i = 0; i < total; i += 1) {
+      if (parts[i].trim() !== "") {
+        called += 1;
+      }
+    }
+    isCompact = total <= inlineMaxLoci && raw.length <= inlineMaxChars;
+    previewText = isCompact
+      ? parts.map((v) => (v.trim() === "" ? "-" : v.trim())).join(" | ")
+      : `${called}/${total}`;
+  }
+
   const missing = total - called;
   const completenessPct = total > 0 ? Math.round((called / total) * 1000) / 10 : 0;
-  const isCompact = total <= inlineMaxLoci && raw.length <= inlineMaxChars;
-  const previewText = isCompact
-    ? parts.map((v) => (v.trim() === "" ? "-" : v.trim())).join(" | ")
-    : `${called}/${total}`;
   const compactLabel = isCompact
     ? previewText
     : `${called}/${total} (${completenessPct.toFixed(completenessPct % 1 === 0 ? 0 : 1)}%)`;
 
-  return {
+  const result = Object.freeze({
     total,
     called,
     missing,
@@ -145,7 +195,16 @@ export function summarizeProfileKey(
     isCompact,
     previewText,
     compactLabel,
-  };
+  });
+
+  if (useCache) {
+    if (_SUMMARY_CACHE.size >= _SUMMARY_CACHE_MAX) {
+      const oldestKey = _SUMMARY_CACHE.keys().next().value;
+      _SUMMARY_CACHE.delete(oldestKey);
+    }
+    _SUMMARY_CACHE.set(raw, result);
+  }
+  return result;
 }
 
 /**

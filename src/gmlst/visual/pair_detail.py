@@ -5,17 +5,22 @@ from __future__ import annotations
 import csv
 import io
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from gmlst.visual.mst_shared import (
+    META_COLUMNS,
     MstNode,
-    _aggregate_profiles,
-    _extract_tsv_sample_labels,
+    _build_metadata_lookup,
+    _detect_non_allele_columns,
+    _lookup_sample_metadata,
+    _merge_metadata,
+    _metadata_fields_for,
     _parse_metadata_text,
-    _parse_rows,
     _sample_key_for,
     _sniff_delimiter,
+    _strip_utf8_bom,
     is_missing,
     normalize_allele,
 )
@@ -57,44 +62,389 @@ def _raw_call_notes(raw_value: str) -> list[str]:
     return notes
 
 
-def _extract_raw_rows_for_samples(
-    tsv_text: str,
+def _iter_tsv_rows(
+    cleaned_text: str,
+    delimiter: str,
+) -> tuple[list[str], Iterator[list[str]]]:
+    """Return ``(header, row_iterator)`` for TSV/CSV text."""
+    reader = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
+    header = next(reader, None)
+    if not header:
+        raise ValueError("TSV must include a header")
+    header[0] = _strip_utf8_bom(header[0])
+    return list(header), reader
+
+
+def _build_single_node(
+    sample: str,
+    cells: list[str],
+    locus_indices: list[int],
+    meta_col_indices: list[tuple[int, str]],
+    metadata_lookup: Any,
+    *,
+    multicopy_as_missing: bool,
+) -> tuple[MstNode, dict[str, str]]:
+    """Build one ``MstNode`` and its raw locus map from a single parsed row."""
+    n_cells = len(cells)
+    profile = tuple(
+        normalize_allele(
+            cells[col] if col < n_cells else "",
+            multicopy_as_missing=multicopy_as_missing,
+        )
+        for col in locus_indices
+    )
+    inline_meta = {
+        field: cells[col].strip()
+        for col, field in meta_col_indices
+        if col < n_cells and cells[col].strip()
+    }
+    metadata = _merge_metadata(
+        inline_meta, _lookup_sample_metadata(sample, metadata_lookup)
+    )
+    profile_key = "|".join("" if is_missing(value) else value for value in profile)
+    node = MstNode(
+        label=sample,
+        profile=profile,
+        metadata=metadata,
+        members=(sample,),
+        profile_key=profile_key,
+    )
+    return node, inline_meta
+
+
+def _aggregate_member_rows(
+    member_rows: list[tuple[str, list[str]]],
     loci: list[str],
-    target_samples: set[str],
-) -> dict[str, dict[str, str]]:
-    """Read raw (undecorated-preserved) locus tokens for the two selected samples."""
-    delimiter = _sniff_delimiter(tsv_text)
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter=delimiter)
-    if not reader.fieldnames:
-        return {}
-    sample_key = _sample_key_for(list(reader.fieldnames))
-    found: dict[str, dict[str, str]] = {}
-    for row in reader:
-        sample = (row.get(sample_key) or "").strip()
-        if sample not in target_samples or sample in found:
+    locus_indices: list[int],
+    meta_col_indices: list[tuple[int, str]],
+    metadata_lookup: Any,
+    *,
+    multicopy_as_missing: bool,
+) -> tuple[MstNode, dict[str, str]]:
+    """Aggregate identical-profile member rows matching ``_aggregate_profiles``."""
+    labels = tuple(sample for sample, _ in member_rows)
+    first_sample, first_cells = member_rows[0]
+    label = first_sample if len(labels) == 1 else f"{first_sample} (+{len(labels) - 1})"
+
+    member_metas: list[dict[str, str]] = []
+    for sample, cells in member_rows:
+        n_cells = len(cells)
+        inline_meta = {
+            field: cells[col].strip()
+            for col, field in meta_col_indices
+            if col < n_cells and cells[col].strip()
+        }
+        member_metas.append(
+            _merge_metadata(
+                inline_meta, _lookup_sample_metadata(sample, metadata_lookup)
+            )
+        )
+
+    metadata = dict(member_metas[0])
+    extra_values: dict[str, list[str]] = {}
+    for meta in member_metas:
+        for key, value in meta.items():
+            if not value:
+                continue
+            vals = extra_values.setdefault(key, [])
+            if value not in vals:
+                vals.append(value)
+    for key, vals in extra_values.items():
+        metadata[key] = " | ".join(vals)
+    if len(labels) > 1:
+        metadata.setdefault("duplicates", str(len(labels)))
+
+    n_first = len(first_cells)
+    first_profile = tuple(
+        normalize_allele(
+            first_cells[col] if col < n_first else "",
+            multicopy_as_missing=multicopy_as_missing,
+        )
+        for col in locus_indices
+    )
+    profile_key = "|".join(
+        "" if is_missing(value) else value for value in first_profile
+    )
+    raw_map = {
+        locus: (first_cells[col].strip() if col < n_first else "")
+        for locus, col in zip(loci, locus_indices, strict=True)
+    }
+    node = MstNode(
+        label=label,
+        profile=first_profile,
+        metadata=metadata,
+        members=labels,
+        profile_key=profile_key,
+    )
+    return node, raw_map
+
+
+def _row_matches_key_tuple(
+    cells: list[str],
+    locus_indices: list[int],
+    target_key: tuple[str, ...],
+    *,
+    multicopy_as_missing: bool,
+) -> bool:
+    """Short-circuiting locus-by-locus check against a normalized profile key tuple."""
+    n_cells = len(cells)
+    for idx, col in enumerate(locus_indices):
+        raw = cells[col] if col < n_cells else ""
+        norm = normalize_allele(raw, multicopy_as_missing=multicopy_as_missing)
+        val = "" if is_missing(norm) else norm
+        if val != target_key[idx]:
+            return False
+    return True
+
+
+def _resolve_pair_nodes_streaming(
+    tsv_text: str,
+    *,
+    left_label: str,
+    right_label: str,
+    multicopy_as_missing: bool,
+    aggregate_profiles: bool,
+    metadata_text: str | None,
+) -> tuple[MstNode, MstNode, list[str], dict[str, str], dict[str, str]]:
+    """Extract the two requested samples (plus siblings if aggregated) in O(N+L)."""
+    cleaned_text = _strip_utf8_bom(tsv_text)
+    delimiter = _sniff_delimiter(cleaned_text)
+    use_fast_tab = delimiter == "\t" and '"' not in cleaned_text
+
+    left_req = left_label.strip()
+    right_req = right_label.strip()
+    left_base = strip_aggregated_suffix(left_req)
+    right_base = strip_aggregated_suffix(right_req)
+    raw_lines: list[str] = []
+
+    if use_fast_tab:
+        raw_lines = cleaned_text.splitlines()
+        if not raw_lines:
+            raise ValueError("TSV must include a header")
+        header_line = raw_lines[0]
+        if not header_line.strip():
+            raise ValueError("TSV must include a header")
+        fieldnames = header_line.split("\t")
+        fieldnames[0] = _strip_utf8_bom(fieldnames[0])
+    else:
+        fieldnames, _ = _iter_tsv_rows(cleaned_text, delimiter)
+
+    sample_key = _sample_key_for(fieldnames)
+    col_index_by_name = {name: i for i, name in enumerate(fieldnames)}
+    sample_idx = col_index_by_name[sample_key]
+    raw_loci = [
+        (col_index_by_name[name], name)
+        for name in fieldnames
+        if name not in META_COLUMNS and name != sample_key
+    ]
+    # Deduplicate while preserving column order (matching DictReader keys).
+    seen_locus_names: set[str] = set()
+    unique_raw_loci: list[tuple[int, str]] = []
+    for col_idx, name in raw_loci:
+        if name not in seen_locus_names:
+            seen_locus_names.add(name)
+            unique_raw_loci.append((col_idx, name))
+
+    seen_labels: set[str] = set()
+    sample_labels: list[str] = []
+    preview_rows: list[list[str]] = []
+    left_exact_row: tuple[str, list[str]] | None = None
+    left_base_row: tuple[str, list[str]] | None = None
+    right_exact_row: tuple[str, list[str]] | None = None
+    right_base_row: tuple[str, list[str]] | None = None
+
+    wanted_samples = {s for s in (left_req, left_base, right_req, right_base) if s}
+
+    if use_fast_tab:
+        for line in raw_lines[1:]:
+            if not line:
+                continue
+            if sample_idx == 0 and len(preview_rows) >= 20:
+                tab_pos = line.find("\t")
+                sample = (line[:tab_pos] if tab_pos >= 0 else line).strip()
+                if not sample:
+                    continue
+                if sample in seen_labels:
+                    raise ValueError(f"Duplicate sample ID: {sample!r}")
+                seen_labels.add(sample)
+                sample_labels.append(sample)
+                if sample not in wanted_samples:
+                    continue
+                cells = line.split("\t")
+            else:
+                cells = line.split("\t")
+                sample = cells[sample_idx].strip() if sample_idx < len(cells) else ""
+                if not sample:
+                    continue
+                if sample in seen_labels:
+                    raise ValueError(f"Duplicate sample ID: {sample!r}")
+                seen_labels.add(sample)
+                sample_labels.append(sample)
+                if len(preview_rows) < 20:
+                    preview_rows.append(cells)
+                if sample not in wanted_samples:
+                    continue
+            if left_req and sample == left_req and left_exact_row is None:
+                left_exact_row = (sample, cells)
+            if left_base and sample == left_base and left_base_row is None:
+                left_base_row = (sample, cells)
+            if right_req and sample == right_req and right_exact_row is None:
+                right_exact_row = (sample, cells)
+            if right_base and sample == right_base and right_base_row is None:
+                right_base_row = (sample, cells)
+    else:
+        reader = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
+        next(reader, None)
+        for cells in reader:
+            sample = cells[sample_idx].strip() if sample_idx < len(cells) else ""
+            if not sample:
+                continue
+            if sample in seen_labels:
+                raise ValueError(f"Duplicate sample ID: {sample!r}")
+            seen_labels.add(sample)
+            sample_labels.append(sample)
+            if len(preview_rows) < 20:
+                preview_rows.append(cells)
+            if sample not in wanted_samples:
+                continue
+            if left_req and sample == left_req and left_exact_row is None:
+                left_exact_row = (sample, cells)
+            if left_base and sample == left_base and left_base_row is None:
+                left_base_row = (sample, cells)
+            if right_req and sample == right_req and right_exact_row is None:
+                right_exact_row = (sample, cells)
+            if right_base and sample == right_base and right_base_row is None:
+                right_base_row = (sample, cells)
+
+    loci_names = [name for _, name in unique_raw_loci]
+    auto_meta: set[str] = set()
+    if preview_rows and len(loci_names) > 1:
+        preview_dicts = [
+            {
+                name: (cells[col] if col < len(cells) else "")
+                for col, name in unique_raw_loci
+            }
+            for cells in preview_rows
+        ]
+        auto_meta = _detect_non_allele_columns(preview_dicts, loci_names)
+
+    loci = [name for _, name in unique_raw_loci if name not in auto_meta]
+    locus_indices = [col for col, name in unique_raw_loci if name not in auto_meta]
+    if not loci:
+        raise ValueError("No locus columns detected in TSV")
+    if not sample_labels:
+        raise ValueError("No sample rows found")
+
+    left_match = left_exact_row if left_exact_row is not None else left_base_row
+    right_match = right_exact_row if right_exact_row is not None else right_base_row
+    if left_match is None or right_match is None:
+        raise ValueError("Requested labels not found in profile input")
+
+    metadata_by_sample, extra_meta_fields = _parse_metadata_text(
+        metadata_text,
+        sample_labels=sample_labels
+        if (metadata_text and metadata_text.strip())
+        else None,
+    )
+    metadata_fields = _metadata_fields_for(fieldnames, sample_key)
+    metadata_fields.extend(
+        field for field in extra_meta_fields if field not in metadata_fields
+    )
+    metadata_fields.extend(field for field in auto_meta if field not in metadata_fields)
+    meta_col_indices = [
+        (col_index_by_name[field], field)
+        for field in metadata_fields
+        if field in col_index_by_name
+    ]
+    metadata_lookup = _build_metadata_lookup(metadata_by_sample)
+
+    left_sample, left_cells = left_match
+    right_sample, right_cells = right_match
+    left_single, _ = _build_single_node(
+        left_sample,
+        left_cells,
+        locus_indices,
+        meta_col_indices,
+        metadata_lookup,
+        multicopy_as_missing=multicopy_as_missing,
+    )
+    right_single, _ = _build_single_node(
+        right_sample,
+        right_cells,
+        locus_indices,
+        meta_col_indices,
+        metadata_lookup,
+        multicopy_as_missing=multicopy_as_missing,
+    )
+
+    if not aggregate_profiles:
+        n_l = len(left_cells)
+        n_r = len(right_cells)
+        raw_left_map = {
+            locus: (left_cells[col].strip() if col < n_l else "")
+            for locus, col in zip(loci, locus_indices, strict=True)
+        }
+        raw_right_map = {
+            locus: (right_cells[col].strip() if col < n_r else "")
+            for locus, col in zip(loci, locus_indices, strict=True)
+        }
+        return left_single, right_single, loci, raw_left_map, raw_right_map
+
+    left_key_tuple = tuple("" if is_missing(v) else v for v in left_single.profile)
+    right_key_tuple = tuple("" if is_missing(v) else v for v in right_single.profile)
+    same_group = left_key_tuple == right_key_tuple
+
+    left_members: list[tuple[str, list[str]]] = []
+    right_members: list[tuple[str, list[str]]] = []
+
+    if use_fast_tab:
+        row_iter: Any = (line.split("\t") for line in raw_lines[1:] if line)
+    else:
+        reader2 = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
+        next(reader2, None)
+        row_iter = reader2
+
+    for cells in row_iter:
+        sample = cells[sample_idx].strip() if sample_idx < len(cells) else ""
+        if not sample:
             continue
-        found[sample] = {locus: (row.get(locus) or "").strip() for locus in loci}
-        if len(found) == len(target_samples):
-            break
-    return found
+        if _row_matches_key_tuple(
+            cells,
+            locus_indices,
+            left_key_tuple,
+            multicopy_as_missing=multicopy_as_missing,
+        ):
+            left_members.append((sample, cells))
+            if same_group:
+                right_members.append((sample, cells))
+                continue
+        if not same_group and _row_matches_key_tuple(
+            cells,
+            locus_indices,
+            right_key_tuple,
+            multicopy_as_missing=multicopy_as_missing,
+        ):
+            right_members.append((sample, cells))
 
-
-def _match_node(nodes: list[MstNode], requested: str) -> MstNode | None:
-    target = requested.strip()
-    if not target:
-        return None
-    for node in nodes:
-        if node.label == target:
-            return node
-    for node in nodes:
-        if target in node.members:
-            return node
-    base = strip_aggregated_suffix(target)
-    if base != target:
-        for node in nodes:
-            if node.label == base or base in node.members:
-                return node
-    return None
+    left_node, raw_left_map = _aggregate_member_rows(
+        left_members,
+        loci,
+        locus_indices,
+        meta_col_indices,
+        metadata_lookup,
+        multicopy_as_missing=multicopy_as_missing,
+    )
+    if same_group:
+        return left_node, left_node, loci, raw_left_map, dict(raw_left_map)
+    right_node, raw_right_map = _aggregate_member_rows(
+        right_members,
+        loci,
+        locus_indices,
+        meta_col_indices,
+        metadata_lookup,
+        multicopy_as_missing=multicopy_as_missing,
+    )
+    return left_node, right_node, loci, raw_left_map, raw_right_map
 
 
 def build_pair_detail_from_tsv(
@@ -120,33 +470,19 @@ def build_pair_detail_from_tsv(
             f"({MAX_ALLELE_FASTA_CHARS} chars)"
         )
 
-    sample_labels = (
-        _extract_tsv_sample_labels(tsv_text)
-        if metadata_text and metadata_text.strip()
-        else None
+    left_node, right_node, loci, raw_left_map, raw_right_map = (
+        _resolve_pair_nodes_streaming(
+            tsv_text,
+            left_label=left_label,
+            right_label=right_label,
+            multicopy_as_missing=multicopy_as_missing,
+            aggregate_profiles=aggregate_profiles,
+            metadata_text=metadata_text,
+        )
     )
-    metadata_by_sample, extra_meta_fields = _parse_metadata_text(
-        metadata_text, sample_labels=sample_labels
-    )
-    nodes, loci, _metadata_fields = _parse_rows(
-        tsv_text,
-        metadata_by_sample=metadata_by_sample,
-        extra_metadata_fields=extra_meta_fields,
-        multicopy_as_missing=multicopy_as_missing,
-    )
-    if aggregate_profiles:
-        nodes, _breakdowns = _aggregate_profiles(nodes)
-
-    left_node = _match_node(nodes, left_label)
-    right_node = _match_node(nodes, right_label)
-    if left_node is None or right_node is None:
-        raise ValueError("Requested labels not found in profile input")
 
     left_rep = left_node.members[0] if left_node.members else left_node.label
     right_rep = right_node.members[0] if right_node.members else right_node.label
-    raw_rows = _extract_raw_rows_for_samples(tsv_text, loci, {left_rep, right_rep})
-    raw_left_map = raw_rows.get(left_rep, {})
-    raw_right_map = raw_rows.get(right_rep, {})
 
     total_loci = len(loci)
     comparable_loci = 0

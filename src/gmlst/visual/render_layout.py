@@ -373,6 +373,93 @@ def build_spanning_forest(
     return component_roots, parent_of, children, link_weight_by_child
 
 
+def resolve_collapsed_node_ids(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    parent_of: dict[int, int],
+    *,
+    collapsed_nodes: dict[str, Any] | None = None,
+    collapse_threshold: float = 0.0,
+) -> set[int]:
+    """Resolve manual and threshold-based collapsed parent node IDs.
+
+    Mirrors ``visualLayout.js:resolveCollapsedNodeSet``: any node whose
+    parent tree edge exceeds *collapse_threshold* causes its parent to collapse.
+    """
+    collapsed: set[int] = set()
+    if collapsed_nodes:
+        for raw_id, flag in collapsed_nodes.items():
+            if flag:
+                try:
+                    collapsed.add(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+    thresh = float(collapse_threshold or 0.0)
+    if thresh <= 0.0 or not nodes or not edges or not parent_of:
+        return collapsed
+
+    edge_by_pair: dict[tuple[int, int], dict[str, Any]] = {}
+    for edge in edges:
+        src = int(edge["source"])
+        tgt = int(edge["target"])
+        pair = (src, tgt) if src < tgt else (tgt, src)
+        edge_by_pair[pair] = edge
+
+    for node in nodes:
+        nid = int(node["id"])
+        if nid in collapsed:
+            continue
+        par = parent_of.get(nid, -1)
+        if par == -1:
+            continue
+        pair = (nid, par) if nid < par else (par, nid)
+        edge = edge_by_pair.get(pair)
+        if edge is not None and float(edge.get("weight", 0.0)) > thresh:
+            collapsed.add(par)
+    return collapsed
+
+
+def prune_collapsed_subtrees(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    parent_of: dict[int, int],
+    collapsed_ids: set[int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Remove strict descendants of *collapsed_ids* from *nodes* and *edges*."""
+    if not collapsed_ids:
+        return nodes, edges
+
+    child_map: dict[int, list[int]] = {}
+    for edge in edges:
+        src = int(edge["source"])
+        tgt = int(edge["target"])
+        if parent_of.get(src) == tgt:
+            child_map.setdefault(tgt, []).append(src)
+        if parent_of.get(tgt) == src:
+            child_map.setdefault(src, []).append(tgt)
+
+    removed: set[int] = set()
+    queue: deque[int] = deque()
+    for cid in collapsed_ids:
+        queue.extend(child_map.get(cid, ()))
+    while queue:
+        curr = queue.popleft()
+        if curr in removed:
+            continue
+        removed.add(curr)
+        queue.extend(child_map.get(curr, ()))
+
+    if not removed:
+        return nodes, edges
+    kept_nodes = [n for n in nodes if int(n["id"]) not in removed]
+    kept_edges = [
+        e
+        for e in edges
+        if int(e["source"]) not in removed and int(e["target"]) not in removed
+    ]
+    return kept_nodes, kept_edges
+
+
 def _compute_leaf_counts(
     component_roots: list[int],
     children: dict[int, list[int]],

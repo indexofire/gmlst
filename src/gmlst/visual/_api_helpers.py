@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
+from collections import OrderedDict
 from typing import Any
 
 from flask import request
@@ -14,6 +17,89 @@ from werkzeug.exceptions import (
 EXPORT_SCHEMA_VERSION = "gmlst-visual-export-v1"
 _BOOL_TRUE = {"1", "true", "yes", "on"}
 _BOOL_FALSE = {"0", "false", "no", "off"}
+_API_CACHE_MAX_ENTRIES = 8
+_API_CACHE_MAX_INPUT_BYTES = 64 * 1024 * 1024
+
+
+class _VisualApiCache:
+    """Thread-safe bounded LRU cache for heavy unclustered MST / matrix builds."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _API_CACHE_MAX_ENTRIES,
+        max_input_bytes: int = _API_CACHE_MAX_INPUT_BYTES,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._max_input_bytes = max(0, int(max_input_bytes))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[bytes, tuple[int, Any]] = OrderedDict()
+        self._total_bytes = 0
+
+    def make_key(
+        self,
+        endpoint: str,
+        params: tuple[object, ...],
+        tsv_text: str,
+        metadata_text: str,
+    ) -> tuple[bytes, int] | None:
+        """Return ``(digest, input_bytes)`` or ``None`` when input exceeds cap."""
+        tsv_bytes = tsv_text.encode("utf-8")
+        meta_bytes = metadata_text.encode("utf-8") if metadata_text else b""
+        input_bytes = len(tsv_bytes) + len(meta_bytes)
+        if input_bytes > self._max_input_bytes:
+            return None
+        hasher = hashlib.blake2b(digest_size=32)
+        hasher.update(endpoint.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(repr(params).encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(len(tsv_bytes)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(hashlib.blake2b(tsv_bytes, digest_size=32).digest())
+        hasher.update(b"\x00")
+        hasher.update(str(len(meta_bytes)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(hashlib.blake2b(meta_bytes, digest_size=32).digest())
+        return hasher.digest(), input_bytes
+
+    def get(self, key: bytes) -> Any | None:
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                return None
+            self._entries.move_to_end(key)
+            return hit[1]
+
+    def put(self, key: bytes, input_bytes: int, value: Any) -> None:
+        if input_bytes > self._max_input_bytes:
+            return
+        with self._lock:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._total_bytes -= existing[0]
+            self._entries[key] = (input_bytes, value)
+            self._total_bytes += input_bytes
+            while len(self._entries) > self._max_entries or (
+                self._total_bytes > self._max_input_bytes and len(self._entries) > 1
+            ):
+                _old_k, (old_bytes, _old_v) = self._entries.popitem(last=False)
+                self._total_bytes -= old_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+
+_MST_API_CACHE = _VisualApiCache()
+_MATRIX_API_CACHE = _VisualApiCache()
+
+
+def clear_visual_api_caches() -> None:
+    """Clear Flask visual API MST and distance-matrix build caches."""
+    _MST_API_CACHE.clear()
+    _MATRIX_API_CACHE.clear()
 
 
 def _check_chunked_body_limit() -> None:

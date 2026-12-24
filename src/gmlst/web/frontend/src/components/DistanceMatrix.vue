@@ -28,7 +28,7 @@ export default {
     colorBy: { type: String, default: "" },
     colorScheme: { type: String, default: "okabe-ito" },
     isDark: { type: Boolean, default: false },
-    renderLimit: { type: Number, default: 200 },
+    renderLimit: { type: Number, default: 500 },
     pairDetail: { type: Object, default: null },
     pairDetailLoading: { type: Boolean, default: false },
     pairDetailError: { type: String, default: "" },
@@ -132,6 +132,20 @@ export default {
     cellPx() {
       return DENSITY_PX[this.density] || 36;
     },
+    canvasSizePx() {
+      return this.orderedView.labels.length * this.cellPx;
+    },
+    hoverCellTooltip() {
+      if (this.hoverRow < 0 || this.hoverCol < 0) return "";
+      const { labels, matrix } = this.orderedView;
+      if (this.hoverRow >= labels.length || this.hoverCol >= labels.length) return "";
+      if (!this.isCellVisible(this.hoverRow, this.hoverCol)) return "";
+      return this.cellTitle(
+        labels[this.hoverRow],
+        labels[this.hoverCol],
+        matrix[this.hoverRow][this.hoverCol],
+      );
+    },
     gridStyleVars() {
       return {
         "--dm-cell": `${this.cellPx}px`,
@@ -152,6 +166,57 @@ export default {
         pairs: tr.pairCount,
       });
     },
+  },
+  watch: {
+    orderedView() {
+      this.clearHover();
+      this.scheduleCanvasDraw();
+    },
+    palette() {
+      this.scheduleCanvasDraw();
+    },
+    scaleMode() {
+      this.scheduleCanvasDraw();
+    },
+    triangleMode() {
+      this.scheduleCanvasDraw();
+    },
+    density() {
+      this.scheduleCanvasDraw();
+    },
+    showNumbers() {
+      this.scheduleCanvasDraw();
+    },
+    isDark() {
+      this.scheduleCanvasDraw();
+    },
+    parsedThreshold() {
+      this.scheduleCanvasDraw();
+    },
+    aboveThresholdMode() {
+      this.scheduleCanvasDraw();
+    },
+    selectedLeftLabel() {
+      this.scheduleCanvasDraw();
+    },
+    selectedRightLabel() {
+      this.scheduleCanvasDraw();
+    },
+    hoverRow() {
+      this.scheduleCanvasDraw();
+    },
+    hoverCol() {
+      this.scheduleCanvasDraw();
+    },
+  },
+  mounted() {
+    this.scheduleCanvasDraw();
+  },
+  beforeUnmount() {
+    if (this._canvasDrawRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._canvasDrawRaf);
+      this._canvasDrawRaf = null;
+    }
   },
   methods: {
     t(key, params) {
@@ -202,6 +267,205 @@ export default {
     clearHover() {
       this.hoverRow = -1;
       this.hoverCol = -1;
+    },
+    canvasCoordsToCell(offsetX, offsetY) {
+      const n = this.orderedView.labels.length;
+      const cell = this.cellPx;
+      if (!n || cell <= 0) return null;
+      const col = Math.floor(offsetX / cell);
+      const row = Math.floor(offsetY / cell);
+      if (row < 0 || row >= n || col < 0 || col >= n) return null;
+      if (!this.isCellVisible(row, col)) return null;
+      return { row, col };
+    },
+    onCanvasMouseMove(event) {
+      const canvas = this.$refs.matrixCanvas;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const hit = this.canvasCoordsToCell(
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+      );
+      if (!hit) {
+        if (this.hoverRow !== -1 || this.hoverCol !== -1) {
+          this.clearHover();
+        }
+        return;
+      }
+      if (this.hoverRow !== hit.row || this.hoverCol !== hit.col) {
+        this.hoverRow = hit.row;
+        this.hoverCol = hit.col;
+      }
+    },
+    onCanvasClick(event) {
+      const canvas = this.$refs.matrixCanvas;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const hit = this.canvasCoordsToCell(
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+      );
+      if (hit) {
+        this.onCellClick(hit.row, hit.col);
+      }
+    },
+    scheduleCanvasDraw() {
+      if (this._canvasDrawRaf) return;
+      const run = () => {
+        this._canvasDrawRaf = null;
+        this.drawMatrixCanvas();
+      };
+      if (typeof requestAnimationFrame === "function") {
+        this._canvasDrawRaf = requestAnimationFrame(run);
+      } else {
+        this.$nextTick(run);
+      }
+    },
+    drawMatrixCanvas() {
+      const canvas = this.$refs.matrixCanvas;
+      const { labels, matrix } = this.orderedView;
+      const n = labels.length;
+      if (!canvas || !n) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const cell = this.cellPx;
+      const cssSize = n * cell;
+      const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+      const targetW = Math.max(1, Math.round(cssSize * dpr));
+      const targetH = Math.max(1, Math.round(cssSize * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssSize, cssSize);
+
+      const gridBorder = this.isDark ? "#0f172a" : "#ffffff";
+      const crosshairTint = this.isDark
+        ? "rgba(255, 255, 255, 0.09)"
+        : "rgba(37, 99, 235, 0.08)";
+      const withinStroke = this.isDark
+        ? "rgba(226, 232, 240, 0.22)"
+        : "rgba(15, 23, 42, 0.16)";
+      const hoverStroke = this.isDark ? "#f8fafc" : "#0f172a";
+      const selectedStroke = "#2563eb";
+      const drawNumbers = this.showNumbers && cell >= 22;
+
+      const visualCache = new Map();
+      const diagVis = matrixCellVisual(0, this.displayMaxValue, {
+        isDiagonal: true,
+        threshold: this.parsedThreshold,
+        aboveThresholdMode: this.aboveThresholdMode,
+        palette: this.palette,
+        scaleMode: this.scaleMode,
+        isDark: this.isDark,
+      });
+      const getVis = (val) => {
+        let hit = visualCache.get(val);
+        if (hit === undefined) {
+          hit = matrixCellVisual(val, this.displayMaxValue, {
+            isDiagonal: false,
+            threshold: this.parsedThreshold,
+            aboveThresholdMode: this.aboveThresholdMode,
+            palette: this.palette,
+            scaleMode: this.scaleMode,
+            isDark: this.isDark,
+          });
+          visualCache.set(val, hit);
+        }
+        return hit;
+      };
+
+      const selLeftIdx = this.selectedLeftLabel ? labels.indexOf(this.selectedLeftLabel) : -1;
+      const selRightIdx = this.selectedRightLabel ? labels.indexOf(this.selectedRightLabel) : -1;
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const fontPx = cell <= 26 ? 10 : 11;
+
+      for (let r = 0; r < n; r += 1) {
+        const row = matrix[r];
+        const y = r * cell;
+        const cStart = this.triangleMode === "upper" ? r : 0;
+        const cEnd = this.triangleMode === "lower" ? r + 1 : n;
+        for (let c = cStart; c < cEnd; c += 1) {
+          const x = c * cell;
+          const isDiag = r === c;
+          const val = row[c];
+          const vis = isDiag ? diagVis : getVis(val);
+
+          ctx.globalAlpha = vis.dimmed ? 0.26 : vis.masked ? 0.55 : 1;
+          ctx.fillStyle = vis.bg;
+          ctx.fillRect(x, y, cell, cell);
+
+          if (isDiag) {
+            ctx.strokeStyle = "rgba(148, 163, 184, 0.26)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x + 2, y + cell - 2);
+            ctx.lineTo(x + cell - 2, y + 2);
+            ctx.stroke();
+          }
+
+          if (
+            !isDiag &&
+            !vis.masked &&
+            (this.hoverRow === r || this.hoverCol === c)
+          ) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = crosshairTint;
+            ctx.fillRect(x, y, cell, cell);
+          }
+
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = gridBorder;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+
+          if (!isDiag && vis.withinThreshold) {
+            ctx.strokeStyle = withinStroke;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x + 1.5, y + 1.5, cell - 3, cell - 3);
+          }
+
+          if (vis.masked) {
+            ctx.fillStyle = vis.fg;
+            ctx.font = `400 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            ctx.fillText("·", x + cell / 2, y + cell / 2);
+          } else if (drawNumbers) {
+            ctx.globalAlpha = vis.dimmed ? 0.35 : 1;
+            ctx.fillStyle = vis.fg;
+            ctx.font = `${vis.withinThreshold ? 700 : 600} ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            ctx.fillText(String(val), x + cell / 2, y + cell / 2);
+            ctx.globalAlpha = 1;
+          }
+
+          if (
+            selLeftIdx >= 0 &&
+            selRightIdx >= 0 &&
+            ((r === selLeftIdx && c === selRightIdx) ||
+              (r === selRightIdx && c === selLeftIdx))
+          ) {
+            ctx.strokeStyle = selectedStroke;
+            ctx.lineWidth = 2.5;
+            ctx.strokeRect(x + 1.5, y + 1.5, cell - 3, cell - 3);
+          }
+        }
+      }
+
+      if (
+        this.hoverRow >= 0 &&
+        this.hoverCol >= 0 &&
+        this.hoverRow !== this.hoverCol &&
+        this.isCellVisible(this.hoverRow, this.hoverCol)
+      ) {
+        const hx = this.hoverCol * cell;
+        const hy = this.hoverRow * cell;
+        ctx.strokeStyle = hoverStroke;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(hx + 1, hy + 1, cell - 2, cell - 2);
+      }
     },
     exportFilteredMatrixTsv() {
       const { labels, matrix } = this.orderedView;
@@ -357,16 +621,16 @@ export default {
           </button>
         </div>
 
-        <table v-else class="dm-table">
-          <thead>
-            <tr>
-              <th class="dm-corner" :style="{ zIndex: orderedView.labels.length + 12 }">
-                <span>{{ t("matrix.cornerSamples", { count: orderedView.labels.length }) }}</span>
-              </th>
-              <th
+        <div v-else class="dm-canvas-grid">
+          <div class="dm-canvas-header-row">
+            <div class="dm-corner dm-canvas-corner">
+              <span>{{ t("matrix.cornerSamples", { count: orderedView.labels.length }) }}</span>
+            </div>
+            <div class="dm-canvas-col-strip">
+              <div
                 v-for="(colLabel, cIdx) in orderedView.labels"
                 :key="`col-${colLabel}`"
-                class="dm-col-head"
+                class="dm-col-head dm-canvas-col-head"
                 :class="{
                   hovered: hoverCol === cIdx,
                   selected: colLabel === selectedLeftLabel || colLabel === selectedRightLabel,
@@ -382,71 +646,51 @@ export default {
                   ></span>
                   <span class="dm-col-text">{{ colLabel }}</span>
                 </div>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="(row, rIdx) in orderedView.matrix"
-              :key="`row-${orderedView.labels[rIdx]}`"
-            >
-              <th
-                class="dm-row-head"
+              </div>
+            </div>
+          </div>
+
+          <div class="dm-canvas-body-row">
+            <div class="dm-canvas-row-strip">
+              <div
+                v-for="(rowLabel, rIdx) in orderedView.labels"
+                :key="`row-${rowLabel}`"
+                class="dm-row-head dm-canvas-row-head"
                 :class="{
                   hovered: hoverRow === rIdx,
-                  selected:
-                    orderedView.labels[rIdx] === selectedLeftLabel ||
-                    orderedView.labels[rIdx] === selectedRightLabel,
+                  selected: rowLabel === selectedLeftLabel || rowLabel === selectedRightLabel,
                 }"
-                :title="orderedView.labels[rIdx]"
+                :title="rowLabel"
               >
                 <span
-                  v-if="annotationMap.get(orderedView.labels[rIdx])?.segments?.length"
+                  v-if="annotationMap.get(rowLabel)?.segments?.length"
                   class="dm-meta-strip"
-                  :title="`${colorBy}: ${annotationMap.get(orderedView.labels[rIdx]).value}`"
+                  :title="`${colorBy}: ${annotationMap.get(rowLabel).value}`"
                 >
                   <span
-                    v-for="(seg, sIdx) in annotationMap.get(orderedView.labels[rIdx]).segments"
+                    v-for="(seg, sIdx) in annotationMap.get(rowLabel).segments"
                     :key="sIdx"
                     class="dm-meta-seg"
                     :style="{ background: seg.color }"
                   ></span>
                 </span>
-                <span class="dm-row-text">{{ orderedView.labels[rIdx] }}</span>
-              </th>
-              <td
-                v-for="(val, cIdx) in row"
-                :key="`${rIdx}-${cIdx}`"
-                class="dm-td"
-                :class="{
-                  'is-crosshair': hoverRow === rIdx || hoverCol === cIdx,
-                }"
-                @mouseenter="onHoverCell(rIdx, cIdx)"
-              >
-                <div
-                  v-if="isCellVisible(rIdx, cIdx)"
-                  class="dm-tile"
-                  :class="{
-                    'is-diagonal': rIdx === cIdx,
-                    'is-dimmed': cellVisual(rIdx, cIdx, val).dimmed,
-                    'is-masked': cellVisual(rIdx, cIdx, val).masked,
-                    'is-within': cellVisual(rIdx, cIdx, val).withinThreshold,
-                    'is-selected': isSelectedCell(orderedView.labels[rIdx], orderedView.labels[cIdx]),
-                  }"
-                  :style="{
-                    backgroundColor: cellVisual(rIdx, cIdx, val).bg,
-                    color: cellVisual(rIdx, cIdx, val).fg,
-                  }"
-                  :title="cellTitle(orderedView.labels[rIdx], orderedView.labels[cIdx], val)"
-                  @click="onCellClick(rIdx, cIdx)"
-                >
-                  <template v-if="cellVisual(rIdx, cIdx, val).masked">·</template>
-                  <template v-else-if="showNumbers">{{ val }}</template>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+                <span class="dm-row-text">{{ rowLabel }}</span>
+              </div>
+            </div>
+
+            <div class="dm-canvas-wrap">
+              <canvas
+                ref="matrixCanvas"
+                class="dm-canvas"
+                :style="{ width: `${canvasSizePx}px`, height: `${canvasSizePx}px` }"
+                :title="hoverCellTooltip"
+                @mousemove="onCanvasMouseMove"
+                @mouseleave="clearHover"
+                @click="onCanvasClick"
+              ></canvas>
+            </div>
+          </div>
+        </div>
       </div>
 
       <PairDetailDrawer

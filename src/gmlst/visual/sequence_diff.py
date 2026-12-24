@@ -483,6 +483,38 @@ def _align_sequences(seq_left: str, seq_right: str) -> tuple[str, str]:
     return "".join(out_left), "".join(out_right)
 
 
+_BACTERIAL_START_CODONS = frozenset({"ATG", "GTG", "TTG", "CTG", "ATT", "ATC", "ATA"})
+
+
+def _translate_codon(codon: str, *, is_start: bool = False) -> str | None:
+    """Translate a triplet under NCBI Table 11 (bacterial start codons -> Met)."""
+    if is_start and codon in _BACTERIAL_START_CODONS:
+        return "Met"
+    return _CODON_TABLE.get(codon)
+
+
+def _all_indels_in_frame(aligned_left: str, aligned_right: str) -> bool:
+    """Return True when every gap run in both aligned strings has length % 3 == 0."""
+    n = len(aligned_left)
+    i = 0
+    while i < n:
+        if aligned_left[i] == "-":
+            start = i
+            while i < n and aligned_left[i] == "-":
+                i += 1
+            if (i - start) % 3 != 0:
+                return False
+        elif aligned_right[i] == "-":
+            start = i
+            while i < n and aligned_right[i] == "-":
+                i += 1
+            if (i - start) % 3 != 0:
+                return False
+        else:
+            i += 1
+    return True
+
+
 def _gc_pct(sequence: str) -> float:
     if not sequence:
         return 0.0
@@ -512,15 +544,20 @@ def compare_allele_sequences(
     mutations: list[dict[str, Any]] = []
     mutations_truncated = False
 
-    in_frame = (
-        len(clean_left) == len(clean_right)
-        and len(clean_left) > 0
+    cds_mod3 = (
+        len(clean_left) > 0
+        and len(clean_right) > 0
         and len(clean_left) % 3 == 0
-        and "-" not in aligned_left
-        and "-" not in aligned_right
+        and len(clean_right) % 3 == 0
+    )
+    in_frame = cds_mod3 and _all_indels_in_frame(aligned_left, aligned_right)
+    has_bacterial_start = cds_mod3 and (
+        clean_left[:3] in _BACTERIAL_START_CODONS
+        or clean_right[:3] in _BACTERIAL_START_CODONS
     )
 
     left_pos = 0
+    right_pos = 0
     idx = 0
     while idx < align_len:
         b1 = aligned_left[idx]
@@ -528,6 +565,7 @@ def compare_allele_sequences(
         if b1 == b2 and b1 != "-":
             matches += 1
             left_pos += 1
+            right_pos += 1
             midline_chars.append("|")
             idx += 1
             continue
@@ -536,6 +574,7 @@ def compare_allele_sequences(
             indel_events += 1
             start_col = idx + 1
             start_left_pos = left_pos + 1
+            start_right_pos = right_pos + 1
             is_insertion = b1 == "-"
             seg_l: list[str] = []
             seg_r: list[str] = []
@@ -545,6 +584,8 @@ def compare_allele_sequences(
             ):
                 if aligned_left[idx] != "-":
                     left_pos += 1
+                if aligned_right[idx] != "-":
+                    right_pos += 1
                 seg_l.append(aligned_left[idx])
                 seg_r.append(aligned_right[idx])
                 midline_chars.append(" ")
@@ -554,22 +595,82 @@ def compare_allele_sequences(
             if len(mutations) < _MAX_MUTATIONS:
                 kind = "insertion" if is_insertion else "deletion"
                 prefix = "ins" if is_insertion else "del"
-                mutations.append(
-                    {
-                        "pos": start_left_pos,
-                        "align_pos": start_col,
-                        "left_base": "".join(seg_l).replace("-", "") or "-",
-                        "right_base": "".join(seg_r).replace("-", "") or "-",
-                        "length": run_len,
-                        "kind": kind,
-                        "label": f"{prefix}{start_left_pos}_{run_len}bp",
-                    }
-                )
+                indel_entry: dict[str, Any] = {
+                    "pos": start_left_pos,
+                    "align_pos": start_col,
+                    "left_base": "".join(seg_l).replace("-", "") or "-",
+                    "right_base": "".join(seg_r).replace("-", "") or "-",
+                    "length": run_len,
+                    "kind": kind,
+                    "label": f"{prefix}{start_left_pos}_{run_len}bp",
+                }
+                if (
+                    cds_mod3
+                    and run_len % 3 == 0
+                    and (start_left_pos - 1) % 3 == 0
+                    and (start_right_pos - 1) % 3 == 0
+                ):
+                    indel_seq = (
+                        indel_entry["right_base"]
+                        if is_insertion
+                        else indel_entry["left_base"]
+                    )
+                    codon_start_idx = (start_left_pos - 1) // 3
+                    codon_num = codon_start_idx + 1
+                    n_codons = run_len // 3
+                    aas: list[str] = []
+                    valid_aas = True
+                    for c_off in range(n_codons):
+                        trip = indel_seq[c_off * 3 : (c_off + 1) * 3]
+                        aa = _translate_codon(
+                            trip,
+                            is_start=(
+                                codon_start_idx + c_off == 0 and has_bacterial_start
+                            ),
+                        )
+                        if aa is None:
+                            valid_aas = False
+                            break
+                        aas.append(aa)
+                    if valid_aas and aas:
+                        aa_str = "".join(aas)
+                        if is_insertion:
+                            indel_entry.update(
+                                {
+                                    "codon_pos": codon_num,
+                                    "codon_left": "-" * run_len,
+                                    "codon_right": indel_seq,
+                                    "aa_left": "-",
+                                    "aa_right": aa_str,
+                                    "effect": "inframe_insertion",
+                                    "aa_change": f"ins{codon_num}{aa_str}",
+                                }
+                            )
+                        else:
+                            end_codon = codon_num + n_codons - 1
+                            aa_change = (
+                                f"{aas[0]}{codon_num}del"
+                                if n_codons == 1
+                                else f"{aas[0]}{codon_num}_{aas[-1]}{end_codon}del"
+                            )
+                            indel_entry.update(
+                                {
+                                    "codon_pos": codon_num,
+                                    "codon_left": indel_seq,
+                                    "codon_right": "-" * run_len,
+                                    "aa_left": aa_str,
+                                    "aa_right": "-",
+                                    "effect": "inframe_deletion",
+                                    "aa_change": aa_change,
+                                }
+                            )
+                mutations.append(indel_entry)
             else:
                 mutations_truncated = True
             continue
 
         left_pos += 1
+        right_pos += 1
         snp_count += 1
         if (b1, b2) in _TRANSITIONS:
             transitions += 1
@@ -590,15 +691,18 @@ def compare_allele_sequences(
                 "kind": kind,
                 "label": f"{b1}{left_pos}{b2}",
             }
-            if in_frame:
-                codon_idx = (left_pos - 1) // 3
-                c_start = codon_idx * 3
-                c_left = clean_left[c_start : c_start + 3]
-                c_right = clean_right[c_start : c_start + 3]
-                aa_left = _CODON_TABLE.get(c_left)
-                aa_right = _CODON_TABLE.get(c_right)
+            if cds_mod3 and (left_pos - 1) % 3 == (right_pos - 1) % 3:
+                codon_idx_l = (left_pos - 1) // 3
+                codon_idx_r = (right_pos - 1) // 3
+                c_start_l = codon_idx_l * 3
+                c_start_r = codon_idx_r * 3
+                c_left = clean_left[c_start_l : c_start_l + 3]
+                c_right = clean_right[c_start_r : c_start_r + 3]
+                is_start = codon_idx_l == 0 and codon_idx_r == 0 and has_bacterial_start
+                aa_left = _translate_codon(c_left, is_start=is_start)
+                aa_right = _translate_codon(c_right, is_start=is_start)
                 if aa_left is not None and aa_right is not None:
-                    codon_num = codon_idx + 1
+                    codon_num = codon_idx_l + 1
                     if aa_left == aa_right:
                         effect = "synonymous"
                         aa_change = f"{aa_left}{codon_num}="

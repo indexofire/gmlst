@@ -3072,6 +3072,86 @@ input:focus-visible {
   box-shadow: inset 0 0 0 2.5px var(--primary), 0 0 0 1px var(--surface);
 }
 
+/* ── Distance Matrix HiDPI Canvas Grid ────────────────── */
+.dm-canvas-grid {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  font-size: 11.5px;
+  user-select: none;
+  padding-right: 52px;
+}
+
+.dm-canvas-header-row {
+  position: sticky;
+  top: -1px;
+  z-index: 12;
+  display: flex;
+  align-items: flex-end;
+  background: var(--surface-2);
+}
+
+.dm-canvas-corner {
+  width: 176px;
+  min-width: 176px;
+  max-width: 176px;
+  height: 108px;
+  display: flex;
+  align-items: flex-end;
+  z-index: 20;
+  flex-shrink: 0;
+}
+
+.dm-canvas-col-strip {
+  display: flex;
+  align-items: flex-end;
+  background: var(--surface-2);
+}
+
+.dm-canvas-col-head {
+  position: relative;
+  top: auto;
+  display: flex;
+  align-items: flex-end;
+  flex-shrink: 0;
+}
+
+.dm-canvas-body-row {
+  display: flex;
+  align-items: flex-start;
+}
+
+.dm-canvas-row-strip {
+  position: sticky;
+  left: -1px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  width: 176px;
+  min-width: 176px;
+  max-width: 176px;
+  flex-shrink: 0;
+  background: var(--surface);
+}
+
+.dm-canvas-row-head {
+  position: relative;
+  left: auto;
+  width: 176px;
+  box-sizing: border-box;
+}
+
+.dm-canvas-wrap {
+  position: relative;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.dm-canvas {
+  display: block;
+  cursor: pointer;
+}
+
 /* ── Scientific Allele Heatmap (Chunked HiDPI Canvas) ─── */
 .hm-legend-swatches {
   display: inline-flex;

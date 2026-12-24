@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import heapq
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -31,8 +32,33 @@ from gmlst.visual.mst_shared import (
 )
 from gmlst.visual.mst_summary import summarize_mst_payload
 from gmlst.visual.pair_detail import build_pair_detail_from_tsv
-from gmlst.visual.render_layout import COLOR_SCHEMES, build_newick_from_mst
+from gmlst.visual.render_layout import (
+    COLOR_SCHEMES,
+    auto_node_scale,
+    build_newick_from_mst,
+    compute_mst_layout,
+    node_radius,
+)
 from gmlst.visual.render_svg import rasterize_svg_to_png, render_mst_svg
+
+
+class _MaxHeapPair:
+    """Invert ``(distance, left, right)`` order for bounded top-K max-heap."""
+
+    __slots__ = ("distance", "left", "right")
+
+    def __init__(self, distance: int, left: str, right: str) -> None:
+        self.distance = distance
+        self.left = left
+        self.right = right
+
+    def __lt__(self, other: _MaxHeapPair) -> bool:
+        if self.distance != other.distance:
+            return self.distance > other.distance
+        if self.left != other.left:
+            return self.left > other.left
+        return self.right > other.right
+
 
 DEFAULT_VISUAL_OPTIONS: dict[str, Any] = {
     "analysis_view": "graph",
@@ -43,6 +69,7 @@ DEFAULT_VISUAL_OPTIONS: dict[str, Any] = {
     "long_branch_threshold": 0.0,
     "max_weight": "",
     "collapse_threshold": 0,
+    "collapsed_nodes": {},
     "color_by": "",
     "color_scheme": "default",
     "shape_by": "",
@@ -130,6 +157,21 @@ class VisualSession:
     default_color_field: str | None = None
     default_root_id: int | None = None
     locus_names: list[str] = field(default_factory=list)
+    _raw_mst_cache: (
+        tuple[
+            tuple[str, bool, bool, bool],
+            tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]],
+        ]
+        | None
+    ) = None
+    _graph_revision: int = 0
+    _layout_cache: (
+        tuple[
+            tuple[Any, ...],
+            tuple[dict[int, tuple[float, float]], dict[int, int], dict[int, list[int]]],
+        ]
+        | None
+    ) = None
     _matrix_cache: tuple[tuple[bool, bool, bool], dict[str, Any]] | None = None
     _heatmap_cache: tuple[bool, dict[str, Any]] | None = None
 
@@ -161,15 +203,30 @@ class VisualSession:
         if aggregate_profiles is not None:
             self.aggregate_profiles = bool(aggregate_profiles)
 
-        raw_nodes, edges, metadata_fields = build_mst_from_tsv(
-            self.tsv_text,
-            include_missing=self.include_missing,
-            multicopy_as_missing=self.multicopy_as_missing,
-            aggregate_profiles=self.aggregate_profiles,
-            metadata_text=self.metadata_text or None,
-            method=self.method,
-            force_large=self.force_large,
+        mst_key = (
+            str(self.method),
+            self.include_missing,
+            self.multicopy_as_missing,
+            self.aggregate_profiles,
         )
+        if self._raw_mst_cache is not None and self._raw_mst_cache[0] == mst_key:
+            raw_nodes, edges, metadata_fields = self._raw_mst_cache[1]
+            rebuilt_raw = False
+        else:
+            raw_nodes, edges, metadata_fields = build_mst_from_tsv(
+                self.tsv_text,
+                include_missing=self.include_missing,
+                multicopy_as_missing=self.multicopy_as_missing,
+                aggregate_profiles=self.aggregate_profiles,
+                metadata_text=self.metadata_text or None,
+                method=self.method,
+                force_large=self.force_large,
+            )
+            self._raw_mst_cache = (mst_key, (raw_nodes, edges, metadata_fields))
+            self._graph_revision += 1
+            self._layout_cache = None
+            rebuilt_raw = True
+
         nodes, cluster_summary = _cluster_nodes(
             raw_nodes,
             edges,
@@ -184,10 +241,23 @@ class VisualSession:
         self.metadata_fields = metadata_fields
         self.suggested_color_fields = suggested
         self.default_color_field = default_color
-        self.default_root_id = _choose_root_id(nodes, edges)
-        self.locus_names = _extract_locus_names(self.tsv_text, metadata_fields)
-        self._matrix_cache = None
-        self._heatmap_cache = None
+        if rebuilt_raw or self.default_root_id is None:
+            self.default_root_id = _choose_root_id(nodes, edges)
+        if rebuilt_raw or not self.locus_names:
+            self.locus_names = _extract_locus_names(self.tsv_text, metadata_fields)
+
+        matrix_key = (
+            self.include_missing,
+            self.multicopy_as_missing,
+            self.aggregate_profiles,
+        )
+        if self._matrix_cache is not None and self._matrix_cache[0] != matrix_key:
+            self._matrix_cache = None
+        if (
+            self._heatmap_cache is not None
+            and self._heatmap_cache[0] != self.aggregate_profiles
+        ):
+            self._heatmap_cache = None
 
         if not self.options.get("color_by") and default_color:
             self.options["color_by"] = default_color
@@ -285,6 +355,147 @@ class VisualSession:
             "clusters": clusters,
         }
 
+    def _get_or_compute_layout(
+        self,
+    ) -> (
+        tuple[dict[int, tuple[float, float]], dict[int, int], dict[int, list[int]]]
+        | None
+    ):
+        """Return cached layout for active uncollapsed nodes, or compute and cache."""
+        opts = self.options
+        collapse_threshold = float(opts.get("collapse_threshold", 0.0) or 0.0)
+        collapsed_nodes = opts.get("collapsed_nodes") or {}
+        if collapse_threshold > 0.0 or any(bool(v) for v in collapsed_nodes.values()):
+            return None
+
+        cluster_filter = str(opts.get("cluster_filter", "") or "").strip()
+        hidden_raw = opts.get("hidden_node_ids") or {}
+        hidden_ids = tuple(sorted(int(k) for k, v in hidden_raw.items() if v))
+        overrides_raw = opts.get("node_position_overrides") or {}
+        overrides_key = tuple(
+            sorted(
+                (str(k), float(v.get("x", 0.0)), float(v.get("y", 0.0)))
+                for k, v in overrides_raw.items()
+                if isinstance(v, dict)
+            )
+        )
+        manual_root = opts.get("manual_root_id")
+        root_id = (
+            int(manual_root) if manual_root not in (None, "") else self.default_root_id
+        )
+        layout_key: tuple[Any, ...] = (
+            self._graph_revision,
+            self.cluster_threshold if cluster_filter else -1,
+            cluster_filter,
+            hidden_ids,
+            root_id,
+            str(opts.get("layout_mode", "grapetree")),
+            str(opts.get("edge_length_mode", "log")),
+            float(opts.get("edge_length_scale", 1.0)),
+            str(opts.get("long_branch_mode", "normal")),
+            float(opts.get("long_branch_threshold", 0.0) or 0.0),
+            bool(opts.get("scale_node_size", True)),
+            float(opts.get("node_scale", 1.0)),
+            overrides_key,
+        )
+        if self._layout_cache is not None and self._layout_cache[0] == layout_key:
+            return self._layout_cache[1]
+
+        hidden_set = set(hidden_ids)
+        active_nodes = [
+            n
+            for n in self.nodes
+            if int(n["id"]) not in hidden_set
+            and (not cluster_filter or str(n.get("cluster_id", "")) == cluster_filter)
+        ]
+        active_ids = {int(n["id"]) for n in active_nodes}
+        active_edges = [
+            e
+            for e in self.edges
+            if int(e["source"]) in active_ids and int(e["target"]) in active_ids
+        ]
+        auto_scale = auto_node_scale(len(active_nodes))
+        radii = {
+            int(n["id"]): node_radius(
+                n,
+                scale_node_size=bool(opts.get("scale_node_size", True)),
+                node_scale=float(opts.get("node_scale", 1.0)),
+                auto_scale=auto_scale,
+            )
+            for n in active_nodes
+        }
+        computed = compute_mst_layout(
+            active_nodes,
+            active_edges,
+            root_id=root_id,
+            layout_mode=str(opts.get("layout_mode", "grapetree")),
+            edge_length_mode=str(opts.get("edge_length_mode", "log")),
+            edge_length_scale=float(opts.get("edge_length_scale", 1.0)),
+            long_branch_mode=str(opts.get("long_branch_mode", "normal")),
+            long_branch_threshold=float(opts.get("long_branch_threshold", 0.0) or 0.0),
+            node_radii=radii,
+            position_overrides=overrides_raw,
+        )
+        self._layout_cache = (layout_key, computed)
+        return computed
+
+    def inspect_nodes(
+        self,
+        *,
+        cluster_id: int | None = None,
+        query: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return paginated node IDs, metadata, and current layout coordinates."""
+        self.ensure_mst()
+        layout = self._get_or_compute_layout()
+        positions = layout[0] if layout is not None else {}
+        q = query.strip().lower()
+        rows: list[dict[str, Any]] = []
+        for row in self.table_rows:
+            if cluster_id is not None and int(row["cluster_id"]) != int(cluster_id):
+                continue
+            if q:
+                haystack = " ".join(
+                    [
+                        str(row["id"]),
+                        str(row["sample_id"]),
+                        str(row["label"]),
+                        *(str(m) for m in row.get("members", [])[:20]),
+                        *(str(v) for v in (row.get("meta") or {}).values()),
+                    ]
+                ).lower()
+                if q not in haystack:
+                    continue
+            nid = int(row["id"])
+            pos = positions.get(nid)
+            rows.append(
+                {
+                    "node_id": nid,
+                    "label": row["label"],
+                    "sample_id": row["sample_id"],
+                    "cluster_id": int(row["cluster_id"]),
+                    "member_count": int(row["member_count"]),
+                    "x": round(pos[0], 2) if pos is not None else None,
+                    "y": round(pos[1], 2) if pos is not None else None,
+                    "metadata": row["meta"],
+                }
+            )
+        rows.sort(
+            key=lambda item: (-item["member_count"], item["label"], item["node_id"])
+        )
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(500, int(limit)))
+        return {
+            "session_id": self.session_id,
+            "total_nodes": len(self.table_rows),
+            "matching_nodes": len(rows),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "nodes": rows[safe_offset : safe_offset + safe_limit],
+        }
+
     def inspect_sample(
         self,
         sample_id: str,
@@ -344,6 +555,7 @@ class VisualSession:
 
         return {
             "session_id": self.session_id,
+            "node_id": row["id"],
             "sample_id": row["sample_id"],
             "label": row["label"],
             "cluster_id": row["cluster_id"],
@@ -430,23 +642,36 @@ class VisualSession:
                 i for i, lbl in enumerate(labels) if cid_by_label.get(lbl) == cluster_id
             ]
 
-        pairs: list[dict[str, Any]] = []
-        for pos_i, i in enumerate(keep_indices):
-            for j in keep_indices[pos_i + 1 :]:
-                dist = int(matrix[i][j])
-                if threshold is None or dist <= threshold:
-                    pairs.append(
-                        {"left": labels[i], "right": labels[j], "distance": dist}
-                    )
-        pairs.sort(key=lambda item: (item["distance"], item["left"], item["right"]))
         safe_max = max(1, min(1000, int(max_pairs)))
+        matching_pair_count = 0
+        top_heap: list[_MaxHeapPair] = []
+        for pos_i, i in enumerate(keep_indices):
+            row_i = matrix[i]
+            lbl_i = labels[i]
+            for j in keep_indices[pos_i + 1 :]:
+                dist = int(row_i[j])
+                if threshold is not None and dist > threshold:
+                    continue
+                matching_pair_count += 1
+                cand = _MaxHeapPair(dist, lbl_i, labels[j])
+                if len(top_heap) < safe_max:
+                    heapq.heappush(top_heap, cand)
+                elif top_heap[0] < cand:
+                    heapq.heapreplace(top_heap, cand)
+
+        top_pairs = sorted(
+            top_heap, key=lambda item: (item.distance, item.left, item.right)
+        )
         result: dict[str, Any] = {
             "session_id": self.session_id,
             "sample_count": len(keep_indices),
             "threshold": threshold,
             "cluster_id": cluster_id,
-            "matching_pair_count": len(pairs),
-            "pairs": pairs[:safe_max],
+            "matching_pair_count": matching_pair_count,
+            "pairs": [
+                {"left": item.left, "right": item.right, "distance": item.distance}
+                for item in top_pairs
+            ],
         }
         # Include full compact square matrix only when small enough for LLM context
         if len(keep_indices) <= 30:
@@ -531,11 +756,13 @@ class VisualSession:
     ) -> tuple[str, bytes | None, dict[str, Any]]:
         """Render current MST view to SVG (and optional PNG bytes)."""
         self.ensure_mst()
+        precomputed = self._get_or_compute_layout()
         svg_text, meta = render_mst_svg(
             self.nodes,
             self.edges,
             options=self.options,
             default_root_id=self.default_root_id,
+            precomputed_layout=precomputed,
         )
         fmt_norm = fmt.strip().lower()
         if fmt_norm not in ("svg", "png"):

@@ -360,6 +360,51 @@ def _packed_numba_kernel(numba: Any) -> Any:
     )
 
 
+def _prim_mst_kernel_impl(
+    cost: np.ndarray,
+    weights: np.ndarray,
+    has_weights: bool,
+) -> np.ndarray:
+    """Compiled Prim MST core matching exact lowest-index tie-breaking."""
+    n = cost.shape[0]
+    parent = np.full(n, -1, dtype=np.int32)
+    if n <= 1:
+        return parent
+    in_tree = np.zeros(n, dtype=np.bool_)
+    best = np.full(n, np.inf, dtype=np.float64)
+    best[0] = 0.0
+    for _ in range(n):
+        min_val = np.inf
+        node = -1
+        for i in range(n):
+            if not in_tree[i] and best[i] < min_val:
+                min_val = best[i]
+                node = i
+        if node < 0:
+            for i in range(n):
+                if not in_tree[i]:
+                    node = i
+                    break
+        if node < 0:
+            break
+        in_tree[node] = True
+        best[node] = np.inf
+        w_node = weights[node] if has_weights else 0.0
+        for j in range(n):
+            if not in_tree[j]:
+                val = float(cost[node, j])
+                if has_weights:
+                    val += (w_node + weights[j]) * 0.5
+                if val < best[j]:
+                    best[j] = val
+                    parent[j] = node
+    return parent
+
+
+def _prim_numba_kernel(numba: Any) -> Any:
+    return numba.njit(cache=True, boundscheck=False, nogil=True)(_prim_mst_kernel_impl)
+
+
 class _KernelState(StrEnum):
     UNINITIALIZED = "uninitialized"
     READY = "ready"
@@ -367,7 +412,25 @@ class _KernelState(StrEnum):
 
 
 _KERNEL_LOCK = threading.Lock()
-_KERNEL_STATES: dict[tuple[str, int], tuple[_KernelState, Any]] = {}
+_KERNEL_STATES: dict[tuple[str, int | str], tuple[_KernelState, Any]] = {}
+
+
+def _get_or_compile_prim_kernel(dtype_name: str) -> Any:
+    """Thread-safe lookup/compile for the numba Prim MST kernel."""
+    state_key: tuple[str, int | str] = ("prim", dtype_name)
+    with _KERNEL_LOCK:
+        entry = _KERNEL_STATES.get(state_key)
+        if entry is not None:
+            state, kernel = entry
+            return kernel if state is _KernelState.READY else None
+        try:
+            kernel = _prim_numba_kernel(_NUMBA)
+        except Exception:  # pragma: no cover - depends on the numba build
+            _KERNEL_STATES[state_key] = (_KernelState.COMPILE_FAILED, None)
+            _emit_numba_warning_locked()
+            return None
+        _KERNEL_STATES[state_key] = (_KernelState.READY, kernel)
+        return kernel
 
 
 def _emit_numba_warning_locked() -> None:
@@ -538,9 +601,25 @@ def _prim_mst(
     dense 4-byte matrices keep eBURST tie-breaking exact at large distances.
     """
     n = int(cost.shape[0])
-    parent = np.full(n, -1, dtype=np.int32)
     if n <= 1:
-        return parent
+        return np.full(n, -1, dtype=np.int32)
+    if _NUMBA is not None:
+        kernel = _get_or_compile_prim_kernel(str(cost.dtype))
+        if kernel is not None:
+            try:
+                has_weights = weights is not None
+                weights_arr = (
+                    np.ascontiguousarray(weights, dtype=np.float64)
+                    if weights is not None
+                    else np.empty(0, dtype=np.float64)
+                )
+                return np.asarray(
+                    kernel(cost, weights_arr, has_weights), dtype=np.int32
+                )
+            except Exception:  # pragma: no cover - depends on the numba build
+                _log_numba_fallback()
+
+    parent = np.full(n, -1, dtype=np.int32)
     in_tree = np.zeros(n, dtype=bool)
     best = np.full(n, np.inf, dtype=np.float64)
     best[0] = 0.0

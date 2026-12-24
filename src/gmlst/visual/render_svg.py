@@ -20,11 +20,14 @@ from gmlst.visual.render_layout import (
     auto_node_scale,
     build_color_map,
     build_shape_map,
+    build_spanning_forest,
     compute_mst_layout,
     effective_branch_weight,
     node_category_counts,
     node_radius,
     node_shape_path,
+    prune_collapsed_subtrees,
+    resolve_collapsed_node_ids,
 )
 
 LIGHT_THEME: dict[str, str] = {
@@ -309,12 +312,61 @@ def _render_legend_svg(
     return "\n".join(parts), {"x": x, "y": y, "width": card_w, "height": card_h}
 
 
+class _SpatialBoxIndex:
+    """2D uniform grid spatial hash for O(1) amortized AABB label overlap tests."""
+
+    __slots__ = ("_cell_size", "_cells")
+
+    def __init__(self, cell_size: float = 64.0) -> None:
+        self._cell_size = max(8.0, float(cell_size))
+        self._cells: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+
+    def _cell_range(
+        self, box: tuple[float, float, float, float]
+    ) -> tuple[int, int, int, int]:
+        x1, y1, x2, y2 = box
+        inv = 1.0 / self._cell_size
+        return (
+            math.floor(x1 * inv),
+            math.floor(x2 * inv),
+            math.floor(y1 * inv),
+            math.floor(y2 * inv),
+        )
+
+    def overlaps(self, box: tuple[float, float, float, float]) -> bool:
+        x1, y1, x2, y2 = box
+        cx0, cx1, cy0, cy1 = self._cell_range(box)
+        cells = self._cells
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                bucket = cells.get((cx, cy))
+                if not bucket:
+                    continue
+                for ex1, ey1, ex2, ey2 in bucket:
+                    if x1 < ex2 and x2 > ex1 and y1 < ey2 and y2 > ey1:
+                        return True
+        return False
+
+    def insert(self, box: tuple[float, float, float, float]) -> None:
+        cx0, cx1, cy0, cy1 = self._cell_range(box)
+        cells = self._cells
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                cells.setdefault((cx, cy), []).append(box)
+
+
 def render_mst_svg(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
     *,
     options: dict[str, Any] | None = None,
     default_root_id: int | None = None,
+    precomputed_layout: tuple[
+        dict[int, tuple[float, float]],
+        dict[int, int],
+        dict[int, list[int]],
+    ]
+    | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render an MST graph to a standalone publication-grade SVG string.
 
@@ -382,6 +434,32 @@ def render_mst_svg(
 
     manual_root = opts.get("manual_root_id")
     root_id = int(manual_root) if manual_root not in (None, "") else default_root_id
+    collapse_threshold = float(opts.get("collapse_threshold", 0.0) or 0.0)
+    collapsed_nodes_raw = opts.get("collapsed_nodes") or {}
+    has_collapse_opts = collapse_threshold > 0.0 or any(
+        bool(v) for v in collapsed_nodes_raw.values()
+    )
+
+    visible_collapsed_ids: set[int] = set()
+    layout_to_use = precomputed_layout
+    if has_collapse_opts and active_nodes:
+        _roots, base_parent_of, _kids, _weights = build_spanning_forest(
+            active_nodes, active_edges, root_id=root_id
+        )
+        collapsed_ids = resolve_collapsed_node_ids(
+            active_nodes,
+            active_edges,
+            base_parent_of,
+            collapsed_nodes=collapsed_nodes_raw,
+            collapse_threshold=collapse_threshold,
+        )
+        if collapsed_ids:
+            active_nodes, active_edges = prune_collapsed_subtrees(
+                active_nodes, active_edges, base_parent_of, collapsed_ids
+            )
+            remaining_ids = {int(n["id"]) for n in active_nodes}
+            visible_collapsed_ids = collapsed_ids & remaining_ids
+            layout_to_use = None
 
     auto_scale = auto_node_scale(len(active_nodes))
     radii: dict[int, float] = {
@@ -394,18 +472,23 @@ def render_mst_svg(
         for n in active_nodes
     }
 
-    positions, parent_of, _children = compute_mst_layout(
-        active_nodes,
-        active_edges,
-        root_id=root_id,
-        layout_mode=layout_mode,
-        edge_length_mode=edge_length_mode,
-        edge_length_scale=edge_length_scale,
-        long_branch_mode=long_branch_mode,
-        long_branch_threshold=long_branch_threshold,
-        node_radii=radii,
-        position_overrides=opts.get("node_position_overrides"),
-    )
+    if layout_to_use is not None and all(
+        int(n["id"]) in layout_to_use[0] for n in active_nodes
+    ):
+        positions, parent_of, _children = layout_to_use
+    else:
+        positions, parent_of, _children = compute_mst_layout(
+            active_nodes,
+            active_edges,
+            root_id=root_id,
+            layout_mode=layout_mode,
+            edge_length_mode=edge_length_mode,
+            edge_length_scale=edge_length_scale,
+            long_branch_mode=long_branch_mode,
+            long_branch_threshold=long_branch_threshold,
+            node_radii=radii,
+            position_overrides=opts.get("node_position_overrides"),
+        )
 
     color_map, legend_items = build_color_map(active_nodes, color_by, color_scheme)
     shape_map, shape_items = build_shape_map(active_nodes, shape_by)
@@ -478,19 +561,38 @@ def render_mst_svg(
         )
         drawn_edges.append((edge, shortened))
 
+    screen_radii: dict[int, float] = {
+        int(n["id"]): max(3.5, radii[int(n["id"])] * min(1.35, max(0.55, fit_scale)))
+        for n in active_nodes
+    }
+
+    style_block = (
+        "<style>"
+        f"text{{font-family:{FONT_FAMILY};}}"
+        f".mst-el{{font-size:10px;text-anchor:middle;stroke:{theme['label_halo']};"
+        f"stroke-width:3;paint-order:stroke;fill:{theme['edge_label']};}}"
+        f".mst-nl{{font-size:11px;stroke:{theme['label_halo']};"
+        f"stroke-width:3;paint-order:stroke;fill:{theme['label_text']};}}"
+        ".mst-nc{font-size:10px;font-weight:700;text-anchor:middle;fill:#ffffff;}"
+        f".collapse-badge{{font-size:12px;font-weight:700;fill:#f59e0b;"
+        f"stroke:{theme['label_halo']};stroke-width:2.5;paint-order:stroke;}}"
+        "</style>"
+    )
+
     svg_parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {svg_h}" '
             f'width="{svg_w}" height="{svg_h}">'
         ),
+        style_block,
         f'<rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="{theme["bg"]}"/>',
     ]
 
     if show_directed_arrows:
         svg_parts.append(
             "<defs>"
-            '<marker id="mst-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
+            '<marker id="mst-arrow" viewBox="0 0 10 10" refX="9" refY="5" '
             'markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
             f'<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="{theme["edge_max"]}"/>'
             "</marker>"
@@ -511,8 +613,17 @@ def render_mst_svg(
         x2, y2 = to_screen(tgt)
         w = float(edge.get("weight", 0.0))
         seg_len = math.hypot(x2 - x1, y2 - y1)
-        if w > 0 and seg_len > 2.0 and not shortened:
-            px_per_allele_samples.append(seg_len / w)
+        r_src = screen_radii.get(src, 4.0)
+        r_tgt = screen_radii.get(tgt, 4.0)
+        gap_px = seg_len - r_src - r_tgt
+        if w > 0 and gap_px > 2.0 and not shortened:
+            px_per_allele_samples.append(gap_px / w)
+        lx2, ly2 = x2, y2
+        if show_directed_arrows and seg_len > r_src + r_tgt + 4.0:
+            ux = (x2 - x1) / seg_len
+            uy = (y2 - y1) / seg_len
+            lx2 = x2 - ux * (r_tgt + 1.5)
+            ly2 = y2 - uy * (r_tgt + 1.5)
         dash = ' stroke-dasharray="6,4"' if shortened else ""
         stroke_w = (
             1.4
@@ -521,7 +632,7 @@ def render_mst_svg(
         )
         marker = ' marker-end="url(#mst-arrow)"' if show_directed_arrows else ""
         svg_parts.append(
-            f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
+            f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{lx2:.2f}" y2="{ly2:.2f}" '
             f'stroke="{theme["edge_max"]}" stroke-opacity="0.72" '
             f'stroke-width="{stroke_w:.2f}"{dash}{marker}/>'
         )
@@ -530,17 +641,15 @@ def render_mst_svg(
             my = (y1 + y2) / 2.0
             w_str = f"{int(w)}" if w.is_integer() else f"{w:.1f}"
             svg_parts.append(
-                f'<text x="{mx:.2f}" y="{my - 3:.2f}" text-anchor="middle" '
-                f"font-size=\"10\" font-family='{FONT_FAMILY}' "
-                f'stroke="{theme["label_halo"]}" stroke-width="3" paint-order="stroke" '
-                f'fill="{theme["edge_label"]}">{w_str}</text>'
+                f'<text class="mst-el" x="{mx:.2f}" y="{my - 3:.2f}">{w_str}</text>'
             )
     svg_parts.append("</g>")
 
     # Nodes layer
     svg_parts.append('<g class="mst-nodes">')
-    placed_label_boxes: list[tuple[float, float, float, float]] = []
+    label_index = _SpatialBoxIndex(cell_size=64.0)
     label_elements: list[str] = []
+    labels_hidden_overlap = 0
     # Sort so hubs get label priority under auto collision avoidance
     nodes_by_priority = sorted(
         active_nodes, key=lambda n: (-int(n.get("member_count", 1)), int(n["id"]))
@@ -549,7 +658,7 @@ def render_mst_svg(
     for node in nodes_by_priority:
         nid = int(node["id"])
         sx, sy = to_screen(nid)
-        r = max(3.5, radii[nid] * min(1.35, max(0.55, fit_scale)))
+        r = screen_radii[nid]
         cats = node_category_counts(node, color_by) if color_by else []
         dimmed = bool(cats) and all(hidden_legend.get(c, False) for c, _ in cats)
         node_op = ' opacity="0.24"' if dimmed else ""
@@ -612,9 +721,12 @@ def render_mst_svg(
         member_count = int(node.get("member_count", 1))
         if show_node_counts and member_count > 1 and r >= 8.5:
             svg_parts.append(
-                '<text x="0" y="3.5" text-anchor="middle" '
-                'font-size="10" font-weight="700" '
-                f"font-family='{FONT_FAMILY}' fill=\"#ffffff\">{member_count}</text>"
+                f'<text class="mst-nc" x="0" y="3.5">{member_count}</text>'
+            )
+        if nid in visible_collapsed_ids:
+            svg_parts.append(
+                f'<text class="collapse-badge" x="{r + 4:.1f}" '
+                f'y="{-r + 4:.1f}">+</text>'
             )
         svg_parts.append("</g>")
 
@@ -625,15 +737,14 @@ def render_mst_svg(
                 lx = sx + r + 5.0
                 ly = sy + 3.8
                 box = (lx - 2.0, ly - 11.0, lx + lw + 2.0, ly + 3.0)
-                if label_mode == "all" or not _overlaps_any(box, placed_label_boxes):
-                    placed_label_boxes.append(box)
+                if label_mode == "all" or not label_index.overlaps(box):
+                    label_index.insert(box)
                     label_elements.append(
-                        f'<text x="{lx:.2f}" y="{ly:.2f}" font-size="11" '
-                        f"font-family='{FONT_FAMILY}' "
-                        f'stroke="{theme["label_halo"]}" stroke-width="3" '
-                        'paint-order="stroke" '
-                        f'fill="{theme["label_text"]}"{node_op}>{escape(lbl)}</text>'
+                        f'<text class="mst-nl" x="{lx:.2f}" y="{ly:.2f}"'
+                        f"{node_op}>{escape(lbl)}</text>"
                     )
+                else:
+                    labels_hidden_overlap += 1
 
     svg_parts.append("</g>")
     if label_elements:
@@ -687,23 +798,14 @@ def render_mst_svg(
         "visible_nodes": len(active_nodes),
         "visible_edges": len(drawn_edges),
         "labels_shown": len(label_elements),
+        "labels_hidden_overlap": labels_hidden_overlap,
+        "collapsed_nodes": len(visible_collapsed_ids),
         "legend_box": legend_box,
         "color_by": color_by,
         "color_categories": len(legend_items),
         "shape_by": shape_by,
     }
     return svg_text, render_meta
-
-
-def _overlaps_any(
-    box: tuple[float, float, float, float],
-    existing: list[tuple[float, float, float, float]],
-) -> bool:
-    x1, y1, x2, y2 = box
-    for ex1, ey1, ex2, ey2 in existing:
-        if x1 < ex2 and x2 > ex1 and y1 < ey2 and y2 > ey1:
-            return True
-    return False
 
 
 def rasterize_svg_to_png(

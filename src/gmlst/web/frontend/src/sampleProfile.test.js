@@ -35,7 +35,8 @@ test("summarizeProfileKey renders inline preview for 7-gene MLST and compact com
   assert.equal(mlst.compactLabel, "1 | 2 | 3 | - | 5 | 6 | 7");
 
   const cgAlleles = Array.from({ length: 3000 }, (_, i) => (i % 50 === 0 ? "" : String(i + 1)));
-  const cg = summarizeProfileKey(cgAlleles.join("|"));
+  const cgKey = cgAlleles.join("|");
+  const cg = summarizeProfileKey(cgKey);
   assert.equal(cg.total, 3000);
   assert.equal(cg.missing, 60);
   assert.equal(cg.called, 2940);
@@ -43,6 +44,16 @@ test("summarizeProfileKey renders inline preview for 7-gene MLST and compact com
   assert.equal(cg.isCompact, false);
   assert.equal(cg.compactLabel, "2940/3000 (98%)");
   assert.ok(cg.compactLabel.length < 24);
+  // Memoized identity + immutable frozen result
+  assert.equal(summarizeProfileKey(cgKey), cg);
+  assert.equal(Object.isFrozen(cg), true);
+
+  // Edge whitespace / trailing empty segment parity in fast scan path
+  const wsKey = `${"1| | \t|".repeat(15)}|`;
+  const wsSummary = summarizeProfileKey(wsKey);
+  const wsParts = wsKey.split("|");
+  assert.equal(wsSummary.total, wsParts.length);
+  assert.equal(wsSummary.called, wsParts.filter((p) => p.trim() !== "").length);
 });
 
 test("buildSampleAlleleEntries aligns locus names when lengths match and falls back cleanly otherwise", () => {

@@ -188,6 +188,9 @@ export default {
       if (effect === "synonymous") return this.t("pair.effSyn");
       if (effect === "missense") return this.t("pair.effMis");
       if (effect === "nonsense") return this.t("pair.effNon");
+      if (effect === "inframe_deletion" || effect === "inframe_insertion") {
+        return this.t("pair.indelInFrame");
+      }
       return "";
     },
     kindLabel(kind) {

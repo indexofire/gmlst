@@ -211,3 +211,69 @@ def test_build_spanning_forest_respects_root_and_multiple_components() -> None:
     )
     assert large_roots == [1000]
     assert len(large_parents) == 2000
+
+
+def test_render_svg_spatial_index_perimeter_arrows_collapse_and_style_block() -> None:
+    from gmlst.visual.render_svg import _SpatialBoxIndex
+
+    idx = _SpatialBoxIndex(cell_size=32.0)
+    b1 = (10.0, 10.0, 50.0, 24.0)
+    b2 = (45.0, 12.0, 80.0, 26.0)
+    b3 = (52.0, 10.0, 90.0, 24.0)
+    assert idx.overlaps(b1) is False
+    idx.insert(b1)
+    assert idx.overlaps(b2) is True
+    assert idx.overlaps(b3) is False
+    idx.insert(b3)
+    assert idx.overlaps(b2) is True
+
+    nodes, edges, _meta = build_mst_from_tsv(
+        SAMPLE_PROFILE_TSV, metadata_text=SAMPLE_META_TSV
+    )
+    svg_full, meta_full = render_mst_svg(
+        nodes,
+        edges,
+        options={"show_directed_arrows": True, "show_edge_labels": True},
+    )
+    assert "<style>" in svg_full
+    assert "var(" not in svg_full
+    assert 'marker-end="url(#mst-arrow)"' in svg_full
+    assert 'refX="9"' in svg_full
+    assert "labels_hidden_overlap" in meta_full
+    assert meta_full["collapsed_nodes"] == 0
+
+    # Verify perimeter shortening: arrow line endpoint stops short of target center
+    root = ET.fromstring(svg_full)
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    node_centers: set[tuple[float, float]] = set()
+    for g in root.findall(".//svg:g[@class='mst-node']", ns):
+        tf = g.attrib["transform"]
+        coords = tf[tf.index("(") + 1 : tf.index(")")].split(",")
+        node_centers.add((round(float(coords[0]), 2), round(float(coords[1]), 2)))
+    edge_lines = root.findall(".//svg:g[@class='mst-edges']/svg:line", ns)
+    assert edge_lines
+    assert any(
+        (round(float(line.attrib["x2"]), 2), round(float(line.attrib["y2"]), 2))
+        not in node_centers
+        for line in edge_lines
+    )
+
+    # Collapse via collapse_threshold -> prunes descendants + draws '+' badge
+    svg_collapsed, meta_collapsed = render_mst_svg(
+        nodes,
+        edges,
+        options={"collapse_threshold": 1},
+    )
+    assert meta_collapsed["visible_nodes"] < meta_full["visible_nodes"]
+    assert meta_collapsed["collapsed_nodes"] >= 1
+    assert 'class="collapse-badge"' in svg_collapsed
+
+    # Manual collapse via collapsed_nodes dict
+    svg_manual, meta_manual = render_mst_svg(
+        nodes,
+        edges,
+        options={"collapsed_nodes": {"0": True}},
+    )
+    assert meta_manual["visible_nodes"] < meta_full["visible_nodes"]
+    assert meta_manual["collapsed_nodes"] == 1
+    assert 'class="collapse-badge"' in svg_manual

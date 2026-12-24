@@ -1,4 +1,5 @@
 <script>
+import { markRaw } from "vue";
 import * as d3 from "d3";
 
 import {
@@ -481,10 +482,11 @@ export default {
       return this.filteredTableRows.length > this.tableRenderLimit;
     },
     filteredTableRows() {
+      const selectedId = this.tableSelectionOnly ? this.selectedTableNodeId : null;
       return sortTableRows(
         filterRowsForSelection(
           filterRowsByCluster(filterTableRows(this.tableRows, this.tableQuery), this.clusterFilter),
-          this.selectedTableNodeId,
+          selectedId,
           this.tableSelectionOnly,
         ),
         this.tableSortKey,
@@ -2259,75 +2261,87 @@ export default {
       if (this.dragging || this._isInteracting) {
         return;
       }
-      const inspection = buildNodeInspection(node);
       const point = this.eventClientPoint(event);
       if (!point) {
         return;
       }
+      const hoverKey = `node:${node.id}`;
+      let cached = this._hoverTooltipCache;
+      if (!cached || cached.key !== hoverKey || cached.nodeRef !== node) {
+        const inspection = buildNodeInspection(node);
+        cached = {
+          key: hoverKey,
+          nodeRef: node,
+          title: inspection.title,
+          lines: inspection.lines,
+        };
+        this._hoverTooltipCache = cached;
+      }
 
       const canvasRect = this._getCachedCanvasRect();
       const tooltipWidth = 280;
-      const tooltipHeight = inspection.lines.length * 20 + 40;
+      const tooltipHeight = cached.lines.length * 20 + 40;
       const maxX = canvasRect ? canvasRect.width - tooltipWidth : Infinity;
       const maxY = canvasRect ? canvasRect.height - tooltipHeight : Infinity;
       const x = canvasRect ? point.x - canvasRect.left + 12 : point.x + 12;
       const y = canvasRect ? point.y - canvasRect.top + 12 : point.y + 12;
       this.tooltip = {
         visible: true,
-        title: inspection.title,
-        lines: inspection.lines,
+        title: cached.title,
+        lines: cached.lines,
         x: Math.max(4, Math.min(x, maxX)),
         y: Math.max(4, Math.min(y, maxY)),
       };
-      if (!this.pinnedInspection) {
-        this.inspectedItem = inspection;
-        this.focusSelectedTableRow();
-      }
     },
     showEdgeTooltip(edge, event) {
       if (this.dragging || this._isInteracting) {
         return;
       }
-      const mismatchLoci = edge.mismatch_loci || [];
-      const mismatchCount = Number(edge.mismatch_count ?? mismatchLoci.length);
-      const lines = [
-        this.t("inspector.lineDistance", { value: edge.weight }),
-        this.t("inspector.lineSource", { value: edge.source_label }),
-        this.t("inspector.lineTarget", { value: edge.target_label }),
-        this.t("inspector.lineMismatchLoci", { value: mismatchCount }),
-      ];
-      if (mismatchLoci.length) {
-        lines.push(this.t("inspector.lineLoci", { value: mismatchLoci.join(", ") }));
-      } else if (mismatchCount > 0) {
-        lines.push(this.t("inspector.lineLociOmitted"));
-      }
       const point = this.eventClientPoint(event);
       if (!point) {
         return;
       }
+      const hoverKey = `edge:${edge.source}:${edge.target}:${edge.weight}`;
+      let cached = this._hoverTooltipCache;
+      if (!cached || cached.key !== hoverKey || cached.edgeRef !== edge) {
+        const mismatchLoci = edge.mismatch_loci || [];
+        const mismatchCount = Number(edge.mismatch_count ?? mismatchLoci.length);
+        const lines = [
+          this.t("inspector.lineDistance", { value: edge.weight }),
+          this.t("inspector.lineSource", { value: edge.source_label }),
+          this.t("inspector.lineTarget", { value: edge.target_label }),
+          this.t("inspector.lineMismatchLoci", { value: mismatchCount }),
+        ];
+        if (mismatchLoci.length) {
+          lines.push(this.t("inspector.lineLoci", { value: mismatchLoci.join(", ") }));
+        } else if (mismatchCount > 0) {
+          lines.push(this.t("inspector.lineLociOmitted"));
+        }
+        cached = {
+          key: hoverKey,
+          edgeRef: edge,
+          title: `${edge.source_label} ↔ ${edge.target_label}`,
+          lines,
+        };
+        this._hoverTooltipCache = cached;
+      }
       const canvasRect = this._getCachedCanvasRect();
       const tooltipWidth = 280;
-      const tooltipHeight = lines.length * 20 + 40;
+      const tooltipHeight = cached.lines.length * 20 + 40;
       const maxX = canvasRect ? canvasRect.width - tooltipWidth : Infinity;
       const maxY = canvasRect ? canvasRect.height - tooltipHeight : Infinity;
       const x = canvasRect ? point.x - canvasRect.left + 12 : point.x + 12;
       const y = canvasRect ? point.y - canvasRect.top + 12 : point.y + 12;
       this.tooltip = {
         visible: true,
-        title: `${edge.source_label} ↔ ${edge.target_label}`,
-        lines,
+        title: cached.title,
+        lines: cached.lines,
         x: Math.max(4, Math.min(x, maxX)),
         y: Math.max(4, Math.min(y, maxY)),
       };
-      if (!this.pinnedInspection) {
-        this.inspectedItem = {
-          kind: "edge",
-          title: `${edge.source_label} ↔ ${edge.target_label}`,
-          lines,
-        };
-      }
     },
     hideTooltip() {
+      this._hoverTooltipCache = null;
       this.tooltip.visible = false;
     },
     _applyLegendHover() {
@@ -2980,7 +2994,81 @@ export default {
       });
       return relaxed;
     },
-    computePositions(nodes, edges, layoutMode, rootId) {
+    computePositions(
+      nodes,
+      edges,
+      layoutMode,
+      rootId,
+      cacheSlot = "default",
+      cacheExtraKey = "",
+    ) {
+      const baseKey = [
+        layoutMode,
+        rootId ?? "",
+        this.manualRootId ?? "",
+        this.longBranchMode,
+        this.longBranchThreshold,
+        this.edgeLengthMode,
+        this.edgeLengthScale,
+        this.scaleNodeSize ? 1 : 0,
+        this.nodeScale,
+        this._autoNodeScale,
+        this.overlapRelief ? 1 : 0,
+      ].join("|");
+      if (!this._baseLayoutCache) {
+        this._baseLayoutCache = {};
+      }
+      const cached = this._baseLayoutCache[cacheSlot];
+      let baseEntry = null;
+      if (cached && cached.baseKey === baseKey) {
+        const sameGraph = cacheExtraKey
+          ? cached.extraKey === cacheExtraKey &&
+            cached.nNodes === nodes.length &&
+            cached.nEdges === edges.length
+          : cached.nodesRef === nodes && cached.edgesRef === edges;
+        if (sameGraph) {
+          baseEntry = cached;
+          this._edgeUnitFor = cached.edgeUnitFor;
+          this._edgeUnitPx = cached.edgeUnitPx;
+        }
+      }
+      if (!baseEntry) {
+        const result = this._computeBasePositions(nodes, edges, layoutMode, rootId);
+        baseEntry = {
+          baseKey,
+          extraKey: cacheExtraKey,
+          nodesRef: nodes,
+          edgesRef: edges,
+          nNodes: nodes.length,
+          nEdges: edges.length,
+          result,
+          edgeUnitFor: this._edgeUnitFor,
+          edgeUnitPx: this._edgeUnitPx,
+        };
+        this._baseLayoutCache[cacheSlot] = baseEntry;
+      }
+
+      const overrides = this.nodePositionOverrides || {};
+      const overrideEntries = Object.entries(overrides);
+      if (!overrideEntries.length) {
+        return baseEntry.result;
+      }
+      const positions = new Map(baseEntry.result.positions);
+      for (const [nodeId, point] of overrideEntries) {
+        const numId = Number(nodeId);
+        if (positions.has(numId)) {
+          positions.set(numId, point);
+        }
+      }
+      return {
+        ...baseEntry.result,
+        positions:
+          layoutMode === "radial" && this.overlapRelief
+            ? this.applyOverlapRelief(nodes, edges, positions)
+            : positions,
+      };
+    },
+    _computeBasePositions(nodes, edges, layoutMode, rootId) {
       const nodeById = new Map(nodes.map((node) => [node.id, node]));
       const adjacency = new Map(nodes.map((node) => [node.id, []]));
       for (const edge of edges) {
@@ -3167,11 +3255,6 @@ export default {
             node.x - minX + 48,
           ]);
         });
-        Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
-          if (positions.has(Number(nodeId))) {
-            positions.set(Number(nodeId), point);
-          }
-        });
         return {
           positions,
           rootId: effectiveRoot,
@@ -3196,11 +3279,6 @@ export default {
           nodeRadiusById,
         });
 
-        Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
-          if (graphPositions.has(Number(nodeId))) {
-            graphPositions.set(Number(nodeId), point);
-          }
-        });
         this._edgeUnitFor = gapOf;
         this._edgeUnitPx = 1;
         return {
@@ -3290,11 +3368,6 @@ export default {
       });
       const componentByNodeRadial = componentByNode;
       const componentCountRadial = componentRoots.length;
-      Object.entries(this.nodePositionOverrides).forEach(([nodeId, point]) => {
-        if (radialPositions.has(Number(nodeId))) {
-          radialPositions.set(Number(nodeId), point);
-        }
-      });
       return {
         positions: this.overlapRelief
           ? this.applyOverlapRelief(nodes, edges, radialPositions)
@@ -3359,9 +3432,26 @@ export default {
       };
     },
     _prepareGraphData(rawNodes, rawEdges) {
-      const activeGraph = this.aggregateNodes
-        ? aggregateGraph(rawNodes, rawEdges)
-        : { nodes: rawNodes, edges: rawEdges };
+      let activeGraph;
+      const agMemo = this._activeGraphMemo;
+      if (
+        agMemo &&
+        agMemo.rawNodes === rawNodes &&
+        agMemo.rawEdges === rawEdges &&
+        agMemo.aggregateNodes === this.aggregateNodes
+      ) {
+        activeGraph = agMemo.activeGraph;
+      } else {
+        activeGraph = this.aggregateNodes
+          ? aggregateGraph(rawNodes, rawEdges)
+          : { nodes: rawNodes, edges: rawEdges };
+        this._activeGraphMemo = {
+          rawNodes,
+          rawEdges,
+          aggregateNodes: this.aggregateNodes,
+          activeGraph,
+        };
+      }
       // Dense graphs need smaller circles relative to branch lengths,
       // otherwise neighbouring leaves overlap; the user can still scale
       // them with the node-size slider.
@@ -3376,6 +3466,7 @@ export default {
         visibleEdges,
         this.layoutMode,
         this.graphSource?.layout?.root_id,
+        "full",
       );
       const collapseSet = resolveCollapsedNodeSet(
         activeGraph.nodes,
@@ -3432,12 +3523,18 @@ export default {
           (edge) => !hiddenIds.has(String(edge.source)) && !hiddenIds.has(String(edge.target)),
         );
       }
+      const collapseExtraKey =
+        collapseSet.size > 0
+          ? `${[...collapseSet].sort().join(",")}|${[...hiddenIds].sort().join(",")}`
+          : "";
       const layoutData = collapseSet.size > 0
         ? this.computePositions(
           graphNodes,
           graphEdges,
           this.layoutMode,
           this.graphSource?.layout?.root_id,
+          "collapsed",
+          collapseExtraKey,
         )
         : fullLayoutData;
       const colorMap = colorMapFor(activeGraph.nodes, this.colorBy, this.colorScheme);
@@ -3598,11 +3695,11 @@ export default {
         edgeWeightGraph,
         maxEdgeWeight,
       } = prepared;
-      this.currentLayout = fullLayoutData;
-      this.currentCollapseSourceGraph = {
+      this.currentLayout = markRaw(fullLayoutData);
+      this.currentCollapseSourceGraph = markRaw({
         nodes: activeGraph.nodes,
         edges: visibleEdges,
-      };
+      });
       this.edgeWeightMax = maxEdgeWeight;
       if (this.edgeWeightThreshold > maxEdgeWeight) {
         this.edgeWeightThreshold = 0;
@@ -3613,7 +3710,7 @@ export default {
         this.refreshInspectionSummary(fullLayoutData);
       }
       this.updateLegend(colorMap, activeGraph.nodes, this.colorBy);
-      this.currentEdgeWeightGraph = {
+      this.currentEdgeWeightGraph = markRaw({
         nodes: edgeWeightGraph.nodes,
         edges: edgeWeightGraph.edges,
         layout: {
@@ -3623,8 +3720,8 @@ export default {
           manual_root_id: this.manualRootId,
           view_filter_mode: this.viewFilterMode,
         },
-      };
-      this.currentRenderedGraph = {
+      });
+      this.currentRenderedGraph = markRaw({
         nodes: finalGraph.nodes,
         edges: finalGraph.edges,
         layout: {
@@ -3634,7 +3731,7 @@ export default {
           manual_root_id: this.manualRootId,
           view_filter_mode: this.viewFilterMode,
         },
-      };
+      });
     },
     _createGraphScaffold() {
       const svg = this.$refs.svg;
@@ -4871,6 +4968,9 @@ export default {
         this._pairDetailAbort = null;
       }
       this.analysisView = view;
+      this._hoverTooltipCache = null;
+      this._activeGraphMemo = null;
+      this._baseLayoutCache = {};
       this.lastData = data;
       this.currentRenderedGraph = null;
       this.currentEdgeWeightGraph = null;
@@ -5063,7 +5163,7 @@ export default {
         const keepHeatmap = Boolean(this._heatmapInputKey && this._heatmapInputKey === baseSig);
         this._clearCrossViewArtifacts({ keepGraph, keepMatrix: true, keepHeatmap });
         this.clusterSummary = data.cluster_summary || [];
-        this.distanceMatrix = data.matrix || [];
+        this.distanceMatrix = markRaw(data.matrix || []);
         this.matrixLabels = data.labels || [];
         this.matrixTableRows = data.table_rows || [];
         this._matrixInputKey = fullSig;
@@ -5108,7 +5208,7 @@ export default {
         this.heatmapLabels = data.labels || [];
         this.heatmapTableRows = data.table_rows || [];
         this.heatmapLoci = data.loci || [];
-        this.heatmapCells = data.cells || [];
+        this.heatmapCells = markRaw(data.cells || []);
         this.heatmapLocusQuery = "";
         this._heatmapInputKey = baseSig;
         this.clearSvg();
@@ -5147,6 +5247,9 @@ export default {
       this._matrixBaseInputKey = "";
       this._heatmapInputKey = "";
       this._fitScale = null;
+      this._hoverTooltipCache = null;
+      this._activeGraphMemo = null;
+      this._baseLayoutCache = {};
       this.buildJob = createJobState();
       this.locusDiffJob = createJobState();
       this.pairDetailJob = createJobState();

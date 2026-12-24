@@ -39,11 +39,13 @@ async function loadSfcOptions(sfcPath) {
       return `${prefix}${absUrl}${suffix}`;
     },
   );
-  // Resolve bare `d3` import to its package entry file URL.
+  // Resolve bare `d3` and `vue` imports to their package entry file URLs.
   const d3Entry = pathToFileURL(
     path.resolve(SRC_DIR, "../node_modules/d3/src/index.js"),
   ).href;
   code = code.replace(/(from\s+["'])d3(["'])/g, `$1${d3Entry}$2`);
+  const vueEntry = import.meta.resolve("vue");
+  code = code.replace(/(from\s+["'])vue(["'])/g, `$1${vueEntry}$2`);
 
   const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
   const mod = await import(dataUrl);

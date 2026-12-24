@@ -41,6 +41,7 @@ _DEFAULT_VISUAL_OPTION_KEYS: tuple[str, ...] = (
     "analysis_view",
     "cluster_filter",
     "collapse_threshold",
+    "collapsed_nodes",
     "color_by",
     "color_scheme",
     "custom_node_colors",
@@ -162,7 +163,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "visual_inspect",
         "description": (
             "Drill down into a visual session without flooding context: inspect "
-            "'summary', 'clusters', 'sample' (metadata + paginated alleles), "
+            "'summary', 'clusters', 'nodes' (node_id + layout coordinates for "
+            "rooting/coloring/dragging), 'sample' (metadata + paginated alleles), "
             "'pair_diff' (exact locus & optional SNP sequence alignment between two "
             "samples), 'matrix' (pairwise distance pairs), or 'heatmap' (loci)."
         ),
@@ -176,6 +178,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": [
                         "summary",
                         "clusters",
+                        "nodes",
                         "sample",
                         "pair_diff",
                         "matrix",
@@ -183,6 +186,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     ],
                 },
                 "sample_id": {"type": "string"},
+                "query": {"type": "string"},
                 "allele_query": {"type": "string"},
                 "allele_status": {
                     "type": "string",
@@ -460,6 +464,15 @@ class VisualMcpServer:
                 if target == "clusters":
                     return _tool_ok(
                         session.inspect_clusters(limit=int(args.get("limit", 50)))
+                    )
+                if target == "nodes":
+                    return _tool_ok(
+                        session.inspect_nodes(
+                            cluster_id=args.get("cluster_id"),
+                            query=str(args.get("query", "")),
+                            limit=int(args.get("limit", 100)),
+                            offset=int(args.get("offset", 0)),
+                        )
                     )
                 if target == "sample":
                     sample_id = str(args.get("sample_id", ""))

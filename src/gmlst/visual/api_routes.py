@@ -13,6 +13,8 @@ from flask import Blueprint, current_app, jsonify
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from gmlst.visual._api_helpers import (
+    _MATRIX_API_CACHE,
+    _MST_API_CACHE,
     EXPORT_SCHEMA_VERSION,
     _build_table_rows,
     _choose_root_id,
@@ -80,14 +82,41 @@ def api_mst() -> tuple[Any, int]:
             "cluster_threshold",
             default=1,
         )
-        nodes, edges, metadata_fields = build_mst_from_tsv(
+        cache_key_info = _MST_API_CACHE.make_key(
+            "mst",
+            (method, include_missing, multicopy_as_missing, aggregate_profiles),
             tsv_text,
-            include_missing=include_missing,
-            multicopy_as_missing=multicopy_as_missing,
-            aggregate_profiles=aggregate_profiles,
-            metadata_text=metadata_text,
-            method=method,
+            metadata_text,
         )
+        cached_mst = (
+            _MST_API_CACHE.get(cache_key_info[0])
+            if cache_key_info is not None
+            else None
+        )
+        if cached_mst is not None:
+            raw_nodes, raw_edges, raw_meta_fields = cached_mst
+            nodes = raw_nodes
+            edges = [dict(edge) for edge in raw_edges]
+            metadata_fields = list(raw_meta_fields)
+        else:
+            nodes, edges, metadata_fields = build_mst_from_tsv(
+                tsv_text,
+                include_missing=include_missing,
+                multicopy_as_missing=multicopy_as_missing,
+                aggregate_profiles=aggregate_profiles,
+                metadata_text=metadata_text,
+                method=method,
+            )
+            if cache_key_info is not None:
+                _MST_API_CACHE.put(
+                    cache_key_info[0],
+                    cache_key_info[1],
+                    (
+                        [dict(n) for n in nodes],
+                        [dict(e) for e in edges],
+                        list(metadata_fields),
+                    ),
+                )
     except RequestEntityTooLarge:
         raise
     except ValueError as exc:
@@ -172,13 +201,42 @@ def api_distance_matrix() -> tuple[Any, int]:
             "cluster_threshold",
             default=1,
         )
-        labels, matrix, nodes, metadata_fields = build_distance_matrix_from_tsv(
+        cache_key_info = _MATRIX_API_CACHE.make_key(
+            "distance_matrix",
+            (include_missing, multicopy_as_missing, aggregate_profiles),
             tsv_text,
-            include_missing=include_missing,
-            multicopy_as_missing=multicopy_as_missing,
-            aggregate_profiles=aggregate_profiles,
-            metadata_text=metadata_text,
+            metadata_text,
         )
+        cached_matrix = (
+            _MATRIX_API_CACHE.get(cache_key_info[0])
+            if cache_key_info is not None
+            else None
+        )
+        if cached_matrix is not None:
+            raw_labels, raw_matrix, raw_nodes, raw_meta_fields = cached_matrix
+            labels = list(raw_labels)
+            matrix = [list(row) for row in raw_matrix]
+            nodes = raw_nodes
+            metadata_fields = list(raw_meta_fields)
+        else:
+            labels, matrix, nodes, metadata_fields = build_distance_matrix_from_tsv(
+                tsv_text,
+                include_missing=include_missing,
+                multicopy_as_missing=multicopy_as_missing,
+                aggregate_profiles=aggregate_profiles,
+                metadata_text=metadata_text,
+            )
+            if cache_key_info is not None:
+                _MATRIX_API_CACHE.put(
+                    cache_key_info[0],
+                    cache_key_info[1],
+                    (
+                        list(labels),
+                        [list(row) for row in matrix],
+                        [dict(n) for n in nodes],
+                        list(metadata_fields),
+                    ),
+                )
     except RequestEntityTooLarge:
         raise
     except ValueError as exc:
