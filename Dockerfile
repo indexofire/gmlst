@@ -14,6 +14,7 @@ RUN micromamba install -y -n base -c bioconda -c conda-forge \
       mummer4 \
       kma \
       strobealign \
+      minibwa \
       kmc \
       mmseqs2 \
       prodigal \
@@ -40,7 +41,8 @@ RUN gmlst --version \
     && blastn -version \
     && minimap2 --version \
     && kma -v \
-    && strobealign --version
+    && strobealign --version \
+    && minibwa version
 
 RUN mkdir -p /data && chown -R $MAMBA_USER:$MAMBA_USER /data
 WORKDIR /data

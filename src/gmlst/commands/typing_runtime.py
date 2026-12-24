@@ -41,7 +41,7 @@ def normalize_cgmlst_fastq_runtime(
             f"[yellow]Auto-switch:[/yellow] FASTQ input detected, "
             f"backend '{backend}' does not support reads. "
             f"Using [cyan]{auto_backend}[/cyan] "
-            f"(use -b minimap2 or -b strobealign to run FASTQ typing)."
+            f"(use -b minibwa, minimap2, or strobealign to run FASTQ typing)."
         )
         backend = auto_backend
 

@@ -84,7 +84,7 @@ The FASTA path is the richer optimization path. In `src/gmlst/core/pipeline.py`,
 
 FASTQ support is intentionally narrower.
 
-- `kma`, `minimap2`, and `strobealign` advertise `supports_fastq` in the aligner contract
+- `kma`, `minimap2`, `strobealign`, and `minibwa` advertise `supports_fastq` in the aligner contract
 - cgMLST FASTQ runs are normalized to the KMA-first route at the CLI layer
 - minimap2 FASTQ remains available for non-cgMLST cases where the user chooses it directly
 - exact-hash and assembly-style cgMLST prefilter paths are gated off unless all samples are single-file FASTA inputs

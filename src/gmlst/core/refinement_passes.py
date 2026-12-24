@@ -16,7 +16,9 @@ from gmlst.database.cache import DatabaseCache
 from gmlst.readers.sample import SampleInput
 
 _KMA_MEM_CONFIRM_SCHEME_TYPES = CGMLST_SCHEME_TYPES
-_VALID_FALLBACK_BACKENDS = frozenset({"none", "blastn", "kma", "nucmer", "strobealign"})
+_VALID_FALLBACK_BACKENDS = frozenset(
+    {"none", "blastn", "kma", "minibwa", "nucmer", "strobealign"}
+)
 
 
 def _resolve_env_int_override(

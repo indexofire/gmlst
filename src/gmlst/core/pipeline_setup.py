@@ -173,7 +173,12 @@ def _setup_fastq_minimap2_index(
     )
 
     if force_reindex:
-        for name in ("fastq_reps.fasta", "fastq_exact_hashes.sqlite"):
+        for name in (
+            "fastq_reps.fasta",
+            "fastq_exact_hashes.sqlite",
+            "fastq_reps.mbw",
+            "fastq_reps.l2b",
+        ):
             (index_dir / name).unlink(missing_ok=True)
         for sti_path in index_dir.glob("fastq_reps.fasta.r*.sti"):
             sti_path.unlink(missing_ok=True)
@@ -255,7 +260,7 @@ def _setup_standard_state(
     )
     if not use_prefilter:
         if (
-            backend in {"minimap2", "strobealign"}
+            backend in {"minibwa", "minimap2", "strobealign"}
             and all_fastq
             and scheme_type in CGMLST_SCHEME_TYPES
         ):

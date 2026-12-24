@@ -101,7 +101,7 @@ No nucmer-specific environment variables are currently implemented. Choose the b
 | --- | --- | --- | --- |
 | `GMLST_CGMLST_PREFILTER_MAX_LOCI` | `3000` | Auto-skip threshold for the cgMLST k-mer prefilter (blastn/nucmer). If the scheme exceeds this locus count, the k-mer prefilter is skipped automatically. `0` disables the threshold. The minimap2 representative prefilter keeps one sequence per locus and is never gated by this limit — large schemes (e.g. 3002-locus Enterobase cgMLST) previously fell back to a full-database scan per sample because of it. | cgMLST prefilter control |
 | `GMLST_CGMLST_EXACT_HASH_PREFILTER` | mode preset | Enables chew-style DNA exact-match pre-resolution before alignment. All `--cgmlst-mode` presets enable it; set `0` to skip loading and hashing the full allele database — essential for schemes whose merged alleles reach gigabytes (representatives-only fast path). An explicit value overrides the mode preset. | cgMLST FASTA exact-hash path |
-| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | `none` | Targeted fallback backend for low-confidence loci. Valid values: `none`, `blastn`, `kma`, `nucmer`, `strobealign`. | cgMLST evidence fallback |
+| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | `none` | Targeted fallback backend for low-confidence loci. Valid values: `none`, `blastn`, `kma`, `minibwa`, `nucmer`, `strobealign`. | cgMLST evidence fallback |
 | `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI` | `300` | Limits how many loci can be sent to evidence fallback. `0` means no explicit limit. | cgMLST evidence fallback |
 
 ### CDS prediction

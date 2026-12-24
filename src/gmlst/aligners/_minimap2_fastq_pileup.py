@@ -884,3 +884,34 @@ def stream_strobealign_pileup(
         popen_fn=popen_fn,
         tool_name="strobealign",
     )
+
+
+def stream_minibwa_pileup(
+    *,
+    sample: Path | tuple[Path, Path],
+    index_prefix: Path,
+    rep_seqs: dict[str, str],
+    threads: int,
+    minibwa_bin: str = "minibwa",
+    preset: str = "adap",
+    secondary_max: int | None = None,
+    eqx: bool = False,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> tuple[dict[str, np.ndarray], dict[str, dict[int, Counter[str]]]]:
+    """Run ``minibwa map`` against a prebuilt FM-index and accumulate pileups."""
+    cmd = [minibwa_bin, "map", "-t", str(max(1, threads)), "-u", "-x", preset]
+    if secondary_max is not None:
+        cmd.append(f"--outn={secondary_max}")
+    if eqx:
+        cmd.append("--eqx")
+    cmd.append(str(index_prefix))
+    if isinstance(sample, tuple):
+        cmd.extend([str(sample[0]), str(sample[1])])
+    else:
+        cmd.append(str(sample))
+    return _stream_sam_pileup(
+        cmd=cmd,
+        rep_seqs=rep_seqs,
+        popen_fn=popen_fn,
+        tool_name="minibwa",
+    )

@@ -1,6 +1,6 @@
 # 比对后端
 
-`Aligner` 协议、`AlleleMatch` 标准化，以及 BLAST+、KMA、minimap2、MUMmer4、strobealign 如何接入同一条调用流水线。
+`Aligner` 协议、`AlleleMatch` 标准化，以及 BLAST+、KMA、minimap2、MUMmer4、strobealign、minibwa 如何接入同一条调用流水线。
 
 ## 比对后端架构
 
@@ -42,6 +42,7 @@
 - `src/gmlst/aligners/minimap2.py` 支持 FASTA 和 FASTQ，并提供 representative 与 hash-prefilter 相关优化。
 - `src/gmlst/aligners/nucmer.py` 基于 MUMmer4，面向 FASTA 比对。
 - `src/gmlst/aligners/strobealign.py` 基于 strobealign，面向低内存 FASTQ 映射与 FASTA 回退。
+- `src/gmlst/aligners/minibwa.py` 基于 minibwa FM-index，面向 FASTQ 映射与 FASTA 回退。
 
 ## 最小后端骨架
 
@@ -99,6 +100,7 @@ class MyToolAligner:
 | `nucmer` | FASTA | 敏感的全基因组比较 | 最慢 |
 | `kma` | FASTA/FASTQ | reads 共识，FASTQ 强项 | 需要 k-mer 索引空间 |
 | `strobealign` | FASTA/FASTQ | 短读段快速低内存比对 | 面向短读段；可选按读长缓存的 `.sti` 索引 |
+| `minibwa` | FASTA/FASTQ | BWA-MEM 继任者，短读段比对 | 需要可复用的 `.mbw`/`.l2b` 目标索引 |
 
 流水线为 FASTA cgMLST 选择 `minimap2`，FASTQ 选择 `kma`，MLST 默认
 `blastn`。这些默认值在哪里生效见[分型流水线](typing-pipeline.zh.md)。
@@ -113,7 +115,7 @@ class MyToolAligner:
 
 ## 统一 gseek 执行层
 
-各个后端类（`BlastnAligner`、`Minimap2Aligner`、`KmaAligner`、`NucmerAligner`、`StrobealignAligner`）
+各个后端类（`BlastnAligner`、`Minimap2Aligner`、`KmaAligner`、`NucmerAligner`、`StrobealignAligner`、`MinibwaAligner`）
 直接通过 `src/gmlst/_gseek_adapters.py` 规划并调用外部比对器，并使用
 `src/gmlst/_gseek_parsers.py` 单遍解析原生输出：
 

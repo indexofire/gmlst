@@ -146,7 +146,7 @@ gmlst typing mlst -s saureus_1 -b nucmer sample.fasta
 Use the benchmark utility if you want a side by side comparison:
 
 ```bash
-gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer,strobealign sample.fasta
+gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer,strobealign,minibwa sample.fasta
 ```
 
 ## Step 4: Batch processing and output files

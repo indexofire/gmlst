@@ -30,6 +30,7 @@ dependencies:
   - mummer4>=4.0         # nucmer   - FASTA, sensitive comparisons
   - kma>=1.6.8,<2        # kma      - FASTA and FASTQ
   - strobealign>=0.20.0  # strobealign - FASTQ short reads (low memory)
+  - minibwa>=0.7,<0.8    # minibwa  - FASTQ short reads, FM-index
 
   # Supporting tools
   - mmseqs2>=15          # tgmlst gene clustering (hash fallback when absent)

@@ -87,7 +87,7 @@ gmlst utils check [OPTIONS]
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | Backend to test. Required. | - |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | Backend to test. Required. | - |
 | `-h, --help` | Show the help message and exit. | - |
 
 ### Examples
@@ -116,7 +116,7 @@ gmlst utils benchmark [OPTIONS] SAMPLES...
 | Option | Description | Default |
 | --- | --- | --- |
 | `-s, --scheme TEXT` | Scheme name to benchmark against. Required. | - |
-| `-b, --backends TEXT` | Comma-separated backends to compare. | `blastn,kma,minimap2,nucmer,strobealign` |
+| `-b, --backends TEXT` | Comma-separated backends to compare. | `blastn,kma,minimap2,nucmer,strobealign,minibwa` |
 | `-r, --repeat INTEGER` | Number of repeated runs per backend. | `1` |
 | `-f, --format [table\|tsv\|json]` | Output format. | `table` |
 | `--cgmlst-gate` | Switch to cgMLST gate analysis mode. | `False` |
