@@ -162,6 +162,11 @@ def exact_hash_prefilter_enabled() -> bool:
     return _env_bool("GMLST_CGMLST_EXACT_HASH_PREFILTER")
 
 
+def strobealign_read_length() -> int:
+    """Configured strobealign read length for cached ``.sti`` indexes (0=auto)."""
+    return _env_int("GMLST_STROBEALIGN_READ_LENGTH")
+
+
 def minimap2_fasta_speed_profile() -> str:
     """minimap2 FASTA speed profile: default/fast/ultrafast."""
     default = registry_default("GMLST_MINIMAP2_FASTA_SPEED_PROFILE")
@@ -185,7 +190,7 @@ def cgmlst_evidence_fallback_backend() -> str:
     """Fallback aligner for low-confidence loci (none = off)."""
     default = registry_default("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND")
     raw = os.getenv("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND", default).strip().lower()
-    if raw in {"none", "blastn", "kma", "nucmer"}:
+    if raw in {"none", "blastn", "kma", "nucmer", "strobealign"}:
         return raw
     logger.warning(
         "Invalid GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=%r; using %r",

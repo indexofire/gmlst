@@ -19,7 +19,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | 指定 MLST 方案名称，例如 `saureus_1`、`ecoli_1`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer]` | 选择比对后端。 | `blastn` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | 选择比对后端。 | `blastn` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
 | `--min-depth FLOAT` | 最小 read depth，仅用于 FASTQ。 | `10.0` |
@@ -66,7 +66,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | 指定 cgMLST 或 wgMLST 方案名称，例如 `vparahaemolyticus_3`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer]` | 选择比对后端。 | `minimap2` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | 选择比对后端。 | `minimap2` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
 | `--min-depth FLOAT` | 最小 read depth，仅用于 FASTQ。 | `10.0` |
@@ -116,7 +116,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | `GMLST_CGMLST_CDS_CLOSED_ENDS` | 控制 Pyrodigal closed-end 预测行为。 | `0` |
 | `GMLST_CGMLST_CDS_COORDINATES_OUT` | 全局导出预测 CDS 坐标 TSV。 | 未设置 |
 | `GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI` | 控制二次精修阶段允许进入的缺失位点上限。 | `0` |
-| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | 为低置信度位点启用定向回退后端，可选 `none`、`blastn`、`kma`、`nucmer`。 | `none` |
+| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | 为低置信度位点启用定向回退后端，可选 `none`、`blastn`、`kma`、`nucmer`、`strobealign`。 | `none` |
 | `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI` | 限制进入回退确认阶段的位点数量。设为 `0` 表示不限。 | `300` |
 | `GMLST_TMPDIR` | 覆盖临时文件目录。 | 系统临时目录 |
 

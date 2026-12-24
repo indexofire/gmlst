@@ -67,7 +67,7 @@ gmlst typing -s schemefree sample.fna
 - `-s, --scheme TEXT` — scheme name, e.g. `saureus_1`. Optional: omit it and gmlst detects the species from the genome, picks the matching scheme, downloads it, and types. Ambiguous cases fall back to an interactive selection.
 - `-n, --organism TEXT` — resolve the scheme by organism or scheme-name substring (e.g. `bordetella`); a unique match auto-selects, multiple matches print a candidate table.
 - `-g, --guess` — unattended mixed-species typing: detect each assembly's species, pick one scheme per organism (curated preference order, then a lone cached candidate, then natural order), download missing schemes, never prompt. Incompatible with `-s`/`-n` and the novel flags. TSV output carries one section per scheme; JSON is a single envelope; unresolvable samples are skipped with reasons.
-- `-b, --backend [blastn|kma|minimap2|nucmer]`
+- `-b, --backend [blastn|kma|minimap2|nucmer|strobealign|bstrobealign]`
 - `--minscore FLOAT` — drop samples whose quality score (0-100, JSON `score` field) is below this threshold; `0` keeps everything.
 - `--min-id FLOAT` — minimum percent identity (default 95.0)
 - `--min-cov FLOAT` — minimum allele coverage 0-1 (default 0.95)
@@ -153,7 +153,7 @@ Additional tuning:
 - `GMLST_CGMLST_CDS_CLOSED_ENDS=1|0` controls Pyrodigal closed-end prediction behavior (default: `0`).
 - `GMLST_CGMLST_CDS_COORDINATES_OUT=/path/to/cds_coordinates.tsv` exports predicted CDS coordinates for chewBBACA coordinate comparison.
 - `GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI` controls max missing loci for second-pass refinement when mode override does not set it (default: `0`, disabled).
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` enables evidence-based targeted fallback for low-confidence loci (`none`/`blastn`/`kma`/`nucmer`, default: `none`).
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` enables evidence-based targeted fallback for low-confidence loci (`none`/`blastn`/`kma`/`nucmer`/`strobealign`, default: `none`).
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI` limits fallback scope by locus count (default: `300`, set `0` for no limit).
 - For large cgMLST schemes with `-b kma`, set `-t` (for example `-t 8` to `-t 16`); `-t 1` can be much slower.
 

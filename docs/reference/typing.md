@@ -66,8 +66,8 @@ gmlst scheme list -n aureus
 
 Then try a backend that fits the input type:
 
-- FASTA: `blastn`, `minimap2`, `nucmer`, `kma`
-- FASTQ: `kma` or `minimap2`
+- FASTA: `blastn`, `minimap2`, `nucmer`, `kma`, `strobealign`
+- FASTQ: `kma`, `minimap2`, or `strobealign`
 
 ### Typing is slower than expected
 
@@ -82,7 +82,7 @@ More tips are in the [Performance Tips](performance.md#performance-tips) section
 
 ### FASTQ input fails with `blastn` or `nucmer`
 
-That is expected. `blastn` and `nucmer` are assembly-oriented in this project. Use `kma` or `minimap2` for FASTQ input.
+That is expected. `blastn` and `nucmer` are assembly-oriented in this project. Use `kma`, `minimap2`, or `strobealign` for FASTQ input.
 
 Example:
 
@@ -115,7 +115,7 @@ gmlst typing mlst -s saureus_1 -b kma sample_R1.fastq.gz sample_R2.fastq.gz
 
 ### Which backends support FASTQ?
 
-- supported: `kma`, `minimap2`
+- supported: `kma`, `minimap2`, `strobealign`
 - not supported for FASTQ typing here: `blastn`, `nucmer`
 
 ## cgMLST-specific Issues

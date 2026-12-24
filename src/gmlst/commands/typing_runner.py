@@ -121,7 +121,7 @@ def _should_use_process_pool(
         return True
     if scheme_type in {"cgmlst", "wgmlst"}:
         return True
-    return backend.lower() == "minimap2" and any(
+    return backend.lower() in {"minimap2", "strobealign"} and any(
         getattr(s, "input_type", "") == "fastq" for s in prepared_inputs
     )
 
@@ -278,7 +278,7 @@ def execute_typing_run(
             def _worker(sample_entry: Any) -> list[Any]:
                 return [type_single_prepared_sample(shared_ctx, sample_entry)]
         else:
-            if backend.lower() in {"kma", "minimap2"} or force_reindex:
+            if backend.lower() in {"kma", "minimap2", "strobealign"} or force_reindex:
                 _ = run_typing_fn(
                     sample_paths=[],
                     **base_kwargs,

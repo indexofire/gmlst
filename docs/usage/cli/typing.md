@@ -19,7 +19,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | Scheme name to type against. Optional: omit for species auto-detection, or use `-n`. | - |
 | `-n, --organism TEXT` | Resolve the scheme by organism/scheme-name substring (unique match auto-selects). | - |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer]` | Alignment backend. | `blastn` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | Alignment backend. | `blastn` |
 | `--min-id FLOAT` | Minimum percent identity for confident allele calls. | `95.0` |
 | `--min-cov FLOAT` | Minimum coverage fraction for confident allele calls. | `0.95` |
 | `--min-depth FLOAT` | Minimum depth threshold for depth-aware workflows. | `10.0` |
@@ -69,7 +69,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | Scheme name to type against. Optional: omit for species auto-detection, or use `-n`. | - |
 | `-n, --organism TEXT` | Resolve the scheme by organism/scheme-name substring (unique match auto-selects). | - |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer]` | Alignment backend. | `minimap2` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | Alignment backend. | `minimap2` |
 | `--min-id FLOAT` | Minimum percent identity for confident allele calls. | `95.0` |
 | `--min-cov FLOAT` | Minimum coverage fraction for confident allele calls. | `0.95` |
 | `--min-depth FLOAT` | Minimum depth threshold for depth-aware workflows. | `10.0` |

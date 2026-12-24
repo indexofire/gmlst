@@ -7,6 +7,7 @@ import time as time
 from collections.abc import Callable
 from pathlib import Path
 
+from gmlst.aligners import canonical_backend as canonical_backend
 from gmlst.aligners import get_aligner as get_aligner
 from gmlst.aligners.base import AlignmentResult as AlignmentResult
 from gmlst.aligners.base import AlleleMatch as AlleleMatch
@@ -71,6 +72,9 @@ from gmlst.core.config import (
 )
 from gmlst.core.config import (
     _minimap2_ultrafast_second_pass_max_loci as _m2_ultrafast_second_pass_max_loci,
+)
+from gmlst.core.config import (
+    _strobealign_read_length as _strobealign_read_length,
 )
 from gmlst.core.ranking import (
     _adaptive_ultrafast_second_pass_budget as _adaptive_ultrafast_second_pass_budget,

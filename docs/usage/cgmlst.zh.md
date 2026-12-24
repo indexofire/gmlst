@@ -339,7 +339,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 \
 
 ### 证据回退
 
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer`
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer|strobealign`
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI=<int>`
 
 ### 其他相关设置

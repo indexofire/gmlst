@@ -348,7 +348,7 @@ These variables affect cgMLST-specific behavior.
 
 ### Evidence fallback
 
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer`
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer|strobealign`
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI=<int>`
 
 ### Example environment setup

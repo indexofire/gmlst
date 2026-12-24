@@ -63,7 +63,7 @@ If you want the smoothest setup, use Pixi. Pixi manages:
 
 - Python interpreter
 - Python dependencies
-- external tools such as `blastn`, `kma`, `minimap2`, `nucmer`, `samtools`, and `kmc`
+- external tools such as `blastn`, `kma`, `minimap2`, `nucmer`, `strobealign`, `samtools`, and `kmc`
 - project tasks such as `pixi run start`, `pixi run test`, and `pixi run check`
 
 ##### Step 1: Install Pixi

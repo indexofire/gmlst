@@ -90,7 +90,7 @@ gmlst utils check [OPTIONS]
 
 | 选项 | 说明 | 默认值 |
 | --- | --- | --- |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer]` | 指定要检查的后端。 | 必填 |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|bstrobealign]` | 指定要检查的后端。 | 必填 |
 
 ### 示例
 ```bash
@@ -117,7 +117,7 @@ gmlst utils benchmark [OPTIONS] SAMPLES...
 | 选项 | 说明 | 默认值 |
 | --- | --- | --- |
 | `-s, --scheme TEXT` | 指定分型方案。 | 必填 |
-| `-b, --backends TEXT` | 要测试的后端列表，使用逗号分隔。 | `blastn,kma,minimap2,nucmer` |
+| `-b, --backends TEXT` | 要测试的后端列表，使用逗号分隔。 | `blastn,kma,minimap2,nucmer,strobealign` |
 | `-r, --repeat INTEGER` | 每个后端重复运行次数，用于稳定计时。 | `1` |
 | `-f, --format [table\|tsv\|json]` | 输出格式。 | `table` |
 | `--cgmlst-gate` | 不跑常规 benchmark，改为执行 cgMLST prefilter on/off gate 检查。 | 关闭 |
@@ -130,7 +130,7 @@ gmlst utils benchmark [OPTIONS] SAMPLES...
 
 ### 示例
 ```bash
-gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer sample.fasta
+gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer,strobealign sample.fasta
 gmlst utils benchmark -s saureus_1 -b blastn,minimap2 -r 3 samples/*.fasta -f json
 gmlst utils benchmark -s vparahaemolyticus_3 -b minimap2 --cgmlst-gate --gate-details-output gate.jsonl samples/*.fasta
 ```

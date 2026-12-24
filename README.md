@@ -12,7 +12,7 @@ English | [简体中文](README.zh.md)
 ## Features
 
 - 🧬 **Broad typing support**: run `gmlst typing mlst`, `gmlst typing cgmlst`, and `gmlst typing tgmlst` from the same CLI.
-- ⚡ **Multiple backends**: use BLAST+, KMA, minimap2, MUMmer4, with built-in exact-hash pre-resolution for cgMLST workflows.
+- ⚡ **Multiple backends**: use BLAST+, KMA, minimap2, MUMmer4, and strobealign, with built-in exact-hash pre-resolution for cgMLST workflows.
 - 🧫 **FASTA and FASTQ input**: type assembled genomes and paired-end raw reads with backend-aware handling.
 - 🗂️ **GenBank/EMBL input**: accept `.gbk`, `.gb`, `.gbff`, and `.embl` (optionally gzipped) directly — records are converted on the fly, no pre-processing.
 - 🗂️ **Multiple providers**: work with PubMLST, Pasteur BIGSdb, Enterobase, cgmlst.org, and local custom schemes.
@@ -42,7 +42,7 @@ conda install python=3.12
 pip install gmlst
 ```
 
-To make gmlst functional, you also need to install bioinformatics alignment tools. Currently, FASTA data supports the `blastn`, `minimap2`, `nucmer`, and `kma` backends. FASTQ data supports the `kma` backend. Install the ones you need based on your data types.
+To make gmlst functional, you also need to install bioinformatics alignment tools. Currently, FASTA data supports the `blastn`, `minimap2`, `nucmer`, `kma`, and `strobealign` backends. FASTQ data supports `kma`, `minimap2`, and `strobealign`. Install the ones you need based on your data types.
 
 ```bash
 # Install all backend dependencies for full functionality
@@ -178,7 +178,7 @@ Use `--format pretty` for human-readable terminal output and `--format json` for
 
 ### Backend notes
 
-- All four backends run through [gseek](https://github.com/indexofire/gseek).
+- All five backends run through [gseek](https://github.com/indexofire/gseek).
 - `typing mlst` and `typing cgmlst` auto-detect common paired FASTQ naming patterns such as `_R1/_R2`, `_1/_2`, and `.1/.2`.
 - `typing cgmlst` uses `minimap2` by default for FASTA assemblies.
 - For FASTQ cgMLST, the CLI follows a KMA-first policy. Use `gmlst typing cgmlst` with KMA for raw reads.

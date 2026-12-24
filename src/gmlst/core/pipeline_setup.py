@@ -99,6 +99,7 @@ def _init_aligner_and_mode(
         fasta_emit_cigar=minimap2_fasta_emit_cigar,
         fasta_speed_profile=minimap2_fasta_speed_profile,
         fastq_mem_mode=kma_fastq_mem_mode,
+        read_length=(getattr(core, "_strobealign_read_length", lambda: 0)() or None),
     )
     aligner.check_dependencies()
     return (
@@ -174,6 +175,8 @@ def _setup_fastq_minimap2_index(
     if force_reindex:
         for name in ("fastq_reps.fasta", "fastq_exact_hashes.sqlite"):
             (index_dir / name).unlink(missing_ok=True)
+        for sti_path in index_dir.glob("fastq_reps.fasta.r*.sti"):
+            sti_path.unlink(missing_ok=True)
     ensure_fastq_rep_fasta(allele_fastas, loci, index_dir=index_dir)
     ensure_fastq_exact_hash_db(allele_fastas, index_dir=index_dir)
     return index_dir
@@ -251,7 +254,11 @@ def _setup_standard_state(
         sample.input_type == "fastq" for sample in samples
     )
     if not use_prefilter:
-        if backend == "minimap2" and all_fastq and scheme_type in CGMLST_SCHEME_TYPES:
+        if (
+            backend in {"minimap2", "strobealign"}
+            and all_fastq
+            and scheme_type in CGMLST_SCHEME_TYPES
+        ):
             index_path = _setup_fastq_minimap2_index(
                 allele_fastas,
                 scheme.loci,
@@ -470,6 +477,9 @@ def _setup_typing_config(
     write_cds_coordinates: bool = True,
 ) -> tuple[TypingContext, list[SampleInput]]:
     """Build the immutable shared :class:`TypingContext` and detected samples."""
+    from gmlst.aligners import canonical_backend
+
+    backend = canonical_backend(backend)
     cache = core.DatabaseCache(cache_root)
     normalized_policy, chew_cds_gate, chew_exact_mode = _normalize_call_policy(
         call_policy, chew_cds_gate
