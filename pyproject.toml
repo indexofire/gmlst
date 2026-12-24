@@ -61,6 +61,7 @@ dev = [
 
 [project.scripts]
 gmlst = "gmlst._entry:main"
+gmlst-mcp = "gmlst.visual.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/indexofire/gmlst"

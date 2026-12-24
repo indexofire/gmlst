@@ -798,3 +798,204 @@ def cmd_visual_export(
         include_meta=include_meta,
         columns_spec=columns_spec,
     )
+
+
+@visual_group.command(
+    "render",
+    context_settings=HELP_SETTINGS,
+    short_help="Render publication-grade MST SVG or PNG without a browser.",
+)
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Profile TSV/CSV input file.",
+)
+@click.option(
+    "--metadata",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Optional metadata TSV/CSV file.",
+)
+@click.option(
+    "--session",
+    "session_json_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Optional gmlst_session.json exported from gmlst visual web.",
+)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Optional JSON file with visual style/layout options.",
+)
+@click.option(
+    "--output",
+    "-o",
+    "output_path",
+    required=True,
+    type=click.Path(path_type=Path),
+    help="Output SVG or PNG file path.",
+)
+@click.option(
+    "--format",
+    "render_format",
+    type=click.Choice(["auto", "svg", "png"], case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Output image format ('auto' infers from --output extension).",
+)
+@click.option(
+    "--method",
+    type=click.Choice(VALID_MST_METHODS, case_sensitive=False),
+    default="grapetree_classic",
+    show_default=True,
+    help="MST algorithm method.",
+)
+@click.option(
+    "--cluster-threshold",
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+    help="Maximum allele distance for outbreak clustering.",
+)
+@click.option(
+    "--layout",
+    "layout_mode",
+    type=click.Choice(["grapetree", "radial", "tree"], case_sensitive=False),
+    default=None,
+    help="Tree layout mode (overrides --config/--session).",
+)
+@click.option(
+    "--color-by",
+    default=None,
+    help="Metadata field or 'cluster_id' used for node colors.",
+)
+@click.option(
+    "--shape-by",
+    default=None,
+    help="Optional metadata field used for node shapes.",
+)
+@click.option(
+    "--theme",
+    type=click.Choice(["light", "dark"], case_sensitive=False),
+    default=None,
+    help="Color theme for rendered figure.",
+)
+@click.option(
+    "--width",
+    type=click.IntRange(320, 6000),
+    default=None,
+    help="Viewport width in pixels.",
+)
+@click.option(
+    "--height",
+    type=click.IntRange(240, 6000),
+    default=None,
+    help="Viewport height in pixels.",
+)
+@click.option(
+    "--scale",
+    type=float,
+    default=2.0,
+    show_default=True,
+    help="PNG rasterization scale factor.",
+)
+@click.option(
+    "--export-session",
+    "export_session_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Also export a gmlst_session.json for handoff to gmlst visual web.",
+)
+@click.pass_context
+@cli_catch_value_errors
+def cmd_visual_render(
+    ctx: click.Context,
+    input_path: Path | None,
+    metadata: Path | None,
+    session_json_path: Path | None,
+    config_path: Path | None,
+    output_path: Path,
+    render_format: str,
+    method: MstMethod,
+    cluster_threshold: int,
+    layout_mode: str | None,
+    color_by: str | None,
+    shape_by: str | None,
+    theme: str | None,
+    width: int | None,
+    height: int | None,
+    scale: float,
+    export_session_path: Path | None,
+) -> None:
+    """Render an MST figure (SVG/PNG) using declarative visual options."""
+    import json as _json
+
+    from gmlst.visual.session import VisualSessionStore
+
+    if input_path is None and session_json_path is None:
+        raise click.UsageError("Provide --input or --session")
+
+    store = VisualSessionStore(max_sessions=1)
+    session = store.open_session(
+        profile_path=str(input_path) if input_path else None,
+        metadata_path=str(metadata) if metadata else None,
+        session_json_path=str(session_json_path) if session_json_path else None,
+        method=method,
+        cluster_threshold=cluster_threshold,
+        force_large=is_force_large(ctx),
+    )
+
+    patch: dict[str, Any] = {}
+    if config_path is not None:
+        raw_cfg = _json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_cfg, dict):
+            raise ValueError("--config must be a JSON object")
+        patch.update(raw_cfg)
+    if layout_mode is not None:
+        patch["layout_mode"] = layout_mode.lower()
+    if color_by is not None:
+        patch["color_by"] = color_by
+    if shape_by is not None:
+        patch["shape_by"] = shape_by
+    if theme is not None:
+        patch["theme"] = theme.lower()
+    if width is not None:
+        patch["width"] = width
+    if height is not None:
+        patch["height"] = height
+    if patch:
+        session.configure(patch)
+
+    fmt = render_format.lower()
+    if fmt == "auto":
+        fmt = "png" if output_path.suffix.lower() == ".png" else "svg"
+
+    _svg, _png, meta = session.render(fmt=fmt, output_path=output_path, scale=scale)
+    if export_session_path is not None:
+        session.export("session_json", output_path=export_session_path)
+    click.echo(
+        f"Rendered {fmt.upper()} ({meta['visible_nodes']} nodes, "
+        f"{meta['visible_edges']} edges) -> {output_path}"
+    )
+
+
+@visual_group.command(
+    "mcp",
+    context_settings=HELP_SETTINGS,
+    short_help="Start the stdio MCP server for AI-agent visual analysis.",
+)
+@click.option(
+    "--max-sessions",
+    type=click.IntRange(1, 128),
+    default=16,
+    show_default=True,
+    help="Maximum concurrent in-memory visual sessions.",
+)
+def cmd_visual_mcp(max_sessions: int) -> None:
+    """Serve stateful MST exploration and SVG/PNG rendering over MCP stdio."""
+    from gmlst.visual.mcp_server import VisualMcpServer
+    from gmlst.visual.session import VisualSessionStore
+
+    server = VisualMcpServer(store=VisualSessionStore(max_sessions=max_sessions))
+    server.serve_stdio()

@@ -10,7 +10,7 @@ from gmlst.commands.scheme import scheme_group
 from gmlst.commands.typing import cmd_typing
 from gmlst.commands.utils import utils_group
 from gmlst.utils import setup_logging
-from gmlst.visual.cli import visual_group
+from gmlst.visual.cli import cmd_visual_mcp, visual_group
 
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
@@ -41,6 +41,7 @@ main.add_command(cmd_typing, name="typing")
 main.add_command(scheme_group, name="scheme")
 main.add_command(utils_group, name="utils")
 main.add_command(visual_group, name="visual")
+main.add_command(cmd_visual_mcp, name="mcp")
 
 
 if __name__ == "__main__":
