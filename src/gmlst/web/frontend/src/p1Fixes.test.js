@@ -703,3 +703,259 @@ test("all Vue SFCs keep <style> tags absent or empty per AGENTS.md", () => {
     }
   }
 });
+
+test("edge weight threshold slider preserves MST topology and edgeWeightMax across drags including below min weight", () => {
+  const vm = createComponentInstance(AppOptions);
+  const graph = {
+    nodes: [
+      { id: 0, label: "S1", member_count: 1, cluster_id: 1, meta: { region: "CN" }, meta_breakdown: { region: { CN: 1 } } },
+      { id: 1, label: "S2", member_count: 1, cluster_id: 1, meta: { region: "JP" }, meta_breakdown: { region: { JP: 1 } } },
+      { id: 2, label: "S3", member_count: 1, cluster_id: 2, meta: { region: "CN" }, meta_breakdown: { region: { CN: 1 } } },
+    ],
+    edges: [
+      { source: 0, target: 1, weight: 5 },
+      { source: 1, target: 2, weight: 20 },
+    ],
+    metadata_fields: ["region"],
+    layout: { root_id: 0 },
+  };
+  vm.graphData = graph;
+  vm.lastData = graph;
+  vm.analysisView = "stats";
+  vm.$refs = {};
+
+  vm.redrawFromLastData();
+  assert.equal(vm.edgeWeightMax, 20);
+  assert.equal(vm.currentRenderedGraph.edges.length, 2);
+  const basePositions = new Map(
+    vm.currentRenderedGraph.nodes.map((n) => [n.id, [n.x, n.y]]),
+  );
+
+  // Drag below minimum edge weight (1 < 5): edges hide, topology and edgeWeightMax stay intact.
+  vm.edgeWeightThreshold = 1;
+  vm.maxWeight = "1";
+  vm.redrawFromLastData();
+  assert.equal(vm.edgeWeightMax, 20);
+  assert.equal(vm.edgeWeightThreshold, 1);
+  assert.equal(vm.maxWeight, "1");
+  assert.equal(vm.currentRenderedGraph.edges.length, 0);
+  assert.equal(vm.totalEdgeCount, 2);
+  assert.equal(vm.filteredEdgeCount, 0);
+  for (const node of vm.currentRenderedGraph.nodes) {
+    assert.deepEqual([node.x, node.y], basePositions.get(node.id));
+  }
+
+  // Drag up to 10: weight-5 edge reappears without toggling other switches.
+  vm.edgeWeightThreshold = 10;
+  vm.maxWeight = "10";
+  vm.redrawFromLastData();
+  assert.equal(vm.edgeWeightMax, 20);
+  assert.equal(vm.currentRenderedGraph.edges.length, 1);
+  assert.equal(vm.currentRenderedGraph.edges[0].weight, 5);
+  assert.equal(vm.filteredEdgeCount, 1);
+  for (const node of vm.currentRenderedGraph.nodes) {
+    assert.deepEqual([node.x, node.y], basePositions.get(node.id));
+  }
+
+  // Drag back to 0 (All): both edges visible again.
+  vm.edgeWeightThreshold = 0;
+  vm.maxWeight = "";
+  vm.redrawFromLastData();
+  assert.equal(vm.currentRenderedGraph.edges.length, 2);
+});
+
+test("onColorByChange clears stale legend filters and recolors nodes immediately", () => {
+  const vm = createComponentInstance(AppOptions);
+  const graph = {
+    nodes: [
+      { id: 0, label: "S1", member_count: 1, cluster_id: 1, meta: { ST: "1", Country: "CN" }, meta_breakdown: { ST: { "1": 1 }, Country: { CN: 1 } } },
+      { id: 1, label: "S2", member_count: 1, cluster_id: 1, meta: { ST: "2", Country: "JP" }, meta_breakdown: { ST: { "2": 1 }, Country: { JP: 1 } } },
+    ],
+    edges: [{ source: 0, target: 1, weight: 3 }],
+    metadata_fields: ["ST", "Country"],
+    layout: { root_id: 0 },
+  };
+  vm.graphData = graph;
+  vm.lastData = graph;
+  vm.metadataFields = ["ST", "Country"];
+  vm.colorBy = "ST";
+  vm.hiddenLegendValues = { "1": true };
+  vm.legendSelectValue = "1";
+  vm.analysisView = "stats";
+  vm.$refs = {};
+
+  vm.colorBy = "Country";
+  vm.onColorByChange();
+
+  assert.deepEqual(vm.hiddenLegendValues, {});
+  assert.equal(vm.legendSelectValue, "");
+  assert.deepEqual(
+    vm.legendItems.map((i) => i.value).sort(),
+    ["CN", "JP"],
+  );
+  const colors = vm.currentRenderedGraph.nodes.map((n) => n.color);
+  assert.notEqual(colors[0], colors[1]);
+  assert.equal(vm.currentRenderedGraph.nodes.every((n) => !n.legendDimmed), true);
+});
+
+test("_drawSvgLegend embeds metadata legend into <svg> for static exports and respects toggle & dragged position", () => {
+  const makeFakeEl = (tag) => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: tag,
+      attributes: attrs,
+      children,
+      textContent: "",
+      classList: {
+        add() {},
+        remove() {},
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener() {},
+      remove() {
+        if (el._parent) {
+          const idx = el._parent.children.indexOf(el);
+          if (idx >= 0) el._parent.children.splice(idx, 1);
+        }
+      },
+      appendChild(child) {
+        child._parent = el;
+        children.push(child);
+        return child;
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : null;
+        for (const c of children) {
+          if (cls && (c.getAttribute("class") || "").split(/\s+/).includes(cls)) return c;
+          const found = c.querySelector(sel);
+          if (found) return found;
+        }
+        return null;
+      },
+      collectText() {
+        const out = [];
+        if (el.textContent) out.push(el.textContent);
+        for (const c of children) out.push(...c.collectText());
+        return out;
+      },
+    };
+    return el;
+  };
+
+  const fakeDoc = {
+    ...makeFakeDocument(),
+    createElementNS(_ns, tag) {
+      return makeFakeEl(tag);
+    },
+  };
+  const fakeSvg = makeFakeEl("svg");
+  fakeSvg.ownerDocument = fakeDoc;
+  fakeSvg.viewBox = { baseVal: { width: 1400, height: 900 } };
+
+  withGlobals({
+    document: fakeDoc,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  }, () => {
+    const vm = createComponentInstance(AppOptions);
+    vm.graphData = SAMPLE_GRAPH;
+    vm.lastData = SAMPLE_GRAPH;
+    vm.graphGroup = makeFakeEl("g");
+    vm.metadataFields = ["region"];
+    vm.colorBy = "region";
+    vm.legendItems = [
+      { value: "North", color: "#1b9e77", count: "1/1" },
+      { value: "South", color: "#d95f02", count: "1/1" },
+    ];
+    vm.shapeBy = "region";
+    vm.showSvgLegend = true;
+
+    // 1) Renders <g class="svg-legend"> with color + shape metadata into <svg>
+    vm._drawSvgLegend(fakeSvg);
+    const legendG = fakeSvg.querySelector(".svg-legend");
+    assert.ok(legendG, "expected .svg-legend inside <svg>");
+    const texts = legendG.collectText();
+    assert.ok(texts.includes("region"));
+    assert.ok(texts.includes("North"));
+    assert.ok(texts.includes("South"));
+
+    // 2) Preserves custom dragged position across redraws & onColorByChange
+    vm.svgLegendPos = { x: 40, y: 55 };
+    vm._drawSvgLegend(fakeSvg);
+    assert.equal(fakeSvg.querySelector(".svg-legend").getAttribute("transform"), "translate(40, 55)");
+
+    // 3) Turning off showSvgLegend removes it from <svg>
+    vm.showSvgLegend = false;
+    vm._drawSvgLegend(fakeSvg);
+    assert.equal(fakeSvg.querySelector(".svg-legend"), null);
+
+    // 4) _resetViewState resets dragged svgLegendPos
+    vm._resetViewState({ metadata_fields: [], table_rows: [] }, "graph");
+    assert.equal(vm.svgLegendPos, null);
+  });
+});
+
+test("SampleProfileDrawer paginates large cgMLST profiles and App.vue keeps table columns compact and toggleable", async () => {
+  const DrawerOptions = await loadSfcOptions(path.join(COMPONENTS_DIR, "SampleProfileDrawer.vue"));
+  const cgAlleles = Array.from({ length: 1500 }, (_, i) => (i % 100 === 0 ? "" : String(i + 1)));
+  const cgRow = {
+    id: 0,
+    sample_id: "SAL_001",
+    cluster_id: 2,
+    member_count: 1,
+    members: ["SAL_001"],
+    profile_key: cgAlleles.join("|"),
+    meta: { ST: "11", Country: "CN" },
+  };
+  const locusNames = Array.from({ length: 1500 }, (_, i) => `CG_${String(i + 1).padStart(4, "0")}`);
+
+  const drawer = createComponentInstance(DrawerOptions, {
+    open: true,
+    row: cgRow,
+    locusNames,
+    metadataFields: ["ST", "Country"],
+    locale: "zh",
+  });
+  assert.equal(drawer.profileSummary.total, 1500);
+  assert.equal(drawer.profileSummary.missing, 15);
+  assert.equal(drawer.profileSummary.isCompact, false);
+  // Initially paginates to 120 rows instead of rendering all 1,500 loci at once
+  assert.equal(drawer.visibleEntries.length, 120);
+  assert.equal(drawer.visibleEntries[0].locus, "CG_0001");
+  assert.equal(drawer.remainingCount, 1380);
+
+  drawer.statusFilter = "missing";
+  assert.equal(drawer.filteredEntries.length, 15);
+  drawer.statusFilter = "all";
+  drawer.alleleQuery = "CG_1499";
+  assert.equal(drawer.filteredEntries.length, 1);
+  assert.equal(drawer.filteredEntries[0].allele, "1499");
+
+  // App.vue table column ordering, column toggling, drawer open/close & reset
+  const vm = createComponentInstance(AppOptions);
+  vm.metadataFields = ["ST", "Country"];
+  vm.tableRows = [cgRow];
+  vm.tsvText = `FILE\tST\tCountry\t${locusNames.join("\t")}\nSAL_001\t11\tCN\t${cgAlleles.join("\t")}\n`;
+
+  assert.equal(vm.profileLocusNames.length, 1500);
+  assert.equal(vm.displayTableColumns[vm.displayTableColumns.length - 1].key, "profile_key");
+  assert.equal(vm.profileSummaryFor(cgRow).compactLabel, "1485/1500 (99%)");
+
+  vm.toggleTableColumn("member_count");
+  assert.equal(vm.hiddenTableColumnCount, 1);
+  assert.equal(vm.displayTableColumns.some((c) => c.key === "member_count"), false);
+  vm.toggleTableColumn("sample_id");
+  assert.equal(vm.displayTableColumns[0].key, "sample_id");
+
+  vm.openSampleProfile(cgRow);
+  assert.equal(vm.profileDrawerRow.sample_id, "SAL_001");
+  vm.closeSampleProfile();
+  assert.equal(vm.profileDrawerRow, null);
+
+  vm.openSampleProfile(cgRow);
+  vm.tableExpandedModalOpen = true;
+  vm._resetViewState({ metadata_fields: [], table_rows: [] }, "graph");
+  assert.equal(vm.profileDrawerRow, null);
+  assert.equal(vm.tableExpandedModalOpen, false);
+});

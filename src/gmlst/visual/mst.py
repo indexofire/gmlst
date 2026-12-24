@@ -21,6 +21,7 @@ from gmlst.visual.mst_shared import (
     _aggregate_profiles,
     _build_payload,
     _detect_non_allele_columns,
+    _extract_tsv_sample_labels,
     _parse_metadata_text,
     _parse_rows,
     _profile_difference,
@@ -128,7 +129,14 @@ def build_mst_from_tsv(
             method=method,
         )
 
-    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
+    sample_labels = (
+        _extract_tsv_sample_labels(tsv_text)
+        if metadata_text and metadata_text.strip()
+        else None
+    )
+    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(
+        metadata_text, sample_labels=sample_labels
+    )
     nodes, loci, metadata_fields = _parse_rows(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
@@ -201,7 +209,14 @@ def build_distance_matrix_from_tsv(
     if not tsv_text.strip():
         raise ValueError("No TSV content provided")
 
-    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
+    sample_labels = (
+        _extract_tsv_sample_labels(tsv_text)
+        if metadata_text and metadata_text.strip()
+        else None
+    )
+    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(
+        metadata_text, sample_labels=sample_labels
+    )
     nodes, _loci, metadata_fields = _parse_rows(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
@@ -385,7 +400,14 @@ def build_allele_heatmap_from_tsv(
     if not tsv_text.strip():
         raise ValueError("No TSV content provided")
 
-    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
+    sample_labels = (
+        _extract_tsv_sample_labels(tsv_text)
+        if metadata_text and metadata_text.strip()
+        else None
+    )
+    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(
+        metadata_text, sample_labels=sample_labels
+    )
     nodes, loci, metadata_fields = _parse_rows(
         tsv_text,
         metadata_by_sample=metadata_by_sample,

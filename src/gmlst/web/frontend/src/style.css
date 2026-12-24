@@ -4919,3 +4919,588 @@ input:focus-visible {
   color: var(--sidebar-text-muted);
   line-height: 1.3;
 }
+
+.svg-legend {
+  cursor: grab;
+  user-select: none;
+}
+
+.svg-legend.is-dragging {
+  cursor: grabbing;
+}
+
+/* ── Compact cgMLST Table, Column Picker, Expanded Modal & Allele Drawer ── */
+.studio-table-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.table-columns-popover {
+  padding: 8px 10px;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 8px;
+  background: var(--sidebar-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.table-columns-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sidebar-text-muted);
+}
+
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.table-columns-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+
+.table-col-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--sidebar-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.isolate-table-compact th,
+.isolate-table-compact td {
+  white-space: nowrap;
+  padding: 6px 9px;
+}
+
+.isolate-table-compact th.is-sticky-col,
+.isolate-table-compact td.is-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--sidebar-surface);
+  box-shadow: 1px 0 0 var(--sidebar-border);
+}
+
+.isolate-table-compact thead th.is-sticky-col {
+  z-index: 4;
+  background: var(--sidebar-surface-subtle);
+}
+
+.isolate-table-compact tbody tr:hover td.is-sticky-col {
+  background: var(--sidebar-surface-subtle);
+}
+
+.isolate-table-compact tbody tr.selected td.is-sticky-col {
+  background: var(--sidebar-accent-subtle);
+}
+
+.isolate-table-expanded th.is-sticky-col,
+.isolate-table-expanded td.is-sticky-col {
+  background: var(--surface);
+  box-shadow: 1px 0 0 var(--border);
+}
+
+.isolate-table-expanded thead th.is-sticky-col {
+  background: var(--surface-2);
+}
+
+.isolate-table-expanded tbody tr:hover td.is-sticky-col {
+  background: var(--surface-2);
+}
+
+.isolate-table-expanded tbody tr.selected td.is-sticky-col {
+  background: var(--accent-subtle);
+}
+
+.cell-ellipsis {
+  display: inline-block;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.isolate-table-expanded .cell-ellipsis {
+  max-width: 240px;
+}
+
+.cell-muted {
+  color: var(--text-3);
+}
+
+.profile-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  max-width: 195px;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.sidebar .profile-pill-btn {
+  border-color: var(--sidebar-border);
+  background: var(--sidebar-surface-subtle);
+  color: var(--sidebar-text);
+}
+
+.profile-pill-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-subtle);
+}
+
+.profile-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-pill-bar {
+  width: 28px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.profile-pill-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+/* Expanded Table Modal */
+.table-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.table-modal {
+  width: min(1240px, 94vw);
+  height: min(820px, 86vh);
+  background: var(--surface);
+  color: var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.table-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.table-modal-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.table-modal-title-row h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.table-modal-hint {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.table-modal-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.table-modal-search {
+  width: 240px;
+}
+
+.table-modal-scroll {
+  overflow: auto;
+  min-height: 0;
+}
+
+/* Sample Allele Profile Slide-Over Drawer */
+.profile-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.profile-drawer {
+  width: min(560px, 94vw);
+  height: 100%;
+  background: var(--surface);
+  color: var(--text-1);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -16px 0 42px rgba(15, 23, 42, 0.25);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.profile-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.profile-drawer-title-group {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-drawer-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-drawer-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.profile-meta-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+
+.profile-meta-badge.accent {
+  background: var(--primary-subtle);
+  color: var(--primary);
+}
+
+.profile-drawer-body {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.profile-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.profile-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+
+.profile-section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.profile-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.profile-meta-cell {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.profile-meta-key {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.profile-meta-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-members-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-members-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.profile-member-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.profile-member-chip.muted {
+  color: var(--text-3);
+}
+
+.profile-completeness-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-completeness-stats {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.profile-completeness-pct {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.profile-completeness-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.profile-completeness-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.profile-allele-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-filter-pills {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.profile-filter-pill {
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.profile-filter-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-subtle);
+  color: var(--primary);
+}
+
+.profile-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-3);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.profile-allele-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.profile-allele-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.profile-allele-table th,
+.profile-allele-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.profile-allele-table th {
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.profile-allele-table .col-idx {
+  width: 44px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.profile-allele-table .col-locus {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-allele-table .col-allele {
+  width: 110px;
+  text-align: right;
+}
+
+.profile-allele-table tr.is-missing {
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.allele-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.allele-pill.missing {
+  border-style: dashed;
+  color: var(--text-3);
+  background: transparent;
+}
+
+.profile-load-more {
+  padding: 10px 12px;
+  background: var(--surface-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-load-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.profile-load-btns {
+  display: inline-flex;
+  gap: 6px;
+}

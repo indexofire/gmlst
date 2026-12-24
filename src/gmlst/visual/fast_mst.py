@@ -31,7 +31,10 @@ from gmlst.visual.mst_grapetree import (
 )
 from gmlst.visual.mst_shared import (
     META_COLUMNS,
+    _build_metadata_lookup,
     _detect_non_allele_columns,
+    _extract_tsv_sample_labels,
+    _lookup_sample_metadata,
     _merge_metadata,
     _metadata_fields_for,
     _parse_metadata_text,
@@ -135,7 +138,15 @@ def parse_packed_table(
     if not tsv_text.strip():
         raise ValueError("No TSV content provided")
 
-    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(metadata_text)
+    sample_labels = (
+        _extract_tsv_sample_labels(tsv_text)
+        if metadata_text and metadata_text.strip()
+        else None
+    )
+    metadata_by_sample, extra_metadata_fields = _parse_metadata_text(
+        metadata_text, sample_labels=sample_labels
+    )
+    metadata_lookup = _build_metadata_lookup(metadata_by_sample)
     cleaned_text = _strip_utf8_bom(tsv_text)
     delimiter = _sniff_delimiter(cleaned_text)
     reader = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
@@ -215,7 +226,7 @@ def parse_packed_table(
         }
         row_metadata = _merge_metadata(
             row_metadata,
-            metadata_by_sample.get(label, {}),
+            _lookup_sample_metadata(label, metadata_lookup),
         )
         labels.append(label)
         metadata.append(row_metadata)

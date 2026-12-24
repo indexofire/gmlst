@@ -565,7 +565,7 @@ export function nodeCategoryCounts(node, colorField) {
  * Build the inline style object for a legend item chip.
  *
  * Uses theme CSS custom properties and `color-mix` so chips stay legible in
- * both light and dark modes and work with hex or `hcl(...)` fallback colors.
+ * both light and dark modes and work with hex or `hsl(...)` fallback colors.
  *
  * @param {object} item
  * @param {object} hiddenLegendValues
@@ -617,10 +617,10 @@ export function colorMapFor(nodes, colorField, schemeName) {
     if (index < activePalette.length) {
       mapping.set(value, activePalette[index]);
     } else {
-      const hue = (index * 137.508) % 360;
-      const chroma = 60 + (index % 3) * 15;
-      const luminance = 50 + (index % 4) * 5;
-      mapping.set(value, `hcl(${hue}, ${chroma}%, ${luminance}%)`);
+      const hue = Math.round((index * 137.508) % 360);
+      const saturation = 62 + (index % 3) * 10;
+      const lightness = 42 + (index % 4) * 6;
+      mapping.set(value, `hsl(${hue}, ${saturation}%, ${lightness}%)`);
     }
   });
   return mapping;

@@ -83,7 +83,14 @@ import AlleleHeatmap from "./components/AlleleHeatmap.vue";
 import LegendBar from "./components/LegendBar.vue";
 import SummaryView from "./components/SummaryView.vue";
 import StatsView from "./components/StatsView.vue";
+import SampleProfileDrawer from "./components/SampleProfileDrawer.vue";
 import { formatNumber } from "./format.js";
+import { appendSvgLegendElement, computeSvgLegendLayout } from "./svgLegend.js";
+import {
+  extractLocusNamesFromTsv,
+  orderDisplayTableColumns,
+  summarizeProfileKey,
+} from "./sampleProfile.js";
 import {
   fetchMst,
   fetchDistanceMatrix,
@@ -157,6 +164,7 @@ export default {
     LegendBar,
     SummaryView,
     StatsView,
+    SampleProfileDrawer,
   },
   data() {
     return {
@@ -228,6 +236,10 @@ export default {
       tableSelectionOnly: false,
       tableSortKey: "sample_id",
       tableSortDirection: "asc",
+      tableHiddenColumns: {},
+      tableColumnsPopoverOpen: false,
+      tableExpandedModalOpen: false,
+      profileDrawerRow: null,
       clusterSummary: [],
       clusterFilter: "",
       distanceMatrix: [],
@@ -262,6 +274,8 @@ export default {
       statsLine: "",
       statsMeta: null,
       legendItems: [],
+      showSvgLegend: true,
+      svgLegendPos: null,
       hiddenLegendValues: {},
       hoveredLegendValue: null,
       lastData: null,
@@ -479,6 +493,21 @@ export default {
     },
     tableColumns() {
       return visibleTableColumns(this.metadataFields);
+    },
+    profileLocusNames() {
+      if (Array.isArray(this.heatmapLoci) && this.heatmapLoci.length > 0) {
+        return this.heatmapLoci;
+      }
+      return extractLocusNamesFromTsv(this.tsvText, this.metadataFields);
+    },
+    displayTableColumns() {
+      return orderDisplayTableColumns(this.tableColumns, this.tableHiddenColumns);
+    },
+    toggleableTableColumns() {
+      return this.tableColumns.filter((col) => col.key !== "sample_id");
+    },
+    hiddenTableColumnCount() {
+      return this.toggleableTableColumns.filter((col) => Boolean(this.tableHiddenColumns[col.key])).length;
     },
     shapeFieldOptions() {
       return this.metadataFields.filter((f) => f !== this.colorBy);
@@ -1433,6 +1462,18 @@ export default {
         return;
       }
       if (!mod && event.key === "Escape") {
+        if (this.profileDrawerRow) {
+          this.closeSampleProfile();
+          return;
+        }
+        if (this.tableExpandedModalOpen) {
+          this.tableExpandedModalOpen = false;
+          return;
+        }
+        if (this.tableColumnsPopoverOpen) {
+          this.tableColumnsPopoverOpen = false;
+          return;
+        }
         if (this.buildError) {
           this.dismissBuildError();
         }
@@ -1929,6 +1970,7 @@ export default {
         return;
       }
       svg.querySelector(".scale-bar")?.remove();
+      svg.querySelector(".svg-legend")?.remove();
       while (svg.firstChild) {
         svg.removeChild(svg.firstChild);
       }
@@ -2317,9 +2359,15 @@ export default {
       // show/hide pass is not enough: redraw when the flag changes.
       this.redrawFromLastData();
     },
+    onColorByChange() {
+      this.hiddenLegendValues = {};
+      this.legendSelectValue = "";
+      this.hoveredLegendValue = null;
+      this.redrawFromLastData();
+    },
     applySuggestedColor(field) {
       this.colorBy = field;
-      this.redrawFromLastData();
+      this.onColorByChange();
     },
     clearManualRoot() {
       this.manualRootId = null;
@@ -2473,6 +2521,64 @@ export default {
     },
     tableCellValue(row, key) {
       return valueForColumn(row, key) || "-";
+    },
+    profileSummaryFor(row) {
+      return summarizeProfileKey(row?.profile_key || "");
+    },
+    tableCellTooltip(row, key) {
+      if (key === "profile_key") {
+        const s = this.profileSummaryFor(row);
+        if (!s.total) return "-";
+        return this.t("studio.profilePillTooltip", {
+          called: s.called,
+          total: s.total,
+          pct: s.completenessPct,
+        });
+      }
+      return String(this.tableCellValue(row, key));
+    },
+    openSampleProfile(row) {
+      if (!row) return;
+      this.profileDrawerRow = row;
+    },
+    closeSampleProfile() {
+      this.profileDrawerRow = null;
+    },
+    openInspectedNodeProfile() {
+      const nodeId = this.selectedTableNodeId;
+      if (nodeId == null) return;
+      const row = this.tableRows.find((r) => r.id === nodeId);
+      if (row) {
+        this.openSampleProfile(row);
+      }
+    },
+    toggleTableColumn(key) {
+      if (key === "sample_id") return;
+      const next = { ...this.tableHiddenColumns };
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = true;
+      }
+      this.tableHiddenColumns = next;
+    },
+    resetTableColumns() {
+      this.tableHiddenColumns = {};
+    },
+    selectSampleForDiffFromDrawer(sampleId) {
+      if (!sampleId) return;
+      const next = nextCompareSelection(
+        this.compareLeftLabel,
+        this.compareRightLabel,
+        sampleId,
+      );
+      this.compareLeftLabel = next.left;
+      this.compareRightLabel = next.right;
+      this.profileDrawerRow = null;
+      this.tableExpandedModalOpen = false;
+      this.sidebarCollapsed = false;
+      this.sidebarTab = "samples";
+      this.samplesSubTab = "inspect";
     },
     applySessionPayload(payload) {
       this.stopTimeline();
@@ -2711,6 +2817,89 @@ export default {
       g.appendChild(text);
 
       svg.appendChild(g);
+    },
+    _buildShapeLegendItems() {
+      if (!this.shapeBy) return [];
+      const nodes = this.currentCollapseSourceGraph?.nodes || this.graphSource?.nodes || [];
+      const counts = new Map();
+      for (const node of nodes) {
+        const raw = node.meta?.[this.shapeBy];
+        if (raw === undefined || raw === null) continue;
+        const val = String(raw).trim();
+        if (!val) continue;
+        counts.set(val, (counts.get(val) || 0) + Math.max(1, Number(node.member_count || 1)));
+      }
+      return Array.from(counts.entries())
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+        .map(([value, count]) => ({
+          value,
+          count: Math.round(count),
+          shapeIndex: this.shapeIndexFor(value),
+        }));
+    },
+    _drawSvgLegend(svg) {
+      svg?.querySelector(".svg-legend")?.remove();
+      if (!svg || !this.graphGroup || !this.showSvgLegend) {
+        return;
+      }
+      const vb = svg.viewBox?.baseVal;
+      const svgW = (vb && vb.width) || 1400;
+      const svgH = (vb && vb.height) || 900;
+      const colorTitle =
+        this.colorBy === "cluster_id" ? this.t("studio.colorCluster") : this.colorBy;
+      const layout = computeSvgLegendLayout({
+        colorBy: this.colorBy,
+        colorTitle,
+        legendItems: this.legendItems,
+        hiddenLegendValues: this.hiddenLegendValues,
+        shapeBy: this.shapeBy,
+        shapeItems: this._buildShapeLegendItems(),
+        svgWidth: svgW,
+        svgHeight: svgH,
+        position: this.svgLegendPos,
+        moreLabelFn: (count) => this.t("legend.more", { count }),
+      });
+      if (!layout) {
+        return;
+      }
+      const g = appendSvgLegendElement(svg, layout, {
+        theme: this.graphTheme(),
+        dragHint: this.t("legend.dragHint"),
+      });
+      g.addEventListener("dblclick", (event) => {
+        event.stopPropagation();
+        this.svgLegendPos = null;
+        this._drawSvgLegend(svg);
+      });
+      g.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
+        event.stopPropagation();
+        event.preventDefault();
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const scaleX = svgW / rect.width;
+        const scaleY = svgH / rect.height;
+        const startClientX = event.clientX;
+        const startClientY = event.clientY;
+        const startX = layout.x;
+        const startY = layout.y;
+        const maxX = Math.max(8, svgW - layout.width - 8);
+        const maxY = Math.max(8, svgH - layout.height - 8);
+        g.classList.add("is-dragging");
+        const onMove = (moveEvent) => {
+          const nextX = Math.max(8, Math.min(maxX, Math.round(startX + (moveEvent.clientX - startClientX) * scaleX)));
+          const nextY = Math.max(8, Math.min(maxY, Math.round(startY + (moveEvent.clientY - startClientY) * scaleY)));
+          this.svgLegendPos = { x: nextX, y: nextY };
+          g.setAttribute("transform", `translate(${nextX}, ${nextY})`);
+        };
+        const onUp = () => {
+          g.classList.remove("is-dragging");
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
     },
     _getNodePosition(nodeId) {
       if (this.nodePositionOverrides[nodeId]) {
@@ -3178,7 +3367,10 @@ export default {
       // them with the node-size slider.
       this._autoNodeScale = autoNodeScale(activeGraph.nodes.length);
       const maxWeight = parseMaxWeight(this.maxWeight);
-      const visibleEdges = filteredEdges(activeGraph.edges, maxWeight);
+      // Keep the full MST edges for layout computation and weight-range tracking
+      // so dragging the Edge Filter slider hides edges > maxWeight in place
+      // without destroying tree topology or shrinking edgeWeightMax.
+      const visibleEdges = activeGraph.edges;
       const fullLayoutData = this.computePositions(
         activeGraph.nodes,
         visibleEdges,
@@ -4612,6 +4804,7 @@ export default {
         this.graphSource?.sample_count || rawNodes.length,
       );
       this._drawScaleBar(svg);
+      this._drawSvgLegend(svg);
       this._applyLegendHover();
       this._applySemanticZoomLOD();
       if (!this.hasFittedCamera) {
@@ -4717,11 +4910,15 @@ export default {
       this.hiddenLegendValues = {};
       this.legendSelectValue = "";
       this.hoveredLegendValue = null;
+      this.svgLegendPos = null;
       this.nodeSearchQuery = "";
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
       this.inspectedItem = null;
       this.pinnedInspection = false;
+      this.profileDrawerRow = null;
+      this.tableColumnsPopoverOpen = false;
+      this.tableExpandedModalOpen = false;
       this.timelineField = "";
       this.timelineValue = 0;
       this.hiddenNonTreeEdges = 0;
@@ -4987,6 +5184,10 @@ export default {
       this.tableRows = [];
       this.tableQuery = "";
       this.tableSelectionOnly = false;
+      this.tableHiddenColumns = {};
+      this.tableColumnsPopoverOpen = false;
+      this.tableExpandedModalOpen = false;
+      this.profileDrawerRow = null;
       this.metadataFields = [];
       this.suggestedColorFields = [];
       this.colorBy = "";
@@ -5011,6 +5212,7 @@ export default {
       this.hiddenLegendValues = {};
       this.legendSelectValue = "";
       this.hoveredLegendValue = null;
+      this.svgLegendPos = null;
       this.nodeSearchQuery = "";
       this.nodeSearchActive = false;
       this.multiSelectedNodeIds = [];
@@ -6245,7 +6447,7 @@ export default {
                     <span class="studio-card-title">{{ t("studio.colorCardTitle") }}</span>
                   </div>
                   <label class="field-label" for="color-by">{{ t("studio.colorByLabel") }}</label>
-                  <select id="color-by" v-model="colorBy" @change="redrawFromLastData">
+                  <select id="color-by" v-model="colorBy" @change="onColorByChange">
                     <option value="">{{ t("studio.colorNone") }}</option>
                     <option value="cluster_id">{{ t("studio.colorCluster") }}</option>
                     <option v-for="field in metadataFields" :key="field" :value="field">
@@ -6286,6 +6488,13 @@ export default {
                         </option>
                       </select>
                     </div>
+                  </div>
+                  <div v-if="analysisView === 'graph'" class="studio-switch-list">
+                    <label class="studio-switch">
+                      <input type="checkbox" v-model="showSvgLegend" @change="redrawFromLastData" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                      <span class="switch-copy">{{ t("studio.toggleSvgLegend") }}</span>
+                    </label>
                   </div>
                 </div>
 
@@ -6624,6 +6833,7 @@ export default {
                       :aria-label="t('studio.edgeWeightThresholdAria')"
                       v-model.number="edgeWeightThreshold"
                       @input="onThresholdChange"
+                      @change="onThresholdChange"
                     />
                     <span class="threshold-bound">{{ edgeWeightMax }}</span>
                   </div>
@@ -6729,20 +6939,73 @@ export default {
                         <span class="switch-track" aria-hidden="true"></span>
                         <span class="switch-copy">{{ t("studio.selectedOnly") }}</span>
                       </label>
-                      <button type="button" class="studio-field-chip" @click="exportTableTsv">
-                        {{ t("studio.exportTsv") }}
-                      </button>
+                      <div class="studio-table-btn-group">
+                        <button
+                          type="button"
+                          class="studio-field-chip"
+                          :class="{ accent: tableColumnsPopoverOpen || hiddenTableColumnCount > 0 }"
+                          @click="tableColumnsPopoverOpen = !tableColumnsPopoverOpen"
+                        >
+                          {{
+                            hiddenTableColumnCount > 0
+                              ? t("studio.columnsCount", { hidden: hiddenTableColumnCount })
+                              : t("studio.columnsBtn")
+                          }}
+                        </button>
+                        <button
+                          type="button"
+                          class="studio-field-chip"
+                          :title="t('studio.expandTableTitle')"
+                          @click="tableExpandedModalOpen = true"
+                        >
+                          {{ t("studio.expandTableBtn") }}
+                        </button>
+                        <button type="button" class="studio-field-chip" @click="exportTableTsv">
+                          {{ t("studio.exportTsv") }}
+                        </button>
+                      </div>
+                    </div>
+                    <div v-if="tableColumnsPopoverOpen" class="table-columns-popover">
+                      <div class="table-columns-popover-head">
+                        <span>{{ t("studio.columnsPickerTitle") }}</span>
+                        <button
+                          v-if="hiddenTableColumnCount > 0"
+                          type="button"
+                          class="link-btn"
+                          @click="resetTableColumns"
+                        >
+                          {{ t("studio.columnsReset") }}
+                        </button>
+                      </div>
+                      <div class="table-columns-grid">
+                        <label
+                          v-for="col in toggleableTableColumns"
+                          :key="col.key"
+                          class="table-col-check"
+                        >
+                          <input
+                            type="checkbox"
+                            :checked="!tableHiddenColumns[col.key]"
+                            @change="toggleTableColumn(col.key)"
+                          />
+                          <span>{{ tableColumnLabel(col) }}</span>
+                        </label>
+                      </div>
                     </div>
                   </div>
                   <div ref="tablePanel" class="table-panel studio-table-scroll">
-                    <table class="isolate-table">
+                    <table class="isolate-table isolate-table-compact">
                       <thead>
                         <tr>
                           <th
-                            v-for="column in tableColumns"
+                            v-for="column in displayTableColumns"
                             :key="column.key"
                             class="sortable"
-                            :class="{ sorted: tableSortKey === column.key }"
+                            :class="{
+                              sorted: tableSortKey === column.key,
+                              'is-sticky-col': column.key === 'sample_id',
+                              'is-profile-col': column.key === 'profile_key',
+                            }"
                             tabindex="0"
                             role="button"
                             :aria-sort="
@@ -6770,8 +7033,46 @@ export default {
                           :class="{ selected: selectedTableNodeId === row.id }"
                           @click="selectTableRow(row)"
                         >
-                          <td v-for="column in tableColumns" :key="column.key">
-                            {{ tableCellValue(row, column.key) }}
+                          <td
+                            v-for="column in displayTableColumns"
+                            :key="column.key"
+                            :class="{
+                              'is-sticky-col': column.key === 'sample_id',
+                              'is-profile-col': column.key === 'profile_key',
+                            }"
+                          >
+                            <template v-if="column.key === 'profile_key'">
+                              <button
+                                v-if="profileSummaryFor(row).total > 0"
+                                type="button"
+                                class="profile-pill-btn"
+                                :class="{ 'is-compact-mlst': profileSummaryFor(row).isCompact }"
+                                :title="tableCellTooltip(row, column.key)"
+                                @click.stop="openSampleProfile(row)"
+                              >
+                                <span class="profile-pill-text">
+                                  {{ profileSummaryFor(row).compactLabel }}
+                                </span>
+                                <span
+                                  v-if="!profileSummaryFor(row).isCompact"
+                                  class="profile-pill-bar"
+                                  aria-hidden="true"
+                                >
+                                  <span
+                                    class="profile-pill-bar-fill"
+                                    :style="{ width: `${profileSummaryFor(row).completenessPct}%` }"
+                                  ></span>
+                                </span>
+                              </button>
+                              <span v-else class="cell-muted">-</span>
+                            </template>
+                            <span
+                              v-else
+                              class="cell-ellipsis"
+                              :title="tableCellTooltip(row, column.key)"
+                            >
+                              {{ tableCellValue(row, column.key) }}
+                            </span>
                           </td>
                         </tr>
                       </tbody>
@@ -6857,14 +7158,22 @@ export default {
                       <div v-for="line in inspectedItem.lines" :key="line" class="inspect-line">
                         {{ formatInspectLine(line) }}
                       </div>
-                      <button
-                        v-if="inspectedItem.kind === 'node'"
-                        class="studio-field-chip accent"
-                        type="button"
-                        @click="setManualRoot(inspectedItem.nodeId)"
-                      >
-                        {{ t("studio.setAsRoot") }}
-                      </button>
+                      <div v-if="inspectedItem.kind === 'node'" class="studio-chip-row">
+                        <button
+                          class="studio-field-chip accent"
+                          type="button"
+                          @click="setManualRoot(inspectedItem.nodeId)"
+                        >
+                          {{ t("studio.setAsRoot") }}
+                        </button>
+                        <button
+                          class="studio-field-chip"
+                          type="button"
+                          @click="openInspectedNodeProfile"
+                        >
+                          {{ t("studio.viewAllelesBtn") }}
+                        </button>
+                      </div>
                     </div>
                     <p v-else class="studio-hint">
                       {{ t("studio.inspectEmptyHint") }}
@@ -7054,7 +7363,7 @@ export default {
             <span class="loading-text">{{ t("hud.processing") }}</span>
           </div>
           <template v-if="hasGraphData">
-            <svg ref="svg" id="graph" viewBox="0 0 1400 900" role="img" :aria-label="t('hud.graphSvgAria')"></svg>
+            <svg ref="svg" id="graph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 900" role="img" :aria-label="t('hud.graphSvgAria')"></svg>
 
             <!-- Floating Top-Left MST Canvas Controls -->
             <div class="canvas-hud-top" @mousedown.stop @wheel.stop>
@@ -7406,6 +7715,137 @@ export default {
       class="hidden-color-picker"
       :value="nodeColorPickerValue"
       @input="applyCustomNodeColor($event.target.value)"
+    />
+
+    <!-- Expanded Full-Width Sample Table Modal -->
+    <div
+      v-if="tableExpandedModalOpen"
+      class="table-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('studio.expandTableTitle')"
+      @click.self="tableExpandedModalOpen = false"
+    >
+      <div class="table-modal">
+        <header class="table-modal-head">
+          <div class="table-modal-title-row">
+            <h2>{{ t("studio.subTabTable", { count: filteredTableRows.length }) }}</h2>
+            <span v-if="tableTruncated" class="table-modal-hint">
+              {{ t("studio.tableTruncated", { limit: tableRenderLimit, total: filteredTableRows.length }) }}
+            </span>
+          </div>
+          <div class="table-modal-controls">
+            <input
+              v-model="tableQuery"
+              class="table-search table-modal-search"
+              type="text"
+              :placeholder="t('studio.tableSearchPlaceholder')"
+            />
+            <button type="button" class="studio-field-chip" @click="exportTableTsv">
+              {{ t("studio.exportTsv") }}
+            </button>
+            <button
+              type="button"
+              class="pair-close-btn"
+              :aria-label="t('profileDrawer.close')"
+              @click="tableExpandedModalOpen = false"
+            >
+              ✕
+            </button>
+          </div>
+        </header>
+        <div class="table-modal-scroll">
+          <table class="isolate-table isolate-table-compact isolate-table-expanded">
+            <thead>
+              <tr>
+                <th
+                  v-for="column in displayTableColumns"
+                  :key="`modal-${column.key}`"
+                  class="sortable"
+                  :class="{
+                    sorted: tableSortKey === column.key,
+                    'is-sticky-col': column.key === 'sample_id',
+                    'is-profile-col': column.key === 'profile_key',
+                  }"
+                  tabindex="0"
+                  role="button"
+                  @click="toggleTableSort(column.key)"
+                  @keydown.enter="toggleTableSort(column.key)"
+                  @keydown.space.prevent="toggleTableSort(column.key)"
+                >
+                  {{ tableColumnLabel(column) }}
+                  <span
+                    v-if="tableSortKey === column.key"
+                    class="sort-arrow"
+                    aria-hidden="true"
+                  >{{ tableSortDirection === 'asc' ? '▲' : '▼' }}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="row in visibleTableRows"
+                :key="`modal-row-${row.id}`"
+                :class="{ selected: selectedTableNodeId === row.id }"
+                @click="selectTableRow(row)"
+              >
+                <td
+                  v-for="column in displayTableColumns"
+                  :key="`modal-cell-${column.key}`"
+                  :class="{
+                    'is-sticky-col': column.key === 'sample_id',
+                    'is-profile-col': column.key === 'profile_key',
+                  }"
+                >
+                  <template v-if="column.key === 'profile_key'">
+                    <button
+                      v-if="profileSummaryFor(row).total > 0"
+                      type="button"
+                      class="profile-pill-btn"
+                      :class="{ 'is-compact-mlst': profileSummaryFor(row).isCompact }"
+                      :title="tableCellTooltip(row, column.key)"
+                      @click.stop="openSampleProfile(row)"
+                    >
+                      <span class="profile-pill-text">
+                        {{ profileSummaryFor(row).compactLabel }}
+                      </span>
+                      <span
+                        v-if="!profileSummaryFor(row).isCompact"
+                        class="profile-pill-bar"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class="profile-pill-bar-fill"
+                          :style="{ width: `${profileSummaryFor(row).completenessPct}%` }"
+                        ></span>
+                      </span>
+                    </button>
+                    <span v-else class="cell-muted">-</span>
+                  </template>
+                  <span
+                    v-else
+                    class="cell-ellipsis"
+                    :title="tableCellTooltip(row, column.key)"
+                  >
+                    {{ tableCellValue(row, column.key) }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sample Allele Profile Inspector Drawer -->
+    <SampleProfileDrawer
+      :open="Boolean(profileDrawerRow)"
+      :row="profileDrawerRow"
+      :locus-names="profileLocusNames"
+      :metadata-fields="metadataFields"
+      :locale="locale"
+      @close="closeSampleProfile"
+      @select-compare="selectSampleForDiffFromDrawer"
     />
   </div>
 </template>

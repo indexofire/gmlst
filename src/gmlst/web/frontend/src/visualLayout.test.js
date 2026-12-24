@@ -386,7 +386,7 @@ test("colorMapFor falls back to generated colors for many values", () => {
   const map = colorMapFor(nodes, "Group", "default");
   const lastValue = `G${String(PALETTE.length).padStart(2, "0")}`;
   const lastColor = map.get(lastValue);
-  assert.ok(lastColor.startsWith("hcl("));
+  assert.ok(lastColor.startsWith("hsl("));
 });
 
 test("colorMapFor selects the requested color scheme", () => {

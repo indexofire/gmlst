@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import logging as _logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import cast
 
@@ -375,11 +376,171 @@ def _metadata_fields_for(fieldnames: list[str], sample_key: str) -> list[str]:
     return [name for name in fieldnames if name in META_COLUMNS and name != sample_key]
 
 
+_COMPRESSED_SUFFIXES = (".gz", ".bz2", ".xz")
+_FASTQ_SUFFIXES = (".fastq", ".fq")
+_SEQ_SUFFIXES = (
+    ".fastq",
+    ".fq",
+    ".fasta",
+    ".fna",
+    ".fa",
+    ".fas",
+    ".fsa",
+    ".gbk",
+    ".gbff",
+    ".gb",
+)
+_PAIRED_SUFFIXES = ("_r1_001", "_r2_001", "_r1", "_r2", "_1", "_2")
+_PREFERRED_META_KEYS = (
+    "file",
+    "id",
+    "sample",
+    "sample_id",
+    "strain",
+    "isolate",
+    "name",
+)
+
+
+def _normalize_sample_id(raw: str) -> str:
+    """Normalize a sample identifier for metadata joining.
+
+    Strips path prefixes, compression/sequence file extensions, and paired-read
+    suffixes (only when a FASTQ extension was stripped) so ``S1`` matches
+    ``/path/S1.fna`` or ``S1_1.fastq.gz`` without colliding ``iso_1``/``iso_2``.
+    """
+    value = raw.strip()
+    if not value:
+        return ""
+    if "/" in value or "\\" in value:
+        value = value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    lower = value.lower()
+    for comp in _COMPRESSED_SUFFIXES:
+        if lower.endswith(comp) and len(value) > len(comp):
+            value = value[: -len(comp)]
+            lower = value.lower()
+            break
+    stripped_fastq = False
+    for ext in _SEQ_SUFFIXES:
+        if lower.endswith(ext) and len(value) > len(ext):
+            stripped_fastq = ext in _FASTQ_SUFFIXES
+            value = value[: -len(ext)]
+            lower = value.lower()
+            break
+    if stripped_fastq:
+        for pair in _PAIRED_SUFFIXES:
+            if lower.endswith(pair) and len(value) > len(pair):
+                value = value[: -len(pair)]
+                break
+    return value
+
+
+@dataclass(frozen=True)
+class _MetadataLookup:
+    exact: dict[str, dict[str, str]]
+    norm: dict[str, dict[str, str]]
+    lower_exact: dict[str, dict[str, str]]
+    lower_norm: dict[str, dict[str, str]]
+
+
+def _build_metadata_lookup(
+    metadata_by_sample: dict[str, dict[str, str]],
+) -> _MetadataLookup:
+    """Build exact, extension-stripped, and case-insensitive lookup maps."""
+    norm: dict[str, dict[str, str]] = {}
+    ambiguous_norm: set[str] = set()
+    lower_exact: dict[str, dict[str, str]] = {}
+    ambiguous_lower_exact: set[str] = set()
+    lower_norm: dict[str, dict[str, str]] = {}
+    ambiguous_lower_norm: set[str] = set()
+
+    for key, meta in metadata_by_sample.items():
+        nk = _normalize_sample_id(key)
+        if nk:
+            if nk in norm:
+                ambiguous_norm.add(nk)
+            else:
+                norm[nk] = meta
+        lk = key.lower()
+        if lk in lower_exact:
+            ambiguous_lower_exact.add(lk)
+        else:
+            lower_exact[lk] = meta
+        lnk = nk.lower() if nk else lk
+        if lnk in lower_norm:
+            ambiguous_lower_norm.add(lnk)
+        else:
+            lower_norm[lnk] = meta
+
+    for bad in ambiguous_norm:
+        norm.pop(bad, None)
+    for bad in ambiguous_lower_exact:
+        lower_exact.pop(bad, None)
+    for bad in ambiguous_lower_norm:
+        lower_norm.pop(bad, None)
+
+    return _MetadataLookup(
+        exact=metadata_by_sample,
+        norm=norm,
+        lower_exact=lower_exact,
+        lower_norm=lower_norm,
+    )
+
+
+def _lookup_sample_metadata(sample: str, lookup: _MetadataLookup) -> dict[str, str]:
+    """Resolve metadata for *sample* using exact -> normalized -> case-folded match."""
+    if not lookup.exact:
+        return {}
+    hit = lookup.exact.get(sample)
+    if hit is not None:
+        return hit
+    norm_key = _normalize_sample_id(sample)
+    if norm_key:
+        hit = lookup.norm.get(norm_key)
+        if hit is not None:
+            return hit
+    hit = lookup.lower_exact.get(sample.lower())
+    if hit is not None:
+        return hit
+    if norm_key:
+        hit = lookup.lower_norm.get(norm_key.lower())
+        if hit is not None:
+            return hit
+    return {}
+
+
+def _extract_tsv_sample_labels(tsv_text: str) -> list[str]:
+    """Quickly extract sample IDs from a profile TSV/CSV header+rows."""
+    cleaned = _strip_utf8_bom(tsv_text)
+    if not cleaned.strip():
+        return []
+    delimiter = _sniff_delimiter(cleaned)
+    reader = csv.reader(io.StringIO(cleaned), delimiter=delimiter)
+    header = next(reader, None)
+    if not header:
+        return []
+    header[0] = _strip_utf8_bom(header[0])
+    sample_key = _sample_key_for(header)
+    sample_index = header.index(sample_key)
+    labels: list[str] = []
+    for cells in reader:
+        if sample_index < len(cells):
+            label = cells[sample_index].strip()
+            if label:
+                labels.append(label)
+    return labels
+
+
 def _sniff_delimiter(text: str) -> str:
     cleaned = _strip_utf8_bom(text)
-    sample = "\n".join(line for line in cleaned.splitlines()[:10] if line.strip())
-    if not sample:
+    lines = [line for line in cleaned.splitlines()[:10] if line.strip()]
+    if not lines:
         return "\t"
+    # Prefer tab whenever the header line is tab-delimited so commas inside
+    # free-text metadata cells (e.g. "Hangzhou, China") never fool Sniffer.
+    if "\t" in lines[0]:
+        return "\t"
+    sample = "\n".join(lines)
     try:
         return csv.Sniffer().sniff(sample, delimiters=",\t;").delimiter
     except csv.Error:
@@ -388,8 +549,57 @@ def _sniff_delimiter(text: str) -> str:
         return "\t"
 
 
+def _choose_metadata_sample_key(
+    fieldnames: list[str],
+    rows: list[dict[str, str]],
+    sample_labels: Collection[str] | None,
+) -> str:
+    if not sample_labels:
+        return "ID" if "ID" in fieldnames else fieldnames[0]
+
+    exact_set = {lbl.strip() for lbl in sample_labels if lbl.strip()}
+    norm_set = {_normalize_sample_id(lbl) for lbl in exact_set}
+    lower_set = {lbl.lower() for lbl in exact_set} | {lbl.lower() for lbl in norm_set}
+
+    def _pref_rank(idx: int, name: str) -> tuple[int, int]:
+        low = name.lower()
+        if idx == 0:
+            return (0, 0)
+        if low in _PREFERRED_META_KEYS:
+            return (1, _PREFERRED_META_KEYS.index(low))
+        return (2, idx)
+
+    best_key = "ID" if "ID" in fieldnames else fieldnames[0]
+    best_score: tuple[int, int, int] = (-1, -1, -1)
+    for idx, name in enumerate(fieldnames):
+        exact_hits = 0
+        norm_hits = 0
+        for row in rows:
+            val = (row.get(name) or "").strip()
+            if not val:
+                continue
+            if val in exact_set:
+                exact_hits += 1
+                norm_hits += 1
+            elif (
+                _normalize_sample_id(val) in norm_set
+                or _normalize_sample_id(val).lower() in lower_set
+            ):
+                norm_hits += 1
+        if norm_hits <= 0:
+            continue
+        pref_group, pref_sub = _pref_rank(idx, name)
+        score = (norm_hits, exact_hits, -(pref_group * 100 + pref_sub))
+        if score > best_score:
+            best_score = score
+            best_key = name
+    return best_key
+
+
 def _parse_metadata_text(
     metadata_text: str | None,
+    *,
+    sample_labels: Collection[str] | None = None,
 ) -> tuple[dict[str, dict[str, str]], list[str]]:
     if metadata_text is None or not metadata_text.strip():
         return {}, []
@@ -400,18 +610,29 @@ def _parse_metadata_text(
     if not reader.fieldnames:
         raise ValueError("Metadata must include a header")
 
-    fieldnames = list(reader.fieldnames)
-    sample_key = "ID" if "ID" in fieldnames else fieldnames[0]
+    raw_fieldnames = list(reader.fieldnames)
+    clean_pairs = [
+        (raw, raw.strip()) for raw in raw_fieldnames if raw is not None and raw.strip()
+    ]
+    if not clean_pairs:
+        raise ValueError("Metadata must include a header")
+    fieldnames = [clean for _raw, clean in clean_pairs]
+    rows: list[dict[str, str]] = []
+    for raw_row in reader:
+        cleaned_row = {
+            clean: (raw_row.get(raw) or "").strip() for raw, clean in clean_pairs
+        }
+        rows.append(cleaned_row)
+
+    sample_key = _choose_metadata_sample_key(fieldnames, rows, sample_labels)
     metadata_fields = [name for name in fieldnames if name != sample_key]
     metadata_by_sample: dict[str, dict[str, str]] = {}
-    for row in reader:
-        sample = (row.get(sample_key) or "").strip()
+    for row in rows:
+        sample = row.get(sample_key, "")
         if not sample:
             continue
         metadata_by_sample[sample] = {
-            field: (row.get(field) or "").strip()
-            for field in metadata_fields
-            if (row.get(field) or "").strip()
+            field: row[field] for field in metadata_fields if row.get(field)
         }
     return metadata_by_sample, metadata_fields
 
@@ -514,6 +735,7 @@ def _parse_rows(
     if not loci:
         raise ValueError("No locus columns detected in TSV")
 
+    metadata_lookup = _build_metadata_lookup(metadata_by_sample)
     nodes: list[MstNode] = []
     for row in rows:
         sample = (row.get(sample_key) or "").strip()
@@ -531,7 +753,9 @@ def _parse_rows(
             for field in metadata_fields
             if field in row and (row.get(field) or "").strip()
         }
-        metadata = _merge_metadata(metadata, metadata_by_sample.get(sample, {}))
+        metadata = _merge_metadata(
+            metadata, _lookup_sample_metadata(sample, metadata_lookup)
+        )
         # Missing tokens ("-", "LNF", "NIPH", …) are all "absent" for
         # distance purposes, so the aggregation key must not treat them as
         # different alleles; otherwise 0-distance profiles stay unmerged.

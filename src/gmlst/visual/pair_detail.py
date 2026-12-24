@@ -11,6 +11,7 @@ from typing import Any
 from gmlst.visual.mst_shared import (
     MstNode,
     _aggregate_profiles,
+    _extract_tsv_sample_labels,
     _parse_metadata_text,
     _parse_rows,
     _sample_key_for,
@@ -119,7 +120,14 @@ def build_pair_detail_from_tsv(
             f"({MAX_ALLELE_FASTA_CHARS} chars)"
         )
 
-    metadata_by_sample, extra_meta_fields = _parse_metadata_text(metadata_text)
+    sample_labels = (
+        _extract_tsv_sample_labels(tsv_text)
+        if metadata_text and metadata_text.strip()
+        else None
+    )
+    metadata_by_sample, extra_meta_fields = _parse_metadata_text(
+        metadata_text, sample_labels=sample_labels
+    )
     nodes, loci, _metadata_fields = _parse_rows(
         tsv_text,
         metadata_by_sample=metadata_by_sample,
