@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
 
 from flask import request
@@ -447,3 +448,68 @@ def _cluster_nodes_by_matrix(
                 continue
             adjacency[row_index].append(col_index)
     return _cluster_by_adjacency(nodes, adjacency)
+
+
+DEFAULT_HC_THRESHOLDS: tuple[int, ...] = (0, 2, 5, 10, 20, 50)
+
+
+def compute_hierarchical_clusters(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    thresholds: Sequence[int] = DEFAULT_HC_THRESHOLDS,
+) -> dict[str, Any]:
+    """Compute multi-threshold single-linkage (HierCC-style) MST clusters.
+
+    For each threshold ``t`` in *thresholds*, connected components induced by
+    edges with ``weight <= t`` are numbered deterministically from ``1..K``
+    ordered by descending sample count, then smallest member name.
+    """
+    clean_thresholds = sorted({int(t) for t in thresholds if int(t) >= 0})
+    if not clean_thresholds:
+        raise ValueError("thresholds must include at least one non-negative integer")
+
+    columns = [f"HC{t}" for t in clean_thresholds]
+    cluster_counts: dict[str, int] = {}
+    node_hc_by_col: dict[str, dict[int, int]] = {}
+
+    for threshold, col in zip(clean_thresholds, columns, strict=True):
+        clustered_nodes, summary = _cluster_nodes(nodes, edges, threshold=threshold)
+        ordered_summary = sorted(
+            summary,
+            key=lambda item: (
+                -int(item["sample_count"]),
+                min(item["members"]) if item["members"] else "",
+                int(item["cluster_id"]),
+            ),
+        )
+        raw_to_canonical = {
+            int(item["cluster_id"]): idx
+            for idx, item in enumerate(ordered_summary, start=1)
+        }
+        cluster_counts[col] = len(ordered_summary)
+        node_hc_by_col[col] = {
+            int(node["id"]): raw_to_canonical[int(node["cluster_id"])]
+            for node in clustered_nodes
+        }
+
+    rows: list[dict[str, Any]] = []
+    for row in _build_table_rows(nodes):
+        nid = int(row["id"])
+        rows.append(
+            {
+                "node_id": nid,
+                "sample_id": row["sample_id"],
+                "label": row["label"],
+                "member_count": int(row["member_count"]),
+                "members": list(row["members"]),
+                "hc": {col: node_hc_by_col[col][nid] for col in columns},
+                "metadata": dict(row["meta"]),
+            }
+        )
+
+    return {
+        "thresholds": clean_thresholds,
+        "columns": columns,
+        "cluster_counts": cluster_counts,
+        "rows": rows,
+    }

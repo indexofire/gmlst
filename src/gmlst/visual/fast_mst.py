@@ -19,11 +19,16 @@ import logging
 import threading
 from array import array
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
 
 import numpy as np
 
+from gmlst.visual._numba_runtime import (
+    KernelState as _KernelState,
+)
+from gmlst.visual._numba_runtime import (
+    import_numba as _import_numba,
+)
 from gmlst.visual.mst_edmonds import solve_edmonds_from_codes
 from gmlst.visual.mst_grapetree import (
     encode_v2_packed_codes,
@@ -57,15 +62,6 @@ PAYLOAD_LOCI_NODES = 2_000
 PAYLOAD_LOCI_TOP_EDGES = 20
 
 _NUMBA_BLOCK = 8
-
-
-def _import_numba() -> Any:
-    try:
-        import numba  # noqa: PLC0415 - optional at import time
-    except Exception:  # pragma: no cover - only when numba is unavailable
-        return None
-    return numba
-
 
 _NUMBA = _import_numba()
 _PRANGE: Any = _NUMBA.prange if _NUMBA is not None else range
@@ -403,12 +399,6 @@ def _prim_mst_kernel_impl(
 
 def _prim_numba_kernel(numba: Any) -> Any:
     return numba.njit(cache=True, boundscheck=False, nogil=True)(_prim_mst_kernel_impl)
-
-
-class _KernelState(StrEnum):
-    UNINITIALIZED = "uninitialized"
-    READY = "ready"
-    COMPILE_FAILED = "compile_failed"
 
 
 _KERNEL_LOCK = threading.Lock()

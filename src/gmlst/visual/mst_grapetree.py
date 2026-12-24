@@ -5,11 +5,16 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from enum import StrEnum
 from typing import Any
 
 import numpy as np
 
+from gmlst.visual._numba_runtime import (
+    KernelState as _KernelState,
+)
+from gmlst.visual._numba_runtime import (
+    import_numba as _import_numba,
+)
 from gmlst.visual.mst_edmonds import solve_rootless_arborescence
 from gmlst.visual.mst_shared import (
     DirectedEdge,
@@ -26,25 +31,9 @@ from gmlst.visual.mst_shared import (
 
 _NUMBA_MIN_CELLS = 50_000
 
-
-def _import_numba() -> Any:
-    try:
-        import numba  # noqa: PLC0415 - optional JIT backend loaded lazily
-    except Exception:  # pragma: no cover - only when numba is unavailable
-        return None
-    return numba
-
-
 _NUMBA: Any = _import_numba()
 _PRANGE: Any = _NUMBA.prange if _NUMBA is not None else range
 _logger = logging.getLogger(__name__)
-
-
-class _KernelState(StrEnum):
-    UNINITIALIZED = "uninitialized"
-    READY = "ready"
-    COMPILE_FAILED = "compile_failed"
-
 
 _KERNEL_LOCK = threading.Lock()
 _ASYM_KERNEL_STATE: tuple[_KernelState, Any] = (_KernelState.UNINITIALIZED, None)

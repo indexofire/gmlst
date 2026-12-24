@@ -504,7 +504,7 @@ def _setup_typing_config(
 
     index_dir = cache.index_dir(scheme_name, backend, provider=provider)
     allele_fastas = list(scheme.allele_files.values())
-    all_single_fasta = bool(samples) and all(
+    has_single_fasta = any(
         sample.input_type == "fasta" and sample.mate_path is None for sample in samples
     )
     # Explicitly set environment flags override the --cgmlst-mode preset so
@@ -529,7 +529,7 @@ def _setup_typing_config(
             backend in {"minimap2", "blastn", "nucmer"}
             or (backend == "kma" and scheme_type in CGMLST_SCHEME_TYPES)
         )
-        and all_single_fasta
+        and has_single_fasta
         and cluster_mode != "off"
         and not legacy_cgmlst_forced
         and bool(scheme.allele_files)
@@ -592,7 +592,7 @@ def _setup_typing_config(
         normalized_policy=normalized_policy,
         chew_cds_gate=chew_cds_gate,
         chew_exact_mode=chew_exact_mode,
-        all_single_fasta=all_single_fasta,
+        all_single_fasta=has_single_fasta,
         use_exact_hash_prefilter=idx_state.use_exact_hash_prefilter,
         use_cluster_index=use_cluster_index,
         cluster_index=idx_state.cluster_index,

@@ -760,6 +760,12 @@ def _run_mlst_like_typing(
                     stream_file=stream_file,
                 )
             # run typing
+            can_drop_results = bool(
+                streamed_output
+                and not suppress_output
+                and allele_writer is None
+                and profile_writer is None
+            )
             try:
                 results = execute_typing_run(
                     run_typing_fn=run_typing,
@@ -788,6 +794,7 @@ def _run_mlst_like_typing(
                     on_result=_on_result,
                     quiet=quiet,
                     minscore=minscore,
+                    retain_results=not can_drop_results,
                 )
             except Exception as exc:
                 err_console.print(f"[red]Error during typing:[/red] {exc}")

@@ -25,7 +25,9 @@ if TYPE_CHECKING:
 
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 TABULAR_FORMATS = click.Choice(["json", "tsv", "table"], case_sensitive=False)
-MST_FORMATS = click.Choice(["json", "tsv", "table", "summary"], case_sensitive=False)
+MST_FORMATS = click.Choice(
+    ["json", "tsv", "table", "summary", "newick"], case_sensitive=False
+)
 EXPORT_SCHEMA_VERSION = "gmlst-visual-export-v1"
 VALID_MST_METHODS: tuple[str, ...] = (
     "edmonds",
@@ -211,6 +213,18 @@ def cmd_visual_mst(
         method=method,
         force_large=is_force_large(ctx),
     )
+    if output_format.lower() == "newick":
+        from gmlst.visual._api_helpers import _choose_root_id
+        from gmlst.visual.render_layout import build_newick_from_mst
+
+        root_id = _choose_root_id(nodes, edges)
+        newick_text = build_newick_from_mst(nodes, edges, root_id=root_id)
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(newick_text, encoding="utf-8")
+        else:
+            click.echo(newick_text, nl=not newick_text.endswith("\n"))
+        return
     if output_format.lower() == "summary":
         from gmlst.visual.mst_summary import summarize_mst_payload
 
@@ -666,7 +680,7 @@ def cmd_visual_locus_diff(
 )
 @click.option(
     "--kind",
-    type=click.Choice(["mst", "matrix", "heatmap", "compare", "locus-diff"]),
+    type=click.Choice(["mst", "newick", "matrix", "heatmap", "compare", "locus-diff"]),
     required=True,
     help="Payload type to export.",
 )
@@ -799,10 +813,39 @@ def cmd_visual_export(
             raise click.UsageError("--input is required for this export kind")
         tsv_text = read_input_text(input_path, label="input")
         scale_limit = (
-            _MAX_MST_CELLS if kind in ("mst", "locus-diff") else _MAX_COMBINED_CELLS
+            _MAX_MST_CELLS
+            if kind in ("mst", "newick", "locus-diff")
+            else _MAX_COMBINED_CELLS
         )
         maybe_validate_tsv_scale(ctx, tsv_text, max_cells=scale_limit)
-        if kind == "mst":
+        if kind == "newick":
+            from gmlst.visual._api_helpers import _choose_root_id
+            from gmlst.visual.render_layout import build_newick_from_mst
+
+            nodes, edges, _metadata_fields = build_mst_from_tsv(
+                tsv_text,
+                include_missing=include_missing,
+                aggregate_profiles=aggregate_profiles,
+                metadata_text=metadata_text,
+                method=method,
+                force_large=is_force_large(ctx),
+            )
+            root_id = _choose_root_id(nodes, edges)
+            newick_text = build_newick_from_mst(nodes, edges, root_id=root_id)
+            if output_format.lower() != "json":
+                if output_path is not None:
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output_path.write_text(newick_text, encoding="utf-8")
+                else:
+                    click.echo(newick_text, nl=not newick_text.endswith("\n"))
+                return
+            payload = {
+                "newick": newick_text,
+                "root_id": root_id,
+                "node_count": len(nodes),
+                "edge_count": len(edges),
+            }
+        elif kind == "mst":
             nodes, edges, metadata_fields = build_mst_from_tsv(
                 tsv_text,
                 include_missing=include_missing,

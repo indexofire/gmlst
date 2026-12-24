@@ -103,13 +103,27 @@ class SafeHashStrategy(HashStrategy):
         """Return the "safe" strategy name."""
         return "safe"
 
-    def get_allele_id(self, sequence: str, locus_id: str) -> str:
+    def get_allele_id(
+        self,
+        sequence: str,
+        locus_id: str,
+        *,
+        precomputed_md5: str | None = None,
+    ) -> str:
         """Get allele ID using MD5 with deterministic collision verification."""
         self.total_sequences += 1
-        clean_seq = self._normalize_sequence(sequence)
-
-        # Compute MD5 hash
-        seq_hash = hashlib.md5(clean_seq.encode()).hexdigest()
+        if (
+            precomputed_md5 is not None
+            and "-" not in sequence
+            and " " not in sequence
+            and "\n" not in sequence
+            and sequence.isupper()
+        ):
+            clean_seq = sequence
+            seq_hash = precomputed_md5
+        else:
+            clean_seq = self._normalize_sequence(sequence)
+            seq_hash = hashlib.md5(clean_seq.encode()).hexdigest()
 
         # Check if exists
         if seq_hash in self.allele_db:

@@ -12,7 +12,7 @@ from concurrent.futures import (
     as_completed,
 )
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from rich.progress import (
     BarColumn,
@@ -186,6 +186,7 @@ def execute_typing_run(
     max_workers: int,
     on_result: Callable[[Any], None] | None = None,
     quiet: bool = False,
+    retain_results: bool = True,
 ) -> list[Any]:
     """Run typing over all prepared samples, returning results in input order.
 
@@ -254,6 +255,7 @@ def execute_typing_run(
                 **base_kwargs,
                 force_reindex=force_reindex,
                 threads=worker_threads,
+                preload_profiles=False,
             )
             if shared_ctx.normalized_policy == "chewbbaca":
                 from gmlst.calling.chew_inferred import ChewInferredAssigner
@@ -274,6 +276,15 @@ def execute_typing_run(
                 scheme_type=scheme_type,
                 prepared_inputs=prepared_inputs,
             )
+            if use_process_pool:
+                close_idx = getattr(shared_ctx.cluster_index, "close", None)
+                if callable(close_idx):
+                    close_idx()
+                shared_ctx = cast(Any, None)
+            else:
+                load_profiles = getattr(shared_ctx.scheme, "_load_profiles", None)
+                if callable(load_profiles):
+                    load_profiles()
 
             def _worker(sample_entry: Any) -> list[Any]:
                 return [type_single_prepared_sample(shared_ctx, sample_entry)]
@@ -333,6 +344,8 @@ def execute_typing_run(
                             )
                         if on_result is not None:
                             on_result(result)
+                    if not retain_results:
+                        ordered_results[next_flush_idx] = None
                     next_flush_idx += 1
 
         task_id = None
@@ -373,6 +386,8 @@ def execute_typing_run(
                         progress.update(task_id, completed=completed_count)
                     _try_flush()
 
+        if not retain_results:
+            return []
         results = [
             r
             for r in ordered_results
@@ -441,6 +456,8 @@ def execute_typing_run(
             on_result=effective_on_result,
         )
 
+    if not retain_results:
+        return []
     if minscore > 0.0:
         filtered: list[Any] = []
         for item in results:
