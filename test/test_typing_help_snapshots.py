@@ -168,6 +168,8 @@ TGMLST_HELP = (
     "  --save-scheme PATH              Write discovered schemefree scheme JSON.\n"
     "  --load-scheme PATH              Load an existing schemefree scheme JSON before\n"
     "                                  typing.\n"
+    "  --freeze-loci                   Do not create new loci for unanchored clusters\n"
+    "                                  when --load-scheme is active.\n"
     "  --stats                         Print pipeline run stats to stderr.\n"
     "  -j, --jobs INTEGER RANGE        Number of samples to process in parallel\n"
     "                                  (default: 1, or -t if set).  [x>=1]\n"
