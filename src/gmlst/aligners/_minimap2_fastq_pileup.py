@@ -522,16 +522,14 @@ def _flush_bucket(
     lengths.clear()
 
 
-def stream_minimap2_pileup(
+def _stream_sam_pileup(
     *,
-    sample: Path | tuple[Path, Path],
-    rep_fasta: Path,
+    cmd: list[str],
     rep_seqs: dict[str, str],
-    threads: int,
-    minimap2_bin: str,
-    popen_fn: Callable[..., Any] = subprocess.Popen,
+    popen_fn: Callable[..., Any],
+    tool_name: str,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[int, Counter[str]]]]:
-    """Run ``minimap2 -ax sr`` against *rep_fasta* and accumulate per-locus pileups."""
+    """Stream SAM from one alignment subprocess into per-locus pileup counts."""
     bucket_flats, counts, locus_info = _pack_locus_buckets(rep_seqs)
     n_buckets = len(bucket_flats)
     b_seq: list[list[bytes]] = [[] for _ in range(n_buckets)]
@@ -608,27 +606,6 @@ def stream_minimap2_pileup(
                 )
                 b_tot[max_bid] = 0
                 buffered_bases -= flushed
-
-    cmd = [
-        minimap2_bin,
-        "-ax",
-        "sr",
-        "--sam-hit-only",
-        "-k",
-        "15",
-        "-w",
-        "5",
-        "--end-bonus",
-        "20",
-        "-t",
-        str(max(1, threads)),
-        "--secondary=no",
-        str(rep_fasta),
-    ]
-    if isinstance(sample, tuple):
-        cmd.extend([str(sample[0]), str(sample[1])])
-    else:
-        cmd.append(str(sample))
 
     tmp_root = os.getenv("GMLST_TMPDIR") or None
     if tmp_root is not None and not Path(tmp_root).is_dir():
@@ -811,7 +788,7 @@ def stream_minimap2_pileup(
             else stderr_bytes.decode("utf-8", errors="replace")
         )
         raise RuntimeError(
-            f"minimap2 FASTQ alignment failed (exit {rc}): {stderr_text.strip()}"
+            f"{tool_name} FASTQ alignment failed (exit {rc}): {stderr_text.strip()}"
         )
 
     for bid in range(n_buckets):
@@ -826,3 +803,84 @@ def stream_minimap2_pileup(
             )
             b_tot[bid] = 0
     return counts, ins_counts
+
+
+def stream_minimap2_pileup(
+    *,
+    sample: Path | tuple[Path, Path],
+    rep_fasta: Path,
+    rep_seqs: dict[str, str],
+    threads: int,
+    minimap2_bin: str,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> tuple[dict[str, np.ndarray], dict[str, dict[int, Counter[str]]]]:
+    """Run ``minimap2 -ax sr`` against *rep_fasta* and accumulate per-locus pileups."""
+    cmd = [
+        minimap2_bin,
+        "-ax",
+        "sr",
+        "--sam-hit-only",
+        "-k",
+        "15",
+        "-w",
+        "5",
+        "--end-bonus",
+        "20",
+        "-t",
+        str(max(1, threads)),
+        "--secondary=no",
+        str(rep_fasta),
+    ]
+    if isinstance(sample, tuple):
+        cmd.extend([str(sample[0]), str(sample[1])])
+    else:
+        cmd.append(str(sample))
+    return _stream_sam_pileup(
+        cmd=cmd,
+        rep_seqs=rep_seqs,
+        popen_fn=popen_fn,
+        tool_name="minimap2",
+    )
+
+
+def stream_strobealign_pileup(
+    *,
+    sample: Path | tuple[Path, Path],
+    rep_fasta: Path,
+    rep_seqs: dict[str, str],
+    threads: int,
+    strobealign_bin: str = "strobealign",
+    read_length: int | None = None,
+    use_index: bool = False,
+    secondary_max: int | None = None,
+    mcs: str | None = None,
+    eqx: bool = False,
+    profile: str | None = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> tuple[dict[str, np.ndarray], dict[str, dict[int, Counter[str]]]]:
+    """Run ``strobealign`` against *rep_fasta* and accumulate per-locus pileups."""
+    cmd = [strobealign_bin]
+    if use_index:
+        cmd.append("--use-index")
+    cmd.extend(["-t", str(max(1, threads)), "-U"])
+    if read_length is not None:
+        cmd.extend(["-r", str(read_length)])
+    if profile is not None:
+        cmd.extend(["-P", profile])
+    if mcs is not None:
+        cmd.extend(["--mcs", mcs])
+    if secondary_max is not None:
+        cmd.extend(["-N", str(secondary_max)])
+    if eqx:
+        cmd.append("--eqx")
+    cmd.append(str(rep_fasta))
+    if isinstance(sample, tuple):
+        cmd.extend([str(sample[0]), str(sample[1])])
+    else:
+        cmd.append(str(sample))
+    return _stream_sam_pileup(
+        cmd=cmd,
+        rep_seqs=rep_seqs,
+        popen_fn=popen_fn,
+        tool_name="strobealign",
+    )

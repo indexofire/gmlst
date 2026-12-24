@@ -1,7 +1,7 @@
 """Persistent aligner index management for typing backends.
 
 Covers locating, staleness-checking, purging, and (re)building backend
-indexes (blastn, minimap2, kma, nucmer) over scheme allele FASTAs, plus
+indexes (blastn, minimap2, kma, nucmer, strobealign) over scheme allele FASTAs, plus
 the minimap2 representative-allele index used by the cgMLST prefilter.
 Indexes are reused across runs and only rebuilt when allele inputs are
 newer than the index artifacts or a content fingerprint changes.
@@ -108,13 +108,13 @@ def _required_backend_artifacts(
     any_input_nonempty: bool,
 ) -> list[Path] | None:
     """Return required existing artifacts for *backend*, or ``None`` if incomplete."""
-    if backend in {"blastn", "minimap2", "kma", "nucmer"}:
+    if backend in {"blastn", "minimap2", "kma", "nucmer", "strobealign"}:
         merged = index_dir / "alleles.fasta"
         if not merged.is_file():
             return None
         if any_input_nonempty and merged.stat().st_size == 0:
             return None
-        if backend == "nucmer":
+        if backend in {"nucmer", "strobealign"}:
             return [merged]
         if backend == "blastn":
             nhr_files = [
@@ -187,6 +187,7 @@ def find_index_impl(index_dir: Path, backend: str) -> Path | None:
         "minimap2": "*.mmi",
         "nucmer": "alleles.fasta",
         "kma": "*.name",
+        "strobealign": "alleles.fasta",
     }
     pattern = patterns.get(backend)
     if pattern is None:
@@ -200,7 +201,7 @@ def find_index_impl(index_dir: Path, backend: str) -> Path | None:
     if candidates:
         if backend == "blastn":
             return candidates[0].with_suffix("")
-        if backend == "nucmer":
+        if backend in {"nucmer", "strobealign"}:
             return candidates[0]
         return index_dir
     return None
@@ -213,6 +214,15 @@ def purge_backend_index_impl(*, index_dir: Path, backend: str) -> None:
         "minimap2": ["alleles.fasta", "*.mmi", _INDEX_META_NAME],
         "kma": ["alleles.fasta", "kma_db*", _INDEX_META_NAME],
         "nucmer": ["alleles.fasta", _INDEX_META_NAME],
+        "strobealign": [
+            "alleles.fasta",
+            "fastq_reps.fasta",
+            "fastq_exact_hashes.sqlite",
+            ".fastq_reps.meta.json",
+            ".fastq_reps.fasta.strobealign_index.json",
+            "*.sti",
+            _INDEX_META_NAME,
+        ],
     }
     for pattern in patterns.get(backend, []):
         for path in index_dir.glob(pattern):

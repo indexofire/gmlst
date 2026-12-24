@@ -13,6 +13,7 @@ RUN micromamba install -y -n base -c bioconda -c conda-forge \
       minimap2 \
       mummer4 \
       kma \
+      strobealign \
       kmc \
       mmseqs2 \
       prodigal \
@@ -38,7 +39,8 @@ RUN gmlst --version \
     && python -c "import gseek" \
     && blastn -version \
     && minimap2 --version \
-    && kma -v
+    && kma -v \
+    && strobealign --version
 
 RUN mkdir -p /data && chown -R $MAMBA_USER:$MAMBA_USER /data
 WORKDIR /data

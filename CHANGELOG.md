@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`strobealign` alignment backend (`-b strobealign`, alias `bstrobealign`).**
+  Strobealign (`>=0.20.0`) is wired through gseek with a compatibility shim
+  for gseek 0.10.8 wheels. FASTQ input reuses the low-memory streaming SAM
+  pileup path: modal representatives per locus, on-disk SQLite exact-hash
+  lookup, bounded numpy pileup buffers, targeted Pass-2 rescue for divergent
+  lineages, and a read-length-specific cached `.sti` target index reused across
+  samples. FASTA input streams SAM hits into normalized allele matches with
+  optional coordinate/sequence extraction. Added registry, index
+  find/purge/staleness, CLI choice, FASTQ process-pool, and evidence-fallback
+  integration plus unit tests.
+
 ## [0.6.5] - 2026-12-18
 
 ### Added

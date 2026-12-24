@@ -197,7 +197,7 @@ def _resolve_sample_source(
     if not aligner.supports_fastq and sample.input_type == "fastq":
         raise ValueError(
             f"Backend '{backend}' does not support FASTQ input. "
-            "Use 'kma' or 'minimap2'."
+            "Use 'kma', 'minimap2', or 'strobealign'."
         )
     if sample.mate_path is not None:
         return (sample.path, sample.mate_path)
@@ -444,6 +444,7 @@ def run_typing_impl(
     """
     import gmlst.core as core
 
+    backend = core.canonical_backend(backend)
     base_ctx, samples = _setup_typing_config(
         core,
         sample_paths,
@@ -499,6 +500,7 @@ def prepare_parallel_typing_context(
     """Build and pre-warm a shared :class:`TypingContext` for parallel workers."""
     import gmlst.core as core
 
+    backend = core.canonical_backend(backend)
     base_ctx, samples = _setup_typing_config(
         core,
         sample_paths,

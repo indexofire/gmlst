@@ -29,6 +29,7 @@ dependencies:
   - minimap2>=2.26       # minimap2 - FASTA (cgMLST default)
   - mummer4>=4.0         # nucmer   - FASTA, sensitive comparisons
   - kma>=1.6.8,<2        # kma      - FASTA and FASTQ
+  - strobealign>=0.20.0  # strobealign - FASTQ short reads (low memory)
 
   # Supporting tools
   - mmseqs2>=15          # tgmlst gene clustering (hash fallback when absent)

@@ -145,7 +145,7 @@ gmlst typing mlst -s saureus_1 -b nucmer sample.fasta
 如果你想做并排比较，可以使用 benchmark 工具：
 
 ```bash
-gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer sample.fasta
+gmlst utils benchmark -s saureus_1 -b blastn,kma,minimap2,nucmer,strobealign sample.fasta
 ```
 
 ## 第 4 步：批量处理和结果输出

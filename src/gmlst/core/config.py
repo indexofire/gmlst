@@ -63,6 +63,9 @@ from gmlst.core_config import (
 from gmlst.core_config import (
     minimap2_ultrafast_second_pass_max_loci as _minimap2_ultrafast_second_pass_max_loci,
 )
+from gmlst.core_config import (
+    strobealign_read_length as _strobealign_read_length,
+)
 
 __all__ = [
     "_cgmlst_cds_closed_ends",
@@ -82,6 +85,7 @@ __all__ = [
     "_minimap2_fasta_emit_cigar_enabled",
     "_minimap2_fasta_speed_profile",
     "_minimap2_hash_locus_top_n",
+    "_strobealign_read_length",
     "_minimap2_hash_prefilter_enabled",
     "_minimap2_hash_prefilter_flag",
     "_minimap2_hash_refine_max_loci",

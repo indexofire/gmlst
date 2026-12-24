@@ -206,8 +206,14 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "cgMLST",
     ),
     ConfigEntry(
+        "GMLST_STROBEALIGN_READ_LENGTH",
+        "Strobealign target index read length (0 = auto-detect)",
+        "0",
+        "Alignment",
+    ),
+    ConfigEntry(
         "GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND",
-        "Evidence fallback backend (none/blastn/kma/nucmer)",
+        "Evidence fallback backend (none/blastn/kma/nucmer/strobealign)",
         "none",
         "cgMLST",
     ),

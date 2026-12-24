@@ -12,6 +12,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 | `kma` | FASTA, FASTQ | Fast | High | FASTQ typing, routine MLST, cgMLST with reads | `kma` |
 | `minimap2` | FASTA | Very fast | High | Large cgMLST schemes, high throughput FASTA typing | `minimap2` |
 | `nucmer` | FASTA | Moderate | Very high on divergent matches | Distant organisms, sensitive cross-species matching | `nucmer`, `show-coords` |
+| `strobealign` | FASTA, FASTQ | Fast | High for short reads | FASTQ typing with low memory use, cached read-length target index | `strobealign` |
 
 ## How to Choose
 
@@ -19,6 +20,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 | --- | --- | --- |
 | Small or routine MLST on assembled genomes | `blastn` | Highest confidence, simple behavior, familiar gold-standard path |
 | FASTQ MLST or FASTQ cgMLST | `kma` | Direct paired-end support, read mapping workflow, strong routine behavior |
+| FASTQ typing with tight memory budget | `strobealign` | Streaming SAM pileup + SQLite exact-hash lookup + cached `.sti` target index |
 | Very large cgMLST on FASTA assemblies | `minimap2` | Fastest mainline path, multiple speed profiles, prefilter support |
 | FASTQ typing with fast candidate generation and targeted validation | `minimap2` | Two-stage FASTQ path balances speed and confirmation |
 | Divergent alleles or non-standard organisms | `nucmer` | Sensitive for distant sequence matches |
@@ -27,7 +29,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 
 ## Alignment engine (gseek)
 
-All four alignment backends (`blastn`, `kma`, `minimap2`, `nucmer`) run through
+All five alignment backends (`blastn`, `kma`, `minimap2`, `nucmer`, `strobealign`) run through
 [gseek](https://github.com/indexofire/gseek) (`gseek>=0.10.8`, a core dependency)
 with gmlst's single-pass fast parsers (`src/gmlst/_gseek_parsers.py`) and custom
 FASTQ consensus modules.
@@ -184,7 +186,7 @@ Important: these chew-style optimizations are FASTA-oriented. For FASTQ inputs, 
 
 Low-confidence loci can be sent to a targeted fallback backend.
 
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer`
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer|strobealign|strobealign`
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI=<int>`
 
 This is useful when you want minimap2 to handle the main throughput path but still want a limited second opinion on uncertain loci.

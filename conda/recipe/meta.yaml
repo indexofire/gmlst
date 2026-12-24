@@ -49,7 +49,7 @@ about:
     gmlst is a fast Python CLI for bacterial genome typing with classical MLST,
     large cgMLST and wgMLST schemes, and scheme-free discovery workflows.
     It supports assembled genomes and raw reads, several alignment backends
-    (BLAST+, KMA, minimap2, MUMmer4), multiple public data providers,
+    (BLAST+, KMA, minimap2, MUMmer4, strobealign), multiple public data providers,
     custom local schemes, offline cache reuse, and local MST visualization.
   license: MIT
   license_file: LICENSE

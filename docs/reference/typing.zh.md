@@ -62,8 +62,8 @@ gmlst scheme list -n aureus
 
 然后根据输入类型选合适后端：
 
-- FASTA：`blastn`、`minimap2`、`nucmer`、`kma`
-- FASTQ：`kma` 或 `minimap2`
+- FASTA：`blastn`、`minimap2`、`nucmer`、`kma`、`strobealign`
+- FASTQ：`kma`、`minimap2` 或 `strobealign`
 
 ### 分型速度很慢
 
@@ -78,7 +78,7 @@ gmlst typing cgmlst -s vparahaemolyticus_3 -t 8 sample.fasta
 
 ### FASTQ 输入用 `blastn` 或 `nucmer` 失败
 
-这是预期行为。当前项目里，`blastn` 和 `nucmer` 面向 assembly 场景。FASTQ 请改用 `kma` 或 `minimap2`。
+这是预期行为。当前项目里，`blastn` 和 `nucmer` 面向 assembly 场景。FASTQ 请改用 `kma`、`minimap2` 或 `strobealign`。
 
 例如：
 

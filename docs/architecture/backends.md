@@ -1,6 +1,6 @@
 # Alignment Backends
 
-The `Aligner` protocol, `AlleleMatch` normalization, and how BLAST+, KMA, minimap2, and MUMmer4 plug into one calling pipeline.
+The `Aligner` protocol, `AlleleMatch` normalization, and how BLAST+, KMA, minimap2, MUMmer4, and strobealign plug into one calling pipeline.
 
 ## Alignment backend architecture
 
@@ -41,6 +41,7 @@ This normalization is the key reason downstream calling can stay backend-agnosti
 - `src/gmlst/aligners/kma.py` supports FASTA and FASTQ, and is the preferred cgMLST FASTQ route.
 - `src/gmlst/aligners/minimap2.py` supports FASTA and FASTQ, plus representative and hash-prefilter driven cgMLST optimizations.
 - `src/gmlst/aligners/nucmer.py` targets MUMmer4 for FASTA alignment.
+- `src/gmlst/aligners/strobealign.py` targets strobealign for low-memory FASTQ mapping and FASTA fallback.
 
 ## Minimal backend skeleton
 
@@ -97,6 +98,7 @@ class MyToolAligner:
 | `minimap2` | FASTA/FASTQ | fast, good for cgMLST | needs tuning for distant alleles |
 | `nucmer` | FASTA | sensitive whole-genome comparison | slowest |
 | `kma` | FASTA/FASTQ | read consensus, strong for FASTQ | needs k-mer index space |
+| `strobealign` | FASTA/FASTQ | fast short-read mapping, low memory | short reads; optional read-length `.sti` index |
 
 The pipeline picks `minimap2` for FASTA cgMLST and `kma` for FASTQ; MLST
 defaults to `blastn`. See [typing pipeline](typing-pipeline.md) for where those
@@ -116,7 +118,7 @@ defaults are applied.
 ## Unified gseek execution
 
 Each backend class (`BlastnAligner`, `Minimap2Aligner`, `KmaAligner`,
-`NucmerAligner`) plans and executes external tools directly through
+`NucmerAligner`, `StrobealignAligner`) plans and executes external tools directly through
 `src/gmlst/_gseek_adapters.py` and parses native outputs with
 `src/gmlst/_gseek_parsers.py`:
 

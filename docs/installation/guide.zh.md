@@ -63,7 +63,7 @@ gmlst utils check -b blastn
 
 - Python 解释器
 - Python 依赖包
-- 外部工具，例如 `blastn`、`kma`、`minimap2`、`nucmer`、`samtools`、`kmc`
+- 外部工具，例如 `blastn`、`kma`、`minimap2`、`nucmer`、`strobealign`、`samtools`、`kmc`
 - 项目任务，例如 `pixi run start`、`pixi run test`、`pixi run check`
 
 ##### 第 1 步：安装 Pixi
@@ -142,7 +142,7 @@ pip install -e .
 
 ##### 第 4 步：单独安装外部生物信息学工具
 
-如果使用 pip，`gmlst` 的 Python 包会安装好，但 `blastn`、`kma`、`minimap2`、`nucmer` 等后端工具需要你自己安装。
+如果使用 pip，`gmlst` 的 Python 包会安装好，但 `blastn`、`kma`、`minimap2`、`nucmer`、`strobealign` 等后端工具需要你自己安装。
 
 完整工具列表和安装命令见下方的 [外部依赖](#外部依赖)。
 
