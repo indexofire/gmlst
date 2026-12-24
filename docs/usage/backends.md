@@ -13,6 +13,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 | `minimap2` | FASTA | Very fast | High | Large cgMLST schemes, high throughput FASTA typing | `minimap2` |
 | `nucmer` | FASTA | Moderate | Very high on divergent matches | Distant organisms, sensitive cross-species matching | `nucmer`, `show-coords` |
 | `strobealign` | FASTA, FASTQ | Fast | High for short reads | FASTQ typing with low memory use, cached read-length target index | `strobealign` |
+| `minibwa` | FASTA, FASTQ | Very fast | High | Cached FM-index short-read typing | `minibwa` |
 
 ## How to Choose
 
@@ -29,7 +30,7 @@ In short, use `blastn` for classic MLST on assemblies, `kma` for FASTQ typing, `
 
 ## Alignment engine (gseek)
 
-All five alignment backends (`blastn`, `kma`, `minimap2`, `nucmer`, `strobealign`) run through
+All six alignment backends (`blastn`, `kma`, `minimap2`, `minibwa`, `nucmer`, `strobealign`) run through
 [gseek](https://github.com/indexofire/gseek) (`gseek>=0.10.8`, a core dependency)
 with gmlst's single-pass fast parsers (`src/gmlst/_gseek_parsers.py`) and custom
 FASTQ consensus modules.
@@ -186,7 +187,7 @@ Important: these chew-style optimizations are FASTA-oriented. For FASTQ inputs, 
 
 Low-confidence loci can be sent to a targeted fallback backend.
 
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer|strobealign|strobealign`
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|minibwa|nucmer|strobealign|strobealign`
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI=<int>`
 
 This is useful when you want minimap2 to handle the main throughput path but still want a limited second opinion on uncertain loci.

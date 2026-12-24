@@ -213,7 +213,7 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
     ),
     ConfigEntry(
         "GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND",
-        "Evidence fallback backend (none/blastn/kma/nucmer/strobealign)",
+        "Evidence fallback backend (none/blastn/kma/minibwa/nucmer/strobealign)",
         "none",
         "cgMLST",
     ),

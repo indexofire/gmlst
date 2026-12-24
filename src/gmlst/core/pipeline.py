@@ -197,7 +197,7 @@ def _resolve_sample_source(
     if not aligner.supports_fastq and sample.input_type == "fastq":
         raise ValueError(
             f"Backend '{backend}' does not support FASTQ input. "
-            "Use 'kma', 'minimap2', or 'strobealign'."
+            "Use 'kma', 'minibwa', 'minimap2', or 'strobealign'."
         )
     if sample.mate_path is not None:
         return (sample.path, sample.mate_path)

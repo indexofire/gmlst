@@ -190,7 +190,7 @@ def cgmlst_evidence_fallback_backend() -> str:
     """Fallback aligner for low-confidence loci (none = off)."""
     default = registry_default("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND")
     raw = os.getenv("GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND", default).strip().lower()
-    if raw in {"none", "blastn", "kma", "nucmer", "strobealign"}:
+    if raw in {"none", "blastn", "kma", "minibwa", "nucmer", "strobealign"}:
         return raw
     logger.warning(
         "Invalid GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=%r; using %r",

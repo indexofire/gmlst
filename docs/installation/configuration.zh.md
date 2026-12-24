@@ -104,7 +104,7 @@ gmlst config get GMLST_CACHE_DIR --format json
 | --- | --- | --- | --- |
 | `GMLST_CGMLST_PREFILTER_MAX_LOCI` | `3000` | cgMLST k-mer 预过滤（blastn/nucmer）的自动跳过阈值。方案位点数超过该值时自动跳过 k-mer 预过滤；设为 `0` 关闭阈值。minimap2 代表序列预过滤每个位点只保留一条序列，不受此限制——此前大方案（如 3002 位点的 Enterobase cgMLST）因该限制回退到每样本全库扫描。 | cgMLST prefilter 控制 |
 | `GMLST_CGMLST_EXACT_HASH_PREFILTER` | 模式预设 | 在比对前启用 chew 风格的 DNA 精确匹配预判。所有 `--cgmlst-mode` 预设都开启它；设为 `0` 可跳过整个等位基因库的加载与哈希——对合并后达 GB 级的方案至关重要（走代表序列快速路径）。显式值覆盖模式预设。 | cgMLST FASTA exact-hash 路径 |
-| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | `none` | 对低置信度位点使用定向回退后端。可选值：`none`、`blastn`、`kma`、`nucmer`、`strobealign`。 | cgMLST evidence fallback |
+| `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` | `none` | 对低置信度位点使用定向回退后端。可选值：`none`、`blastn`、`kma`、`minibwa`、`nucmer`、`strobealign`。 | cgMLST evidence fallback |
 | `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI` | `300` | 限制能被送去回退确认的位点数量。`0` 表示不显式限制。 | cgMLST evidence fallback |
 
 ### CDS 预测

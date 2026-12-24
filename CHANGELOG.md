@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   find/purge/staleness, CLI choice, FASTQ process-pool, and evidence-fallback
   integration plus unit tests.
 
+- **`minibwa` alignment backend (`-b minibwa`).** Minibwa (`>=0.7`) is wired
+  through gseek with a compatibility shim for gseek 0.10.8 wheels. FASTQ input
+  uses the shared low-memory streaming SAM pileup path with a cached compact
+  representative FM-index (`.mbw` + `.l2b`), SQLite exact-hash lookup, and
+  bounded numpy pileup buffers. FASTA input builds a temporary sample FM-index
+  and streams SAM hits into normalized allele matches. Added registry,
+  index find/purge/staleness, CLI choice, FASTQ process-pool, and evidence
+  fallback integration plus unit tests.
+
 ## [0.6.5] - 2026-12-18
 
 ### Added

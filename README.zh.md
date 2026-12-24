@@ -165,10 +165,11 @@ sample2.fasta   saureus_1   -   1     ~2    3?    -    1    1    1
 | `minimap2` | 是 | 是 | 否 | 快速组装分型和灵活的工作流 | cgMLST 优化路径中使用很多 |
 | `nucmer` | 是 | 是 | 否 | 组装级敏感比对 | 适合较远距离匹配和补充证据 |
 | `strobealign` | 是 | 是 | 是 | 低内存 FASTQ 短读段分型 | 流式 SAM pileup + SQLite exact-hash + 按读长缓存 `.sti` |
+| `minibwa` | 是 | 是 | 是 | FM-index 短读段分型 | 流式 SAM pileup + SQLite exact-hash + 缓存 `.mbw`/`.l2b` |
 
 ### 后端说明
 
-- 五种后端全部通过 [gseek](https://github.com/indexofire/gseek) 运行。
+- 六种后端全部通过 [gseek](https://github.com/indexofire/gseek) 运行。
 - `typing mlst` 和 `typing cgmlst` 会自动识别常见双端 FASTQ 命名模式，例如 `_R1/_R2`、`_1/_2`、`.1/.2`。
 - `typing cgmlst` 在 FASTA 组装输入时默认使用 `minimap2`。
 - 对于 FASTQ cgMLST，CLI 采用 KMA-first 策略，chew 风格 cgMLST 模式主要面向 FASTA 场景。

@@ -84,7 +84,7 @@ FASTA 路径拥有更完整的优化能力。在 `src/gmlst/core/pipeline.py` �
 
 FASTQ 支持是刻意收窄的。
 
-- 在 aligner 合约中，`kma`、`minimap2` 与 `strobealign` 声明了 `supports_fastq`
+- 在 aligner 合约中，`kma`、`minimap2`、`strobealign` 与 `minibwa` 声明了 `supports_fastq`
 - cgMLST FASTQ 运行在 CLI 层会统一到 KMA-first 路线
 - minimap2 FASTQ 仍可用于非 cgMLST 场景
 - exact-hash 和基于 assembly 的 cgMLST prefilter 路径，只有在全部样本都是单文件 FASTA 时才会启用

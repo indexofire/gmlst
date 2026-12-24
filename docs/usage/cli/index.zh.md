@@ -67,7 +67,7 @@ gmlst typing -s schemefree sample.fna
 - `-s, --scheme TEXT` — 方案名称，如 `saureus_1`。可省略：gmlst 会从基因组自动检测物种、挑选匹配方案、下载并分型；歧义情况回退到交互式选择
 - `-n, --organism TEXT` — 按物种或方案名子串解析方案（如 `bordetella`）；唯一匹配自动选择，多匹配打印候选表
 - `-g, --guess` — 无人值守混合物种分型：检测每个组装的物种，按“内置偏好顺序 → 唯一缓存候选 → 自然顺序”为每个物种选一个方案，缺失自动下载，全程零提示。与 `-s`/`-n` 及 novel 参数互斥。TSV 输出按方案分节；JSON 为单一信封；无法解析的样本跳过并给出原因
-- `-b, --backend [blastn|kma|minimap2|nucmer|strobealign|bstrobealign]`
+- `-b, --backend [blastn|kma|minimap2|nucmer|strobealign|minibwa|bstrobealign]`
 - `--minscore FLOAT` — 丢弃质量分（0-100，见 JSON `score` 字段）低于阈值的样本；`0` 表示全部保留
 - `--min-id FLOAT` — 最小比对一致性百分比（默认 95.0）
 - `--min-cov FLOAT` — 最小等位基因覆盖度 0-1（默认 0.95）
@@ -148,7 +148,7 @@ cgMLST 默认值与性能说明：
 - `GMLST_CGMLST_CDS_CLOSED_ENDS=1|0` 控制 Pyrodigal 闭合端预测行为（默认 `0`）。
 - `GMLST_CGMLST_CDS_COORDINATES_OUT=/path/to/cds_coordinates.tsv` 导出预测的 CDS 坐标，用于 chewBBACA 坐标对比。
 - `GMLST_CGMLST_MINIMAP2_HASH_REFINE_MAX_LOCI` 控制第二轮精炼的最大缺失 locus 数（模式覆盖未设置时生效；默认 `0`，禁用）。
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` 为低置信度 locus 启用基于证据的定向回退（`none`/`blastn`/`kma`/`nucmer`/`strobealign`，默认 `none`）。
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND` 为低置信度 locus 启用基于证据的定向回退（`none`/`blastn`/`kma`/`minibwa`/`nucmer`/`strobealign`，默认 `none`）。
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI` 按 locus 数限制回退范围（默认 `300`，设 `0` 不限制）。
 - 大 cgMLST scheme 配 `-b kma` 时建议设置 `-t`（如 `-t 8` 到 `-t 16`）；`-t 1` 可能显著变慢。
 

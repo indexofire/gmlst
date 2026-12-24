@@ -2,7 +2,7 @@
 
 `gmlst` 提供多个比对后端，因为 MLST 和 cgMLST 的工作负载并不相同。有的场景更看重组装基因组上的最高置信度，有的场景需要直接处理 FASTQ 原始读段，还有的场景追求超大方案上的最高吞吐量。选什么后端，主要取决于输入类型、方案规模，以及你更在意灵敏度、速度还是读段映射行为。
 
-可以先按这个思路选。组装基因组想走经典参考路径，用 `blastn`。FASTQ 分型想要稳妥的常规后端，用 `kma`。大规模 cgMLST 追求速度，用 `minimap2`。FASTQ 追求低内存短读段比对，用 `strobealign`。如果样本和等位基因差异较大，或者是非标准物种，用 `nucmer`。
+可以先按这个思路选。组装基因组想走经典参考路径，用 `blastn`。FASTQ 分型想要稳妥的常规后端，用 `kma`。大规模 cgMLST 追求速度，用 `minimap2`。FASTQ 追求低内存短读段比对，用 `strobealign` 或 `minibwa`。如果样本和等位基因差异较大，或者是非标准物种，用 `nucmer`。
 
 ## 后端对比表
 
@@ -13,6 +13,7 @@
 | `minimap2` | FASTA, FASTQ | 很快 | 高 | 大型 cgMLST、高通量分型、快速 FASTA 流程 | `minimap2`（某些 FASTQ 临时输出在可用时会配合 `samtools`） |
 | `nucmer` | FASTA | 中等 | 对远缘序列非常高 | 远缘菌株、跨物种比对、分歧较大的等位基因 | `nucmer`, `show-coords` |
 | `strobealign` | FASTA, FASTQ | 快 | 短读段上较高 | 低内存 FASTQ 分型、按读长缓存目标索引 | `strobealign` |
+| `minibwa` | FASTA, FASTQ | 很快 | 高 | 缓存 FM-index 的短读段分型 | `minibwa` |
 
 ## 如何选择
 
@@ -29,7 +30,7 @@
 
 ## 比对引擎（gseek）
 
-五种比对后端（`blastn`、`kma`、`minimap2`、`nucmer`、`strobealign`）统一通过核心依赖
+六种比对后端（`blastn`、`kma`、`minimap2`、`minibwa`、`nucmer`、`strobealign`）统一通过核心依赖
 [gseek](https://github.com/indexofire/gseek)（`gseek>=0.10.8`）调度执行，并搭配
 gmlst 的单遍快速解析器（`src/gmlst/_gseek_parsers.py`）与 FASTQ 共识模块。
 
@@ -185,7 +186,7 @@ FASTQ 路径分两步。
 
 低置信度位点可以发送到指定回退后端进一步确认。
 
-- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|nucmer|strobealign|strobealign`
+- `GMLST_CGMLST_EVIDENCE_FALLBACK_BACKEND=none|blastn|kma|minibwa|nucmer|strobealign|strobealign`
 - `GMLST_CGMLST_EVIDENCE_FALLBACK_MAX_LOCI=<int>`
 
 这个机制很适合让 minimap2 负责主流程吞吐，再让少量不确定位点交给更保守的后端确认。

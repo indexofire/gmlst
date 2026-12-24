@@ -30,10 +30,15 @@ from gseek.io import is_compressed
 from gseek.model import AlignmentRecord, IndexRef
 from gseek.types import InputKind, Strand
 
-try:  # gseek > 0.10.8 ships the strobealign adapter; use it when available.
+try:  # Newer gseek releases ship these adapters; use them when available.
     from gseek.adapters.strobealign import StrobealignAdapter as _StrobealignAdapter
 except ImportError:  # pragma: no cover - exercised on gseek 0.10.8 wheels
     from gmlst._gseek_strobealign import StrobealignAdapter as _StrobealignAdapter
+
+try:
+    from gseek.adapters.minibwa import MinibwaAdapter as _MinibwaAdapter
+except ImportError:  # pragma: no cover - exercised on gseek 0.10.8 wheels
+    from gmlst._gseek_minibwa import MinibwaAdapter as _MinibwaAdapter
 
 _BLAST_FMT = (
     "6 qseqid sseqid pident length qlen qstart qend sstart send evalue bitscore"
@@ -386,12 +391,13 @@ def _env_snapshot() -> tuple[tuple[str, str], ...]:
     return tuple(sorted(os.environ.items()))
 
 
-_BLAST, _MM2, _KMA, _MUMMER, _STROBEALIGN = (
+_BLAST, _MM2, _KMA, _MUMMER, _STROBEALIGN, _MINIBWA = (
     _FastBlastAdapter(),
     _FastMinimap2Adapter(),
     _FastKmaAdapter(),
     _FastMummerAdapter(),
     _StrobealignAdapter(),
+    _MinibwaAdapter(),
 )
 _NO_INDEX: IndexStore = IndexStore(enabled=False)
 _EXECUTOR: Executor = _LiveEnvExecutor()
@@ -423,6 +429,11 @@ def fast_mummer_adapter() -> _FastMummerAdapter:
 def fast_strobealign_adapter() -> _StrobealignAdapter:
     """Return the shared strobealign adapter (gseek native or compat shim)."""
     return _STROBEALIGN
+
+
+def fast_minibwa_adapter() -> _MinibwaAdapter:
+    """Return the shared minibwa adapter (gseek native or compat shim)."""
+    return _MINIBWA
 
 
 def disabled_index_store() -> IndexStore:
