@@ -27,6 +27,10 @@ _MergedFastaEntry = tuple[int, int, tuple[tuple[str, int, int], ...]]
 _MAX_IN_MEMORY_PROFILE_BYTES = 32 * 1024 * 1024  # 32 MB -> on-disk SQLite hash index
 _PROFILE_HASH_BYTES = 16
 _PROFILE_DB_LOCK = threading.Lock()
+_SQLITE_RO_CACHE_MAX_CONNS = 8
+_SQLITE_RO_LOCAL = threading.local()
+
+_SqliteCacheKey = tuple[str, int, int, int]
 
 # Shared per-process: results are immutable after build and never mutated.
 _PROFILE_TABLE_MEMO: OrderedDict[tuple[Any, ...], ProfileTable] = OrderedDict()
@@ -438,20 +442,102 @@ def _ensure_profile_hash_db(path: Path, loci: tuple[str, ...]) -> Path | None:
                     finally:
                         conn.close()
                     os.replace(tmp_path, db_path)
+                    _evict_stale_profile_db_conns(
+                        _thread_profile_db_conns(), str(db_path)
+                    )
                 except BaseException:
                     tmp_path.unlink(missing_ok=True)
                     raise
     return db_path
 
 
-def _query_profile_hash_db(db_path: Path, digest: bytes) -> int | None:
+def _thread_profile_db_conns() -> OrderedDict[_SqliteCacheKey, sqlite3.Connection]:
+    conns: OrderedDict[_SqliteCacheKey, sqlite3.Connection] | None = getattr(
+        _SQLITE_RO_LOCAL, "conns", None
+    )
+    if conns is None:
+        conns = OrderedDict()
+        _SQLITE_RO_LOCAL.conns = conns
+    return conns
+
+
+def _close_sqlite_quietly(conn: sqlite3.Connection) -> None:
+    with contextlib.suppress(sqlite3.Error):  # best-effort read-only handle teardown
+        conn.close()
+
+
+def _evict_stale_profile_db_conns(
+    conns: OrderedDict[_SqliteCacheKey, sqlite3.Connection],
+    path_str: str,
+    *,
+    keep_key: _SqliteCacheKey | None = None,
+) -> None:
+    stale_keys = [k for k in conns if k[0] == path_str and k != keep_key]
+    for stale_key in stale_keys:
+        old_conn = conns.pop(stale_key, None)
+        if old_conn is not None:
+            _close_sqlite_quietly(old_conn)
+
+
+def reset_thread_profile_db_connections() -> None:
+    """Close and discard all cached read-only profile SQLite connections."""
+    conns: OrderedDict[_SqliteCacheKey, sqlite3.Connection] | None = getattr(
+        _SQLITE_RO_LOCAL, "conns", None
+    )
+    if not conns:
+        return
+    for conn in list(conns.values()):
+        _close_sqlite_quietly(conn)
+    conns.clear()
+
+
+def _get_cached_profile_db_conn(
+    db_path: Path,
+) -> tuple[sqlite3.Connection, _SqliteCacheKey] | None:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    path_str = str(db_path)
+    key: _SqliteCacheKey = (path_str, st.st_mtime_ns, st.st_size, st.st_ino)
+    conns = _thread_profile_db_conns()
+    existing = conns.get(key)
+    if existing is not None:
+        conns.move_to_end(key)
+        return (existing, key)
+
+    _evict_stale_profile_db_conns(conns, path_str, keep_key=key)
     conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+    conns[key] = conn
+    conns.move_to_end(key)
+    while len(conns) > _SQLITE_RO_CACHE_MAX_CONNS:
+        _evicted_key, evicted_conn = conns.popitem(last=False)
+        _close_sqlite_quietly(evicted_conn)
+    return (conn, key)
+
+
+def _query_profile_hash_db(db_path: Path, digest: bytes) -> int | None:
+    cached = _get_cached_profile_db_conn(db_path)
+    if cached is None:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+        try:
+            row = conn.execute(
+                "SELECT st FROM st_profiles WHERE h = ?", (digest,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return int(row[0]) if row is not None else None
+
+    conn, key = cached
     try:
         row = conn.execute(
             "SELECT st FROM st_profiles WHERE h = ?", (digest,)
         ).fetchone()
-    finally:
-        conn.close()
+    except sqlite3.Error:
+        conns = _thread_profile_db_conns()
+        conns.pop(key, None)
+        _close_sqlite_quietly(conn)
+        raise
     return int(row[0]) if row is not None else None
 
 

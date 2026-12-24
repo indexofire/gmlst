@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.resources as pkg_resources
 import json
 import logging
+import os
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +20,134 @@ if TYPE_CHECKING:
     from gmlst.database.cache import DatabaseCache
 
 logger = logging.getLogger(__name__)
+
+_CATALOG_CACHE_MAX_ENTRIES = 64
+_HEALED_CATALOG_CACHE_MAX_ENTRIES = 64
+_CATALOG_CACHE_LOCK = threading.Lock()
+
+_CatalogPayloadKey = tuple[str, int, int]
+_HealedCatalogKey = tuple[str, str, int, int, tuple[tuple[str, int, int], ...]]
+
+_CATALOG_PAYLOAD_CACHE: OrderedDict[_CatalogPayloadKey, dict[str, Any]] = OrderedDict()
+_HEALED_CATALOG_CACHE: OrderedDict[_HealedCatalogKey, None] = OrderedDict()
+
+
+def clear_catalog_cache() -> None:
+    """Clear in-memory parsed catalog and collision-heal caches."""
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_PAYLOAD_CACHE.clear()
+        _HEALED_CATALOG_CACHE.clear()
+
+
+def _clone_json(value: Any) -> Any:
+    """Return a fresh deep copy of a JSON-decoded structure."""
+    if isinstance(value, dict):
+        return {k: _clone_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json(item) for item in value]
+    return value
+
+
+def _read_catalog_payload_cached(catalog_file: Path) -> dict[str, Any]:
+    """Read and parse *catalog_file*, caching immutable dicts by stat key.
+
+    Callers that mutate or expose returned data must copy it first via
+    :func:`_clone_json`.
+    """
+    st = catalog_file.stat()
+    key: _CatalogPayloadKey = (str(catalog_file), st.st_mtime_ns, st.st_size)
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_PAYLOAD_CACHE.get(key)
+        if cached is not None:
+            _CATALOG_PAYLOAD_CACHE.move_to_end(key)
+            return cached
+
+    with catalog_file.open("r", encoding="utf-8") as fh:
+        f_st = os.fstat(fh.fileno())
+        raw = fh.read()
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise json.JSONDecodeError("Expected catalog JSON object", raw, 0)
+
+    path_str = str(catalog_file)
+    actual_key: _CatalogPayloadKey = (
+        path_str,
+        f_st.st_mtime_ns,
+        f_st.st_size,
+    )
+    with _CATALOG_CACHE_LOCK:
+        stale = [
+            k for k in _CATALOG_PAYLOAD_CACHE if k[0] == path_str and k != actual_key
+        ]
+        for k in stale:
+            _CATALOG_PAYLOAD_CACHE.pop(k, None)
+        _CATALOG_PAYLOAD_CACHE[actual_key] = parsed
+        _CATALOG_PAYLOAD_CACHE.move_to_end(actual_key)
+        while len(_CATALOG_PAYLOAD_CACHE) > _CATALOG_CACHE_MAX_ENTRIES:
+            _CATALOG_PAYLOAD_CACHE.popitem(last=False)
+    return parsed
+
+
+def _invalidate_catalog_cache(cache_root: Path, catalog_path: Path) -> None:
+    """Evict cached payload for *catalog_path* and heal state for *cache_root*."""
+    root_str = str(cache_root)
+    path_str = str(catalog_path)
+    with _CATALOG_CACHE_LOCK:
+        stale_payloads = [k for k in _CATALOG_PAYLOAD_CACHE if k[0] == path_str]
+        for k in stale_payloads:
+            _CATALOG_PAYLOAD_CACHE.pop(k, None)
+        stale_healed = [k for k in _HEALED_CATALOG_CACHE if k[0] == root_str]
+        for k in stale_healed:
+            _HEALED_CATALOG_CACHE.pop(k, None)
+
+
+def _catalog_heal_key(cache: DatabaseCache, provider: str) -> _HealedCatalogKey | None:
+    """Return a stat fingerprint across *provider* and all sibling catalogs."""
+    cat_dir = cache._catalog_dir()
+    self_path = cat_dir / f"{provider}.json"
+    try:
+        self_st = self_path.stat()
+        entries = sorted(cat_dir.glob("*.json"))
+        other_stats: list[tuple[str, int, int]] = []
+        for catalog_file in entries:
+            if catalog_file.stem == provider:
+                continue
+            st = catalog_file.stat()
+            other_stats.append((catalog_file.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    return (
+        str(cache.root),
+        provider,
+        self_st.st_mtime_ns,
+        self_st.st_size,
+        tuple(other_stats),
+    )
+
+
+def _is_catalog_healed(key: _HealedCatalogKey) -> bool:
+    with _CATALOG_CACHE_LOCK:
+        if key in _HEALED_CATALOG_CACHE:
+            _HEALED_CATALOG_CACHE.move_to_end(key)
+            return True
+    return False
+
+
+def _mark_catalog_healed(key: _HealedCatalogKey | None) -> None:
+    if key is None:
+        return
+    with _CATALOG_CACHE_LOCK:
+        stale = [
+            k
+            for k in _HEALED_CATALOG_CACHE
+            if k[0] == key[0] and k[1] == key[1] and k != key
+        ]
+        for k in stale:
+            _HEALED_CATALOG_CACHE.pop(k, None)
+        _HEALED_CATALOG_CACHE[key] = None
+        _HEALED_CATALOG_CACHE.move_to_end(key)
+        while len(_HEALED_CATALOG_CACHE) > _HEALED_CATALOG_CACHE_MAX_ENTRIES:
+            _HEALED_CATALOG_CACHE.popitem(last=False)
 
 
 def catalog_dir(root: Path) -> Path:
@@ -49,7 +180,7 @@ def get_existing_scheme_owners(
         if exclude_provider and file_provider == exclude_provider:
             continue
         try:
-            data = json.loads(catalog_file.read_text())
+            data = _read_catalog_payload_cached(catalog_file)
             for scheme in data.get("schemes", []):
                 name = scheme.get("scheme_name", "")
                 current = owners.get(name)
@@ -70,11 +201,18 @@ def heal_cross_provider_collisions(
     cgMLST collision), the catalog is re-saved through
     :meth:`DatabaseCache.save_catalog`, renaming only the conflicting entries.
     """
+    heal_key = _catalog_heal_key(cache, provider)
+    if heal_key is not None and _is_catalog_healed(heal_key):
+        return
     owners = cache._get_existing_scheme_owners(exclude_provider=provider)
     if not owners:
+        _mark_catalog_healed(heal_key)
         return
     if has_higher_priority_collision(provider, schemes, owners):
         cache.save_catalog(provider, schemes)
+        _mark_catalog_healed(_catalog_heal_key(cache, provider))
+        return
+    _mark_catalog_healed(heal_key)
 
 
 def load_name_history(cache: DatabaseCache, provider: str) -> dict[str, str] | None:
@@ -87,7 +225,7 @@ def load_name_history(cache: DatabaseCache, provider: str) -> dict[str, str] | N
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text())
+        data = _read_catalog_payload_cached(path)
     except (OSError, json.JSONDecodeError):
         return None
     history = dict(data.get("name_history") or {})
@@ -135,11 +273,14 @@ def load_catalog(cache: DatabaseCache, provider: str) -> list[dict[str, Any]] | 
         return None
 
     try:
-        data = json.loads(path.read_text())
+        data = _read_catalog_payload_cached(path)
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Failed to load catalog %s: %s", path, exc)
         return None
-    schemes = data.get("schemes", [])
+    raw_schemes = data.get("schemes", [])
+    schemes: list[dict[str, Any]] = (
+        _clone_json(raw_schemes) if isinstance(raw_schemes, list) else []
+    )
     cache._heal_cross_provider_collisions(provider, schemes)
     cache._reclassify_catalog(provider, schemes)
     return schemes
@@ -209,6 +350,7 @@ def save_catalog(
         "name_history": name_history,
     }
     atomic_write_text(path, json.dumps(payload, indent=2))
+    _invalidate_catalog_cache(cache.root, path)
     logger.info("Saved catalog: %s (%d schemes)", path, len(schemes))
 
 

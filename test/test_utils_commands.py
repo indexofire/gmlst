@@ -496,3 +496,205 @@ def test_utils_extract_novel_profile_from_tsv_normalizes_rendered_values(
     assert profile_file.exists()
     expected = "ST\tsample\tdnaN\tgyrB\nN1\ts_multicopy\t23\t19\n"
     assert profile_file.read_text() == expected
+
+
+def test_utils_extract_tsv_retyping_skips_non_tilde_and_writes_direct_profiles(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Only rows carrying ``~`` markers are re-typed; exact novel STs write directly."""
+    tsv = tmp_path / "results.tsv"
+    tsv.write_text(
+        "FILE\tSCHEME\tST\tSCORE\tSTATUS\tdnaN\tgyrB\n"
+        "s_known\tecoli_1\t3\t100.0\tPERFECT\t1\t5\n"
+        "s_exact_novel_st\tecoli_1\t-\t100.0\tNOVEL\t23*\t19;contig1:1-500:+\n"
+        "s_partial\tecoli_1\t-\t80.0\tMISSING\t15?\t5\n"
+        "s_novel\tecoli_1\t-\t98.0\tNOVEL\t~101;contig1:1-500:+\t5\n"
+    )
+
+    samples_dir = tmp_path / "samples"
+    samples_dir.mkdir()
+    # Only s_novel exists on disk; skipped samples must not be resolved or re-typed.
+    (samples_dir / "s_novel.fasta").write_text(">c\nATGC\n")
+
+    dna_path = tmp_path / "dnaN.tfa"
+    dna_path.write_text(">dnaN_1\nATGC\n")
+    gyr_path = tmp_path / "gyrB.tfa"
+    gyr_path.write_text(">gyrB_5\nGCGC\n")
+    scheme = Scheme(
+        name="ecoli_1",
+        loci=["dnaN", "gyrB"],
+        allele_files={"dnaN": dna_path, "gyrB": gyr_path},
+        profile_file=None,
+    )
+
+    retyped_paths: list[Path] = []
+
+    def _fake_run_typing(**kwargs):
+        retyped_paths.extend(kwargs["sample_paths"])
+        return [
+            STResult(
+                sample_id="s_novel",
+                scheme="ecoli_1",
+                st=None,
+                locus_calls={
+                    "dnaN": LocusCall(
+                        locus="dnaN",
+                        allele_id="101",
+                        call_type="novel",
+                        confidence=0.9,
+                        novel_sequence="ATGCATGC",
+                    ),
+                    "gyrB": LocusCall(
+                        locus="gyrB",
+                        allele_id="5",
+                        call_type="exact",
+                        confidence=1.0,
+                    ),
+                },
+                backend="blastn",
+                runtime_seconds=0.01,
+            )
+        ]
+
+    monkeypatch.setattr("gmlst.core.run_typing", _fake_run_typing)
+    monkeypatch.setattr(
+        "gmlst.commands.utils.DatabaseCache.ensure_scheme",
+        lambda self, name, **_kwargs: scheme,
+    )
+
+    out_dir = tmp_path / "novel_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        main,
+        [
+            "utils",
+            "extract",
+            "-i",
+            str(tsv),
+            "-s",
+            "ecoli_1",
+            "--novel-allele",
+            "--novel-profile",
+            "--samples-dir",
+            str(samples_dir),
+            "--data-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [p.name for p in retyped_paths] == ["s_novel.fasta"]
+    assert "dnaN_n1" in (out_dir / "dnaN_novel.fasta").read_text()
+    assert (out_dir / "profiles_novel.txt").read_text() == (
+        "ST\tsample\tdnaN\tgyrB\nN1\ts_novel\tn1\t5\nN2\ts_exact_novel_st\t23\t19\n"
+    )
+
+
+def test_utils_extract_tsv_retyping_skips_typing_completely_when_no_tilde_rows(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    tsv = tmp_path / "results.tsv"
+    tsv.write_text("sample\tST\tdnaN\tgyrB\ns_known\t3\t1\t5\ns_exact_novel\t-\t2\t9\n")
+    samples_dir = tmp_path / "samples"
+    samples_dir.mkdir()
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("run_typing / ensure_scheme must not be called")
+
+    monkeypatch.setattr("gmlst.core.run_typing", _forbid)
+    monkeypatch.setattr("gmlst.commands.utils.DatabaseCache.ensure_scheme", _forbid)
+
+    out_dir = tmp_path / "novel_out"
+    result = CliRunner().invoke(
+        main,
+        [
+            "utils",
+            "extract",
+            "-i",
+            str(tsv),
+            "-s",
+            "ecoli_1",
+            "--novel-allele",
+            "--novel-profile",
+            "--samples-dir",
+            str(samples_dir),
+            "--data-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not list(out_dir.glob("*_novel.fasta"))
+    assert (out_dir / "profiles_novel.txt").read_text() == (
+        "ST\tsample\tdnaN\tgyrB\nN1\ts_exact_novel\t2\t9\n"
+    )
+
+
+def test_utils_extract_tsv_retyping_minimal_sample_list_falls_back_to_retyping_all(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    tsv = tmp_path / "samples.tsv"
+    tsv.write_text("sample\nsample_A\n")
+    (tmp_path / "sample_A.fasta").write_text(">c\nATGC\n")
+
+    dna_path = tmp_path / "dnaN.tfa"
+    dna_path.write_text(">dnaN_1\nATGC\n")
+    scheme = Scheme(
+        name="ecoli_1",
+        loci=["dnaN"],
+        allele_files={"dnaN": dna_path},
+        profile_file=None,
+    )
+    seen: list[Path] = []
+
+    def _fake_run_typing(**kwargs):
+        seen.extend(kwargs["sample_paths"])
+        return [
+            STResult(
+                sample_id="sample_A",
+                scheme="ecoli_1",
+                st=None,
+                locus_calls={
+                    "dnaN": LocusCall(
+                        locus="dnaN",
+                        allele_id="1",
+                        call_type="novel",
+                        confidence=0.9,
+                        novel_sequence="ATGCATGC",
+                    )
+                },
+                backend="blastn",
+                runtime_seconds=0.01,
+            )
+        ]
+
+    monkeypatch.setattr("gmlst.core.run_typing", _fake_run_typing)
+    monkeypatch.setattr(
+        "gmlst.commands.utils.DatabaseCache.ensure_scheme",
+        lambda self, name, **_kwargs: scheme,
+    )
+
+    out_dir = tmp_path / "novel_out"
+    result = CliRunner().invoke(
+        main,
+        [
+            "utils",
+            "extract",
+            "-i",
+            str(tsv),
+            "-s",
+            "ecoli_1",
+            "--novel-allele",
+            "--samples-dir",
+            str(tmp_path),
+            "--data-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [p.name for p in seen] == ["sample_A.fasta"]
+    assert (out_dir / "dnaN_novel.fasta").exists()

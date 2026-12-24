@@ -17,7 +17,7 @@ from click.testing import CliRunner
 from gmlst.cli import main
 from gmlst.database.cache import DatabaseCache
 from gmlst.database.schema import Scheme
-from gmlst.novel.reader import NovelDataReader
+from gmlst.novel.reader import NovelAllele, NovelDataReader, NovelProfile
 from gmlst.novel.service import (
     collect_novel_typing_results,
     create_novel_writers,
@@ -105,6 +105,7 @@ class TestNovelProfileGeneration:
         assert writer.add_profile("s1", {"dnaN": "n1", "gyrB": "5"}) == "N1"
         path = writer.write()
 
+        assert path is not None
         assert path == tmp_path / "profiles_novel.txt"
         assert path.read_text() == "ST\tsample\tdnaN\tgyrB\nN1\ts1\tn1\t5\n"
 
@@ -518,3 +519,40 @@ class TestEdgeCases:
 
         assert fasta.read_text() == original
         assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_validate_against_scheme_reports_unknown_loci_at_cgmlst_scale(
+        self, tmp_path: Path
+    ) -> None:
+        """Validation uses O(1) locus lookup and reports unknown profile/allele loci."""
+        reader = NovelDataReader(tmp_path)
+        scheme_loci = [f"LOC{i:04d}" for i in range(2500)]
+        valid_calls = {loc: "1" for loc in scheme_loci}
+
+        profiles = [
+            NovelProfile(st=f"N{i}", sample=f"s{i}", allele_calls=valid_calls)
+            for i in range(200)
+        ]
+        alleles = {
+            "LOC0000": [NovelAllele("LOC0000", "n1", "ATGC", ["s0"])],
+            "LOC2499": [NovelAllele("LOC2499", "n1", "GCTA", ["s1"])],
+        }
+        assert reader.validate_against_scheme(alleles, profiles, scheme_loci) == []
+
+        bad_profile = NovelProfile(
+            st="N999",
+            sample="s_bad",
+            allele_calls={"LOC0000": "1", "UNKNOWN_P": "2"},
+        )
+        bad_alleles = {
+            **alleles,
+            "UNKNOWN_A": [NovelAllele("UNKNOWN_A", "n1", "AAAA", ["s_bad"])],
+        }
+        errors = reader.validate_against_scheme(
+            bad_alleles,
+            [profiles[0], bad_profile],
+            scheme_loci,
+        )
+        assert errors == [
+            "Profile N999 has unknown locus: UNKNOWN_P",
+            "Novel alleles for unknown locus: UNKNOWN_A",
+        ]

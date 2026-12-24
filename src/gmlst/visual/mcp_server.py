@@ -13,15 +13,63 @@ import json
 import sys
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from gmlst import __version__
-from gmlst.visual.mst import VALID_MST_METHODS
-from gmlst.visual.render_layout import COLOR_SCHEMES
-from gmlst.visual.session import DEFAULT_VISUAL_OPTIONS, VisualSessionStore
+
+if TYPE_CHECKING:
+    from gmlst.visual.session import VisualSessionStore
 
 PROTOCOL_VERSION = "2025-06-18"
 MCP_PROTOCOL_VERSION = PROTOCOL_VERSION
+
+# Lightweight copies of schema-only constants so importing the MCP server
+# and serving initialize/ping/tools/list never loads Flask, NumPy, or Numba.
+_VALID_MST_METHODS: tuple[str, ...] = (
+    "edmonds",
+    "grapetree_v2",
+    "grapetree_classic",
+)
+_COLOR_SCHEME_NAMES: tuple[str, ...] = (
+    "default",
+    "pastel",
+    "vivid",
+    "warm",
+    "cool",
+)
+_DEFAULT_VISUAL_OPTION_KEYS: tuple[str, ...] = (
+    "analysis_view",
+    "cluster_filter",
+    "collapse_threshold",
+    "color_by",
+    "color_scheme",
+    "custom_node_colors",
+    "edge_length_mode",
+    "edge_length_scale",
+    "height",
+    "hidden_legend_values",
+    "hidden_node_ids",
+    "label_mode",
+    "layout_mode",
+    "long_branch_mode",
+    "long_branch_threshold",
+    "manual_root_id",
+    "max_weight",
+    "node_label_field",
+    "node_position_overrides",
+    "node_scale",
+    "scale_node_size",
+    "shape_by",
+    "show_directed_arrows",
+    "show_edge_labels",
+    "show_node_counts",
+    "show_node_labels",
+    "show_scale_bar",
+    "show_svg_legend",
+    "svg_legend_pos",
+    "theme",
+    "width",
+)
 
 
 class McpState(StrEnum):
@@ -76,7 +124,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "method": {
                     "type": "string",
-                    "enum": list(VALID_MST_METHODS),
+                    "enum": list(_VALID_MST_METHODS),
                     "default": "grapetree_classic",
                 },
                 "cluster_threshold": {
@@ -102,7 +150,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["session_id"],
             "properties": {
                 "session_id": {"type": "string"},
-                "method": {"type": "string", "enum": list(VALID_MST_METHODS)},
+                "method": {"type": "string", "enum": list(_VALID_MST_METHODS)},
                 "cluster_threshold": {"type": "integer", "minimum": 0},
                 "include_missing": {"type": "boolean"},
                 "multicopy_as_missing": {"type": "boolean"},
@@ -174,9 +222,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "description": (
                         "Partial map of visual options. Supported keys: "
-                        + ", ".join(sorted(DEFAULT_VISUAL_OPTIONS))
+                        + ", ".join(_DEFAULT_VISUAL_OPTION_KEYS)
                         + ". Color schemes: "
-                        + ", ".join(COLOR_SCHEMES)
+                        + ", ".join(_COLOR_SCHEME_NAMES)
                     ),
                 },
             },
@@ -282,10 +330,29 @@ _TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 class VisualMcpServer:
     """Stateful MCP JSON-RPC 2.0 server for ``gmlst``."""
 
-    def __init__(self, store: VisualSessionStore | None = None) -> None:
-        self.store = store or VisualSessionStore()
+    def __init__(
+        self,
+        store: VisualSessionStore | None = None,
+        *,
+        max_sessions: int = 16,
+    ) -> None:
+        self._store = store
+        self._max_sessions = max_sessions
         self.state = McpState.UNINITIALIZED
         self.protocol_version = PROTOCOL_VERSION
+
+    @property
+    def store(self) -> VisualSessionStore:
+        """Lazily instantiate the session store on first tool execution."""
+        if self._store is None:
+            from gmlst.visual.session import VisualSessionStore
+
+            self._store = VisualSessionStore(max_sessions=self._max_sessions)
+        return self._store
+
+    @store.setter
+    def store(self, value: VisualSessionStore) -> None:
+        self._store = value
 
     def close(self) -> None:
         self.state = McpState.CLOSED

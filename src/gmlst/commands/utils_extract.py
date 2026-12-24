@@ -20,6 +20,19 @@ from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
 
+_TSV_META_COLUMNS: frozenset[str] = frozenset(
+    {
+        "sample",
+        "FILE",
+        "SCHEME",
+        "ST",
+        "SCORE",
+        "STATUS",
+        "CC",
+        "clonal_complex",
+    }
+)
+
 
 def _normalize_rendered_allele(value: str) -> str:
     """Reduce a rendered TSV allele value to its allele id.
@@ -301,7 +314,9 @@ def _extract_novel_from_tsv_with_retyping(
     samples_dir: Path,
     novel_profile: bool,
 ) -> None:
-    sample_ids: list[str] = []
+    retype_sample_ids: list[str] = []
+    direct_profile_rows: list[tuple[str, dict[str, str]]] = []
+    locus_columns: list[str] = []
     with input_path.open(encoding="utf-8") as f:
         reader = csv.DictReader(f, delimiter="\t", restval="")
         if not reader.fieldnames:
@@ -313,15 +328,41 @@ def _extract_novel_from_tsv_with_retyping(
         )
         if sample_field is None:
             raise click.UsageError("TSV must contain a 'sample' or 'FILE' column")
+        locus_columns = [
+            col for col in reader.fieldnames if col and col not in _TSV_META_COLUMNS
+        ]
         for row in reader:
             sample = (row.get(sample_field) or "").strip()
-            if sample:
-                sample_ids.append(sample)
+            if not sample:
+                continue
+            if not locus_columns:
+                retype_sample_ids.append(sample)
+                continue
+            raw_cells = {
+                locus: (row.get(locus) or "").strip() for locus in locus_columns
+            }
+            if any("~" in value.split(";", 1)[0] for value in raw_cells.values()):
+                retype_sample_ids.append(sample)
+                continue
+            if novel_profile:
+                st_value = (row.get("ST") or "").strip()
+                if not st_value.isdigit():
+                    normalized = {
+                        locus: _normalize_rendered_allele(value)
+                        for locus, value in raw_cells.items()
+                    }
+                    if all(val != "-" for val in normalized.values()):
+                        direct_profile_rows.append((sample, normalized))
 
-    if not sample_ids:
+    if not retype_sample_ids:
+        if novel_profile and direct_profile_rows:
+            profile_writer = NovelProfileWriter(data_dir, locus_columns)
+            for sample, allele_calls in direct_profile_rows:
+                profile_writer.add_profile(sample=sample, allele_calls=allele_calls)
+            profile_writer.write()
         return
 
-    sample_paths = _resolve_sample_paths(sample_ids, samples_dir)
+    sample_paths = _resolve_sample_paths(retype_sample_ids, samples_dir)
     cache = DatabaseCache(cache_dir)
     try:
         chosen_provider = provider or cache.detect_provider(scheme_name) or "pubmlst"
@@ -376,6 +417,10 @@ def _extract_novel_from_tsv_with_retyping(
             profile_writer.add_profile(
                 sample=result.sample_id, allele_calls=allele_calls
             )
+
+    if profile_writer is not None:
+        for sample, direct_calls in direct_profile_rows:
+            profile_writer.add_profile(sample=sample, allele_calls=direct_calls)
 
     allele_writer.write()
     if profile_writer is not None:

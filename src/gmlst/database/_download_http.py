@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from gmlst.database._download_policy import (
     _CHUNK_SIZE,
@@ -27,6 +29,104 @@ from gmlst.database._download_policy import (
 )
 from gmlst.database._rate_limit import get_host_gate, is_rate_limit_exception
 from gmlst.database.url_guard import UrlGuardError, assert_public_url
+
+_POOL_CONNECTIONS = 8
+_POOL_MAXSIZE = 16
+_THREAD_HTTP_SESSIONS = threading.local()
+
+
+def _pool_key(
+    session_factory: Callable[[], requests.Session] | None,
+) -> tuple[Callable[[], requests.Session], type[requests.Session]] | None:
+    """Return a thread-local pool key when *session_factory* is safe to pool.
+
+    Pools ``None`` (default ``requests.Session``), ``requests.Session``
+    subclasses, and the production ``gmlst.database.download._public_session``
+    factory when its ``_RedirectValidatingSession`` target is a real
+    ``requests.Session`` subclass. Custom test doubles and lambdas return
+    ``None`` and keep per-call ``with session_factory()`` semantics.
+    """
+    if session_factory is None:
+        return (requests.Session, requests.Session)
+    if isinstance(session_factory, type) and issubclass(
+        session_factory, requests.Session
+    ):
+        return (session_factory, session_factory)
+    if (
+        getattr(session_factory, "__module__", None) == "gmlst.database.download"
+        and getattr(session_factory, "__name__", None) == "_public_session"
+    ):
+        f_globals = getattr(session_factory, "__globals__", None)
+        target = (
+            f_globals.get("_RedirectValidatingSession")
+            if isinstance(f_globals, dict)
+            else None
+        )
+        if isinstance(target, type) and issubclass(target, requests.Session):
+            return (session_factory, target)
+    return None
+
+
+def _configure_pooled_session(session: requests.Session) -> requests.Session:
+    """Mount Keep-Alive connection pool adapters onto a pooled session."""
+    session.mount(
+        "http://",
+        HTTPAdapter(pool_connections=_POOL_CONNECTIONS, pool_maxsize=_POOL_MAXSIZE),
+    )
+    session.mount(
+        "https://",
+        HTTPAdapter(pool_connections=_POOL_CONNECTIONS, pool_maxsize=_POOL_MAXSIZE),
+    )
+    return session
+
+
+def _get_pooled_session(
+    session_factory: Callable[[], requests.Session] | None,
+) -> requests.Session | None:
+    """Return (creating if needed) a thread-local Keep-Alive session."""
+    key = _pool_key(session_factory)
+    if key is None:
+        return None
+    sessions: dict[object, requests.Session] | None = getattr(
+        _THREAD_HTTP_SESSIONS, "sessions", None
+    )
+    if sessions is None:
+        sessions = {}
+        _THREAD_HTTP_SESSIONS.sessions = sessions
+    pooled = sessions.get(key)
+    if pooled is None:
+        factory = key[0]
+        pooled = _configure_pooled_session(factory())
+        sessions[key] = pooled
+    return pooled
+
+
+def _session_context(
+    session_factory: Callable[[], requests.Session] | None,
+    *,
+    session: requests.Session | None = None,
+) -> contextlib.AbstractContextManager[requests.Session]:
+    """Acquire a session context manager without closing pooled sessions."""
+    if session is not None:
+        return contextlib.nullcontext(session)
+    pooled = _get_pooled_session(session_factory)
+    if pooled is not None:
+        return contextlib.nullcontext(pooled)
+    factory = session_factory or requests.Session
+    return factory()
+
+
+def reset_thread_http_sessions() -> None:
+    """Close and discard all pooled HTTP sessions for the current thread."""
+    sessions: dict[object, requests.Session] | None = getattr(
+        _THREAD_HTTP_SESSIONS, "sessions", None
+    )
+    if not sessions:
+        return
+    for sess in list(sessions.values()):
+        with contextlib.suppress(Exception):  # best-effort socket pool teardown
+            sess.close()
+    sessions.clear()
 
 
 def _raise_if_non_retryable(
@@ -83,15 +183,7 @@ def download_file_requests_impl(
         attempt += 1
         gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
-            if session is not None:
-                session_cm: contextlib.AbstractContextManager[requests.Session] = (
-                    contextlib.nullcontext(session)
-                )
-            elif session_factory is not None:
-                session_cm = session_factory()
-            else:
-                session_cm = requests.Session()
-            with session_cm as active_session:
+            with _session_context(session_factory, session=session) as active_session:
                 resp = active_session.get(
                     url, timeout=timeout, stream=True, headers=req_headers
                 )
@@ -168,12 +260,11 @@ def fetch_json_impl(
         if "/loci/" in url
         else url.rstrip("/").split("/")[-1]
     )
-    make_session = session_factory or requests.Session
     while attempt < max_attempts:
         attempt += 1
         gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
-            with make_session() as session:
+            with _session_context(session_factory) as session:
                 resp = session.get(url, timeout=timeout, headers=req_headers)
             resp.raise_for_status()
             data = resp.json()
@@ -227,12 +318,11 @@ def fetch_with_retry_impl(
 
     attempt = 0
     max_attempts = retries
-    make_session = session_factory or requests.Session
     while attempt < max_attempts:
         attempt += 1
         gate.wait_turn(min_interval, sleep_fn=time.sleep)
         try:
-            with make_session() as session:
+            with _session_context(session_factory) as session:
                 resp = session.request(
                     method, url, timeout=timeout, headers=req_headers
                 )

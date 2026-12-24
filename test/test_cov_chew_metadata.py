@@ -359,3 +359,140 @@ def test_load_chew_max_allele_ids_mode_tiebreak_empty_and_non_numeric(
     )
     assert cached_stats == stats
     assert cached_max == max_ids
+
+
+def test_locus_cache_loads_all_alleles_once_and_evicts_by_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    f1 = _write_locus_fasta(
+        tmp_path,
+        "L1",
+        [("L1_1", "atg" * 10), ("L1_2", "ggg" * 10), ("L1_3", "ccc" * 10)],
+    )
+    f2 = _write_locus_fasta(
+        tmp_path,
+        "L2",
+        [("L2_1", "aaa" * 10), ("L2_2", "ttt" * 10), ("L2_3", "acg" * 10)],
+    )
+    f3 = _write_locus_fasta(
+        tmp_path,
+        "L3",
+        [("L3_1", "cga" * 10), ("L3_2", "tac" * 10), ("L3_3", "gat" * 10)],
+    )
+    big = _write_locus_fasta(
+        tmp_path,
+        "BIG",
+        [("BIG_1", "A" * 2000)],
+    )
+    allele_files = {"L1": f1, "L2": f2, "L3": f3, "BIG": big}
+
+    real_iter = cm.iter_fasta_records
+    read_counts: dict[Path, int] = {}
+
+    def _counting_default_iter(path: Path) -> Iterable[tuple[str, str]]:
+        read_counts[path] = read_counts.get(path, 0) + 1
+        return real_iter(path)
+
+    monkeypatch.setattr(cm, "iter_fasta_records", _counting_default_iter)
+
+    # First lookup of L1 reads the entire locus once; other alleles and misses hit RAM.
+    assert cm.lookup_allele_sequence(allele_files, "L1", "1") == "ATG" * 10
+    assert cm.lookup_allele_sequence(allele_files, "L1", "2") == "GGG" * 10
+    assert cm.lookup_allele_sequence(allele_files, "L1", "3") == "CCC" * 10
+    assert cm.lookup_allele_sequence(allele_files, "L1", "999") is None
+    assert read_counts[f1] == 1
+
+    # Budget fits L1 + L2 (2 loci) but not 3 loci.
+    one_locus_bytes = cm._CHEW_LOCUS_SEQS_CACHE.total_bytes
+    assert one_locus_bytes > 0
+    monkeypatch.setattr(cm, "_CHEW_LOCUS_SEQS_MAX_BYTES", one_locus_bytes * 2 + 16)
+
+    assert cm.lookup_allele_sequence(allele_files, "L2", "1") == "AAA" * 10
+    assert len(cm._CHEW_LOCUS_SEQS_CACHE) == 2
+    assert read_counts[f2] == 1
+
+    # Touch L1 so L2 becomes LRU, then load L3 -> L2 is evicted.
+    assert cm.lookup_allele_sequence(allele_files, "L1", "2") == "GGG" * 10
+    assert cm.lookup_allele_sequence(allele_files, "L3", "1") == "CGA" * 10
+    assert len(cm._CHEW_LOCUS_SEQS_CACHE) == 2
+    assert cm._CHEW_LOCUS_SEQS_CACHE.total_bytes <= cm._CHEW_LOCUS_SEQS_MAX_BYTES
+    assert read_counts[f1] == 1
+    assert read_counts[f3] == 1
+
+    # Oversized locus does not evict L1/L3 and falls back to per-allele cache.
+    assert cm.lookup_allele_sequence(allele_files, "BIG", "1") == "A" * 2000
+    assert cm.lookup_allele_sequence(allele_files, "BIG", "1") == "A" * 2000
+    assert read_counts[big] == 1
+    assert len(cm._CHEW_LOCUS_SEQS_CACHE) == 2
+    assert cm.lookup_allele_sequence(allele_files, "L1", "3") == "CCC" * 10
+    assert read_counts[f1] == 1
+
+    # L2 was evicted so looking it up again triggers a second read.
+    assert cm.lookup_allele_sequence(allele_files, "L2", "2") == "TTT" * 10
+    assert read_counts[f2] == 2
+
+    # clear_scheme_load_memos resets total_bytes cleanly.
+    clear_scheme_load_memos()
+    assert len(cm._CHEW_LOCUS_SEQS_CACHE) == 0
+    assert cm._CHEW_LOCUS_SEQS_CACHE.total_bytes == 0
+
+
+def test_lazy_maps_cache_stat_per_instance_and_hash_map_caches_sha256(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    f1 = _write_locus_fasta(
+        tmp_path,
+        "L1",
+        [("L1_1", "atgtaa"), ("L1_2", "gggccctaa")],
+    )
+    allele_files = {"L1": f1}
+
+    orig_stat = Path.stat
+    stat_calls = 0
+
+    def _tracking_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        nonlocal stat_calls
+        if self == f1:
+            stat_calls += 1
+        return orig_stat(self, *args, **kwargs)  # type: ignore[arg-type]  # forwarding Path.stat signature
+
+    orig_sha256 = hashlib.sha256
+    sha_calls = 0
+
+    def _counting_sha256(data: bytes = b"") -> object:
+        nonlocal sha_calls
+        sha_calls += 1
+        return orig_sha256(data)
+
+    monkeypatch.setattr(Path, "stat", _tracking_stat)
+    monkeypatch.setattr(cm.hashlib, "sha256", _counting_sha256)
+
+    seq_map = cm.LazyAlleleSequenceMap(allele_files)
+    assert seq_map[("L1", "1")] == "ATGTAA"
+    assert seq_map[("L1", "2")] == "GGGCCCTAA"
+    assert seq_map.get(("L1", "999")) is None
+    assert stat_calls == 1
+
+    hash_map = cm.LazyAlleleHashMap(allele_files)
+    h1 = hash_map[("L1", "1")]
+    assert hash_map[("L1", "1")] == h1
+    assert hash_map[("L1", "2")] == orig_sha256(b"GGGCCCTAA").hexdigest()
+    assert hash_map[("L1", "2")] == orig_sha256(b"GGGCCCTAA").hexdigest()
+    assert stat_calls == 2
+    assert sha_calls == 2
+
+    # A second LazyAlleleHashMap instance reuses cached SHA-256 digests.
+    hash_map_2 = cm.LazyAlleleHashMap(allele_files)
+    assert hash_map_2[("L1", "1")] == h1
+    assert sha_calls == 2
+
+    # load_chew_metadata seeds per-instance stat caches from _metadata_key
+    # so subsequent lookups incur zero extra stat() calls.
+    stat_calls = 0
+    _, meta_hash_map, meta_seq_map = cm.load_chew_metadata(allele_files)
+    assert stat_calls == 1
+    assert meta_seq_map[("L1", "1")] == "ATGTAA"
+    assert meta_hash_map[("L1", "1")] == h1
+    assert stat_calls == 1

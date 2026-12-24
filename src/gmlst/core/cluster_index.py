@@ -9,28 +9,40 @@ representatives) and ``cluster_meta.json``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import struct
 import tempfile
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 import xxhash
 
 from gmlst.aligners.base import split_allele_id
 from gmlst.core.cluster_hash_store import (
     _BINARY_MAGIC_V2,
+    _BINARY_MAGIC_V3,
+    MmapClusterHashStore,
+    StreamingV3HashBuilder,
     open_exact_hashes_v2,
+    open_exact_hashes_v3,
     write_exact_hashes_v2,
 )
 from gmlst.database.atomic import atomic_write_bytes, atomic_write_text
 from gmlst.fasta_io import count_fasta_records, iter_fasta_records
 from gmlst.metadata_io import read_json_metadata
 from gmlst.scheme_load_cache import _MEMO_LOCK, memo_store, register_memo
+
+_fcntl: ModuleType | None
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None
 
 _BINARY_MAGIC = b"GMLSTCH1"
 _INDEX_VERSION = 1
@@ -50,6 +62,26 @@ class ClusteredSchemeIndex:
     locus_lengths: dict[str, tuple[int, ...]]
     total_alleles: int
     representative_alleles: int
+
+    @property
+    def has_global_digest_index(self) -> bool:
+        """Return True when the backing hash store exposes V3 global lookup."""
+        return (
+            isinstance(self.locus_hashes, MmapClusterHashStore)
+            and self.locus_hashes.has_global_index
+        )
+
+    def lookup_global_digest(
+        self,
+        digest: bytes,
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Return all ``(locus, allele_ids)`` matching *digest* via V3 global table."""
+        if (
+            isinstance(self.locus_hashes, MmapClusterHashStore)
+            and self.locus_hashes.has_global_index
+        ):
+            return self.locus_hashes.lookup_global_digest(digest)
+        raise ValueError("Global digest lookup is not available on this index")
 
 
 _ClusterMemoKey = tuple[str, int, int, int, int, str, float]
@@ -233,9 +265,22 @@ def _open_v2_index(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
     )
 
 
+def _open_v3_index(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
+    store, locus_lengths, total_alleles, rep_alleles = open_exact_hashes_v3(path)
+    return ClusteredSchemeIndex(
+        index_dir=index_dir,
+        locus_hashes=store,
+        locus_lengths=locus_lengths,
+        total_alleles=total_alleles,
+        representative_alleles=rep_alleles,
+    )
+
+
 def _read_exact_hashes_bin(path: Path, index_dir: Path) -> ClusteredSchemeIndex:
     with path.open("rb") as fh:
-        magic = fh.read(len(_BINARY_MAGIC_V2))
+        magic = fh.read(len(_BINARY_MAGIC_V3))
+    if magic == _BINARY_MAGIC_V3:
+        return _open_v3_index(path, index_dir)
     if magic == _BINARY_MAGIC_V2:
         return _open_v2_index(path, index_dir)
     if magic != _BINARY_MAGIC:
@@ -272,6 +317,65 @@ def _format_rep_header_id(rep_id: str) -> str:
     return rep_id
 
 
+@dataclass(frozen=True)
+class _LocusClusterBuild:
+    """Per-locus clustering output assembled in deterministic locus order."""
+
+    locus: str
+    digest_lists: dict[bytes, list[str]]
+    sorted_lengths: tuple[int, ...]
+    rep_records: bytes
+    total_alleles: int
+    representative_alleles: int
+
+
+def _build_locus_cluster(
+    locus: str,
+    tfa_path: Path,
+    max_mismatch_ratio: float,
+) -> _LocusClusterBuild:
+    """Parse one locus FASTA, deduplicate identical alleles, and cluster reps."""
+    by_len: dict[int, list[tuple[str, str]]] = {}
+    digest_lists: dict[bytes, list[str]] = {}
+    locus_total = 0
+
+    for header, seq in iter_fasta_records(tfa_path):
+        if not seq:
+            continue
+        allele_id = extract_allele_id(header, locus)
+        locus_total += 1
+        digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
+        existing = digest_lists.get(digest)
+        if existing is None:
+            digest_lists[digest] = [allele_id]
+            by_len.setdefault(len(seq), []).append((allele_id, seq))
+        elif allele_id not in existing:
+            existing.append(allele_id)
+
+    sorted_lengths = tuple(sorted(by_len, reverse=True))
+    rep_chunks: list[bytes] = []
+    locus_reps = 0
+    for length in sorted_lengths:
+        reps = _cluster_equal_length_group(
+            by_len[length],
+            length,
+            max_mismatch_ratio,
+        )
+        locus_reps += len(reps)
+        for rep_id, rep_seq in reps:
+            safe_rep_id = _format_rep_header_id(rep_id)
+            rep_chunks.append(f">{locus}_{safe_rep_id}\n{rep_seq}\n".encode())
+
+    return _LocusClusterBuild(
+        locus=locus,
+        digest_lists=digest_lists,
+        sorted_lengths=sorted_lengths,
+        rep_records=b"".join(rep_chunks),
+        total_alleles=locus_total,
+        representative_alleles=locus_reps,
+    )
+
+
 def _build_and_persist_cluster_index(
     *,
     allele_files: dict[str, Path],
@@ -291,8 +395,8 @@ def _build_and_persist_cluster_index(
     offsets_file.unlink(missing_ok=True)
 
     max_mismatch_ratio = max(0.0, (100.0 - identity_threshold) / 100.0)
-    locus_hashes: dict[str, dict[bytes, tuple[str, ...]]] = {}
-    locus_lengths: dict[str, tuple[int, ...]] = {}
+    sorted_loci = sorted(allele_files)
+    v3_builder = StreamingV3HashBuilder()
     rep_offsets: dict[str, tuple[int, int]] = {}
     total_alleles = 0
     representative_alleles = 0
@@ -306,45 +410,18 @@ def _build_and_persist_cluster_index(
     try:
         pos = 0
         with os.fdopen(fd, "wb") as reps_fh:
-            for locus in sorted(allele_files):
-                tfa_path = allele_files[locus]
-                by_len: dict[int, list[tuple[str, str]]] = {}
-                digest_lists: dict[bytes, list[str]] = {}
-
-                for header, seq in iter_fasta_records(tfa_path):
-                    if not seq:
-                        continue
-                    allele_id = extract_allele_id(header, locus)
-                    total_alleles += 1
-                    by_len.setdefault(len(seq), []).append((allele_id, seq))
-                    digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
-                    existing = digest_lists.get(digest)
-                    if existing is None:
-                        digest_lists[digest] = [allele_id]
-                    elif allele_id not in existing:
-                        existing.append(allele_id)
-
-                locus_hashes[locus] = {
-                    digest: tuple(ids) for digest, ids in digest_lists.items()
-                }
-                sorted_lengths = tuple(sorted(by_len, reverse=True))
-                locus_lengths[locus] = sorted_lengths
-
-                locus_start = pos
-                for length in sorted_lengths:
-                    reps = _cluster_equal_length_group(
-                        by_len[length],
-                        length,
-                        max_mismatch_ratio,
-                    )
-                    representative_alleles += len(reps)
-                    for rep_id, rep_seq in reps:
-                        safe_rep_id = _format_rep_header_id(rep_id)
-                        record = f">{locus}_{safe_rep_id}\n{rep_seq}\n".encode()
-                        reps_fh.write(record)
-                        pos += len(record)
-                if pos > locus_start:
-                    rep_offsets[locus] = (locus_start, pos)
+            for locus in sorted_loci:
+                result = _build_locus_cluster(
+                    locus, allele_files[locus], max_mismatch_ratio
+                )
+                total_alleles += result.total_alleles
+                representative_alleles += result.representative_alleles
+                if result.rep_records:
+                    reps_fh.write(result.rep_records)
+                    new_pos = pos + len(result.rep_records)
+                    rep_offsets[locus] = (pos, new_pos)
+                    pos = new_pos
+                v3_builder.add_locus(locus, result.sorted_lengths, result.digest_lists)
         os.replace(tmp_reps_path, reps_fasta)
     except BaseException:
         tmp_reps_path.unlink(missing_ok=True)
@@ -361,12 +438,10 @@ def _build_and_persist_cluster_index(
             }
         ),
     )
-    write_exact_hashes_v2(
+    v3_builder.finish(
         hashes_bin,
-        locus_hashes,
-        locus_lengths,
-        total_alleles,
-        representative_alleles,
+        total_alleles=total_alleles,
+        representative_alleles=representative_alleles,
     )
     atomic_write_text(
         meta_file,
@@ -380,7 +455,38 @@ def _build_and_persist_cluster_index(
             }
         ),
     )
-    return _open_v2_index(hashes_bin, index_dir)
+    return _open_v3_index(hashes_bin, index_dir)
+
+
+@contextlib.contextmanager
+def _locked_cluster_index_dir(index_dir: Path) -> Iterator[None]:
+    """Serialize clustered index builds across threads and processes via ``flock``.
+
+    Places the lockfile at ``index_dir.parent / f".{index_dir.name}.lock"`` so
+    *index_dir* stays clean. Degrades gracefully to an unlocked no-op when
+    ``fcntl`` is unavailable or the parent directory is read-only.
+    """
+    if _fcntl is None:
+        yield
+        return
+    lock_file = None
+    try:
+        index_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = index_dir.parent / f".{index_dir.name or 'root'}.lock"
+        lock_file = lock_path.open("a+", encoding="utf-8")
+        _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+    except OSError:
+        if lock_file is not None:
+            lock_file.close()
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
 
 def load_or_build_cluster_index_impl(
@@ -416,54 +522,77 @@ def load_or_build_cluster_index_impl(
             float(identity_threshold),
         )
 
-    if not force_reindex:
+    def _try_memo_hit() -> ClusteredSchemeIndex | None:
         key = memo_key()
-        if key is not None:
-            with _MEMO_LOCK:
-                if key in _CLUSTER_INDEX_MEMO:
-                    _CLUSTER_INDEX_MEMO.move_to_end(key)
-                    return _CLUSTER_INDEX_MEMO[key]
+        if key is None:
+            return None
+        with _MEMO_LOCK:
+            if key in _CLUSTER_INDEX_MEMO:
+                _CLUSTER_INDEX_MEMO.move_to_end(key)
+                return _CLUSTER_INDEX_MEMO[key]
+        return None
 
-        if reps_fasta.is_file() and hashes_bin.is_file() and meta_file.is_file():
-            try:
-                meta = read_json_metadata(meta_file, default={})
-                if (
-                    isinstance(meta, dict)
-                    and meta.get("version") == _INDEX_VERSION
-                    and meta.get("fingerprint") == fingerprint
-                    and float(meta.get("identity_threshold", -1.0))
-                    == identity_threshold
-                ):
-                    loaded = _read_exact_hashes_bin(hashes_bin, index_dir)
-                    if key is not None:
-                        memo_store(_CLUSTER_INDEX_MEMO, key, loaded)
-                    logger.info(
-                        "Loaded clustered index from %s (%d -> %d reps)",
-                        index_dir,
-                        loaded.total_alleles,
-                        loaded.representative_alleles,
-                    )
-                    return loaded
-            except (OSError, ValueError, TypeError, struct.error):
+    def _try_load_from_disk(*, warn_on_error: bool) -> ClusteredSchemeIndex | None:
+        if not (reps_fasta.is_file() and hashes_bin.is_file() and meta_file.is_file()):
+            return None
+        try:
+            meta = read_json_metadata(meta_file, default={})
+            if (
+                isinstance(meta, dict)
+                and meta.get("version") == _INDEX_VERSION
+                and meta.get("fingerprint") == fingerprint
+                and float(meta.get("identity_threshold", -1.0)) == identity_threshold
+            ):
+                loaded = _read_exact_hashes_bin(hashes_bin, index_dir)
+                key = memo_key()
+                if key is not None:
+                    memo_store(_CLUSTER_INDEX_MEMO, key, loaded)
+                logger.info(
+                    "Loaded clustered index from %s (%d -> %d reps)",
+                    index_dir,
+                    loaded.total_alleles,
+                    loaded.representative_alleles,
+                )
+                return loaded
+        except (OSError, ValueError, TypeError, struct.error):
+            if warn_on_error:
                 logger.warning(
                     "Failed to load clustered index from %s; rebuilding",
                     index_dir,
                     exc_info=True,
                 )
+        return None
 
-    built = _build_and_persist_cluster_index(
-        allele_files=allele_files,
-        index_dir=index_dir,
-        fingerprint=fingerprint,
-        identity_threshold=identity_threshold,
-    )
-    new_key = memo_key()
-    if new_key is not None:
-        memo_store(_CLUSTER_INDEX_MEMO, new_key, built)
-    logger.info(
-        "Built clustered index at %s (%d alleles -> %d representatives)",
-        index_dir,
-        built.total_alleles,
-        built.representative_alleles,
-    )
-    return built
+    if not force_reindex:
+        cached = _try_memo_hit()
+        if cached is not None:
+            return cached
+        loaded = _try_load_from_disk(warn_on_error=False)
+        if loaded is not None:
+            return loaded
+
+    with _locked_cluster_index_dir(index_dir):
+        if not force_reindex:
+            cached = _try_memo_hit()
+            if cached is not None:
+                return cached
+            loaded = _try_load_from_disk(warn_on_error=True)
+            if loaded is not None:
+                return loaded
+
+        built = _build_and_persist_cluster_index(
+            allele_files=allele_files,
+            index_dir=index_dir,
+            fingerprint=fingerprint,
+            identity_threshold=identity_threshold,
+        )
+        new_key = memo_key()
+        if new_key is not None:
+            memo_store(_CLUSTER_INDEX_MEMO, new_key, built)
+        logger.info(
+            "Built clustered index at %s (%d alleles -> %d representatives)",
+            index_dir,
+            built.total_alleles,
+            built.representative_alleles,
+        )
+        return built

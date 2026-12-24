@@ -33,12 +33,91 @@ register_memo("chew_max_ids", _CHEW_MAX_IDS_CACHE)
 _STATS_CACHE_VERSION = 2
 
 _AlleleSeqKey = tuple[str, int, int, str]
+_LocusFileKey = tuple[str, int, int]
 _CHEW_ALLELE_SEQ_CACHE: OrderedDict[_AlleleSeqKey, str | None] = OrderedDict()
 _CHEW_ALLELE_SEQ_MAX = 8192
+_CHEW_LOCUS_SEQS_MAX_BYTES = 64 * 1024 * 1024
+_CHEW_ALLELE_HASH_CACHE: OrderedDict[_AlleleSeqKey, str | None] = OrderedDict()
+_CHEW_ALLELE_HASH_MAX = 65536
 _CHEW_BUILD_LOCK = threading.RLock()
-register_memo("chew_allele_seq", _CHEW_ALLELE_SEQ_CACHE)
 
 _IterRecordsFn = Callable[[Path], Iterable[tuple[str, str]]]
+_DEFAULT_ITER_FASTA_RECORDS: _IterRecordsFn = iter_fasta_records
+
+
+def _estimate_locus_dict_bytes(seqs: dict[str, str]) -> int:
+    """Estimate memory footprint (bytes) of a cached ``{allele_id: seq}`` dict."""
+    return sum(len(aid) + len(seq) + 64 for aid, seq in seqs.items()) + 64
+
+
+class _LocusSeqCache(OrderedDict[_LocusFileKey, dict[str, str]]):
+    """Byte-budgeted LRU cache mapping locus file identity to ``{allele_id: seq}``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._entry_bytes: dict[_LocusFileKey, int] = {}
+        self.total_bytes: int = 0
+
+    def clear(self) -> None:
+        super().clear()
+        self._entry_bytes.clear()
+        self.total_bytes = 0
+
+    def __delitem__(self, key: _LocusFileKey) -> None:
+        super().__delitem__(key)
+        self.total_bytes -= self._entry_bytes.pop(key, 0)
+
+    def popitem(self, last: bool = True) -> tuple[_LocusFileKey, dict[str, str]]:
+        key, value = super().popitem(last=last)
+        self.total_bytes -= self._entry_bytes.pop(key, 0)
+        return key, value
+
+    def get_locus(self, key: _LocusFileKey) -> dict[str, str] | None:
+        seqs = self.get(key)
+        if seqs is not None:
+            self.move_to_end(key)
+        return seqs
+
+    def put_locus(
+        self,
+        key: _LocusFileKey,
+        seqs: dict[str, str],
+        max_bytes: int,
+    ) -> bool:
+        entry_size = _estimate_locus_dict_bytes(seqs)
+        if max_bytes <= 0 or entry_size > max_bytes:
+            return False
+        if key in self:
+            del self[key]
+        while self and self.total_bytes + entry_size > max_bytes:
+            self.popitem(last=False)
+        self[key] = seqs
+        self._entry_bytes[key] = entry_size
+        self.total_bytes += entry_size
+        self.move_to_end(key)
+        return True
+
+
+_CHEW_LOCUS_SEQS_CACHE = _LocusSeqCache()
+register_memo("chew_allele_seq", _CHEW_ALLELE_SEQ_CACHE)
+register_memo("chew_locus_seqs", _CHEW_LOCUS_SEQS_CACHE)
+register_memo("chew_allele_hash", _CHEW_ALLELE_HASH_CACHE)
+
+
+def _stat_locus_file(path: Path) -> _LocusFileKey | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_size, st.st_mtime_ns)
+
+
+def _is_default_iter(iter_records_fn: _IterRecordsFn | None) -> bool:
+    return (
+        iter_records_fn is None
+        or iter_records_fn is iter_fasta_records
+        or iter_records_fn is _DEFAULT_ITER_FASTA_RECORDS
+    )
 
 
 def resolve_allele_id(locus: str, header: str) -> str:
@@ -58,23 +137,59 @@ def lookup_allele_sequence(
     locus: str,
     allele_id: str,
     *,
-    iter_records_fn: _IterRecordsFn = iter_fasta_records,
+    iter_records_fn: _IterRecordsFn | None = None,
+    _file_key: _LocusFileKey | None = None,
 ) -> str | None:
     """Fetch one ``(locus, allele_id)`` sequence on demand with bounded LRU cache."""
     path = allele_files.get(locus)
     if path is None:
         return None
-    try:
-        st = path.stat()
-    except OSError:
+    file_key = _file_key if _file_key is not None else _stat_locus_file(path)
+    if file_key is None:
         return None
-    cache_key: _AlleleSeqKey = (str(path), st.st_size, st.st_mtime_ns, allele_id)
+
+    if _is_default_iter(iter_records_fn):
+        with _MEMO_LOCK:
+            locus_seqs = _CHEW_LOCUS_SEQS_CACHE.get_locus(file_key)
+            if locus_seqs is not None:
+                return locus_seqs.get(allele_id)
+            fallback_key: _AlleleSeqKey = (*file_key, allele_id)
+            if fallback_key in _CHEW_ALLELE_SEQ_CACHE:
+                _CHEW_ALLELE_SEQ_CACHE.move_to_end(fallback_key)
+                return _CHEW_ALLELE_SEQ_CACHE[fallback_key]
+
+        effective_iter = (
+            iter_fasta_records if iter_records_fn is None else iter_records_fn
+        )
+        loaded: dict[str, str] = {}
+        for header, sequence in effective_iter(path):
+            aid = resolve_allele_id(locus, header)
+            if aid not in loaded:
+                loaded[aid] = sequence.upper()
+
+        found = loaded.get(allele_id)
+        with _MEMO_LOCK:
+            stored = _CHEW_LOCUS_SEQS_CACHE.put_locus(
+                file_key,
+                loaded,
+                _CHEW_LOCUS_SEQS_MAX_BYTES,
+            )
+            if not stored:
+                fallback_key = (*file_key, allele_id)
+                _CHEW_ALLELE_SEQ_CACHE[fallback_key] = found
+                _CHEW_ALLELE_SEQ_CACHE.move_to_end(fallback_key)
+                while len(_CHEW_ALLELE_SEQ_CACHE) > _CHEW_ALLELE_SEQ_MAX:
+                    _CHEW_ALLELE_SEQ_CACHE.popitem(last=False)
+        return found
+
+    assert iter_records_fn is not None
+    cache_key: _AlleleSeqKey = (*file_key, allele_id)
     with _MEMO_LOCK:
         if cache_key in _CHEW_ALLELE_SEQ_CACHE:
             _CHEW_ALLELE_SEQ_CACHE.move_to_end(cache_key)
             return _CHEW_ALLELE_SEQ_CACHE[cache_key]
 
-    found: str | None = None
+    found = None
     for header, sequence in iter_records_fn(path):
         if resolve_allele_id(locus, header) == allele_id:
             found = sequence.upper()
@@ -88,17 +203,45 @@ def lookup_allele_sequence(
     return found
 
 
-class LazyAlleleSequenceMap(Mapping[tuple[str, str], str]):
-    """On-demand ``{(locus, allele_id): sequence}`` lookup avoiding full-DB RAM."""
+class _LazyAlleleMapBase(Mapping[tuple[str, str], str]):
+    """Shared per-instance stat-caching base for lazy allele lookup mappings."""
 
     def __init__(
         self,
         allele_files: dict[str, Path],
         *,
-        iter_records_fn: _IterRecordsFn = iter_fasta_records,
+        iter_records_fn: _IterRecordsFn | None = None,
+        _stat_cache: Mapping[str, _LocusFileKey | None] | None = None,
     ) -> None:
         self._allele_files = allele_files
         self._iter_records_fn = iter_records_fn
+        self._stat_cache: dict[str, _LocusFileKey | None] = (
+            dict(_stat_cache) if _stat_cache is not None else {}
+        )
+
+    def _resolve_file_key(self, locus: str) -> _LocusFileKey | None:
+        if locus in self._stat_cache:
+            return self._stat_cache[locus]
+        path = self._allele_files.get(locus)
+        file_key = _stat_locus_file(path) if path is not None else None
+        self._stat_cache[locus] = file_key
+        return file_key
+
+    def __getitem__(self, key: tuple[str, str]) -> str:
+        val = self.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+class LazyAlleleSequenceMap(_LazyAlleleMapBase):
+    """On-demand ``{(locus, allele_id): sequence}`` lookup avoiding full-DB RAM."""
 
     @overload
     def get(self, key: tuple[str, str]) -> str | None: ...
@@ -115,38 +258,21 @@ class LazyAlleleSequenceMap(Mapping[tuple[str, str], str]):
         default: T | None = None,
     ) -> str | T | None:
         locus, allele_id = key
+        file_key = self._resolve_file_key(locus)
+        if file_key is None:
+            return default
         seq = lookup_allele_sequence(
             self._allele_files,
             locus,
             allele_id,
             iter_records_fn=self._iter_records_fn,
+            _file_key=file_key,
         )
         return default if seq is None else seq
 
-    def __getitem__(self, key: tuple[str, str]) -> str:
-        val = self.get(key)
-        if val is None:
-            raise KeyError(key)
-        return val
 
-    def __iter__(self) -> Iterator[tuple[str, str]]:
-        return iter(())
-
-    def __len__(self) -> int:
-        return 0
-
-
-class LazyAlleleHashMap(Mapping[tuple[str, str], str]):
+class LazyAlleleHashMap(_LazyAlleleMapBase):
     """On-demand ``{(locus, allele_id): sha256_hex}`` lookup avoiding full-DB RAM."""
-
-    def __init__(
-        self,
-        allele_files: dict[str, Path],
-        *,
-        iter_records_fn: _IterRecordsFn = iter_fasta_records,
-    ) -> None:
-        self._allele_files = allele_files
-        self._iter_records_fn = iter_records_fn
 
     @overload
     def get(self, key: tuple[str, str]) -> str | None: ...
@@ -163,27 +289,32 @@ class LazyAlleleHashMap(Mapping[tuple[str, str], str]):
         default: T | None = None,
     ) -> str | T | None:
         locus, allele_id = key
+        file_key = self._resolve_file_key(locus)
+        if file_key is None:
+            return default
+        hash_key: _AlleleSeqKey = (*file_key, allele_id)
+        with _MEMO_LOCK:
+            if hash_key in _CHEW_ALLELE_HASH_CACHE:
+                _CHEW_ALLELE_HASH_CACHE.move_to_end(hash_key)
+                cached = _CHEW_ALLELE_HASH_CACHE[hash_key]
+                return default if cached is None else cached
+
         seq = lookup_allele_sequence(
             self._allele_files,
             locus,
             allele_id,
             iter_records_fn=self._iter_records_fn,
+            _file_key=file_key,
         )
-        if seq is None:
-            return default
-        return hashlib.sha256(seq.encode("ascii")).hexdigest()
-
-    def __getitem__(self, key: tuple[str, str]) -> str:
-        val = self.get(key)
-        if val is None:
-            raise KeyError(key)
-        return val
-
-    def __iter__(self) -> Iterator[tuple[str, str]]:
-        return iter(())
-
-    def __len__(self) -> int:
-        return 0
+        digest = (
+            hashlib.sha256(seq.encode("ascii")).hexdigest() if seq is not None else None
+        )
+        with _MEMO_LOCK:
+            _CHEW_ALLELE_HASH_CACHE[hash_key] = digest
+            _CHEW_ALLELE_HASH_CACHE.move_to_end(hash_key)
+            while len(_CHEW_ALLELE_HASH_CACHE) > _CHEW_ALLELE_HASH_MAX:
+                _CHEW_ALLELE_HASH_CACHE.popitem(last=False)
+        return default if digest is None else digest
 
 
 def _stats_fingerprint(key: _ChewMetadataKey) -> str:
@@ -329,38 +460,51 @@ def _load_chew_bundle(
 def load_chew_metadata(
     allele_files: dict[str, Path],
     *,
-    iter_records_fn: _IterRecordsFn = iter_fasta_records,
+    iter_records_fn: _IterRecordsFn | None = None,
 ) -> tuple[
     dict[str, tuple[int, int, int]],
     Mapping[tuple[str, str], str],
     Mapping[tuple[str, str], str],
 ]:
     """Load per-locus length stats (memoized + persisted) and lazy allele maps."""
+    effective_iter = iter_fasta_records if iter_records_fn is None else iter_records_fn
     key = _metadata_key(allele_files)
     with _MEMO_LOCK:
         stats = _CHEW_METADATA_CACHE.get(key)
         if stats is not None:
             _CHEW_METADATA_CACHE.move_to_end(key)
     if stats is None:
-        stats, _ = _load_chew_bundle(allele_files, key, iter_records_fn)
+        stats, _ = _load_chew_bundle(allele_files, key, effective_iter)
+    stat_cache: dict[str, _LocusFileKey | None] = {
+        locus: (path_str, size, mtime_ns) for locus, path_str, size, mtime_ns in key
+    }
     return (
         stats,
-        LazyAlleleHashMap(allele_files, iter_records_fn=iter_records_fn),
-        LazyAlleleSequenceMap(allele_files, iter_records_fn=iter_records_fn),
+        LazyAlleleHashMap(
+            allele_files,
+            iter_records_fn=iter_records_fn,
+            _stat_cache=stat_cache,
+        ),
+        LazyAlleleSequenceMap(
+            allele_files,
+            iter_records_fn=iter_records_fn,
+            _stat_cache=stat_cache,
+        ),
     )
 
 
 def load_chew_max_allele_ids(
     allele_files: dict[str, Path],
     *,
-    iter_records_fn: _IterRecordsFn = iter_fasta_records,
+    iter_records_fn: _IterRecordsFn | None = None,
 ) -> dict[str, int]:
     """Return ``{locus: max_numeric_allele_id}`` (memoized + persisted)."""
+    effective_iter = iter_fasta_records if iter_records_fn is None else iter_records_fn
     key = _metadata_key(allele_files)
     with _MEMO_LOCK:
         max_ids = _CHEW_MAX_IDS_CACHE.get(key)
         if max_ids is not None:
             _CHEW_MAX_IDS_CACHE.move_to_end(key)
     if max_ids is None:
-        _, max_ids = _load_chew_bundle(allele_files, key, iter_records_fn)
+        _, max_ids = _load_chew_bundle(allele_files, key, effective_iter)
     return max_ids

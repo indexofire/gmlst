@@ -35,7 +35,7 @@ class NovelProfile:
 class NovelDataReader:
     """Read novel allele FASTA and profile TSV files."""
 
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path) -> None:
         """Initialize reader.
 
         Args:
@@ -174,17 +174,18 @@ class NovelDataReader:
         Returns:
             List of validation error messages (empty if valid)
         """
-        errors = []
+        errors: list[str] = []
+        scheme_loci_set = set(scheme_loci)
 
         # Check that all profile loci are in scheme
         for profile in profiles:
             for locus in profile.allele_calls:
-                if locus not in scheme_loci:
+                if locus not in scheme_loci_set:
                     errors.append(f"Profile {profile.st} has unknown locus: {locus}")
 
         # Check that all allele loci are in scheme
         for locus in alleles_by_locus:
-            if locus not in scheme_loci:
+            if locus not in scheme_loci_set:
                 errors.append(f"Novel alleles for unknown locus: {locus}")
 
         return errors

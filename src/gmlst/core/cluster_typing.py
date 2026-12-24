@@ -64,6 +64,36 @@ _BALANCED_FULL_TFA_MAX_LOCI = 40
 _BALANCED_RESCUE_IDENTITY_THRESHOLD = 98.5
 
 
+def _resolve_stage2_aligner(
+    *,
+    ctx: Any,
+    aligner: Any,
+    backend: str,
+    count_same_copy: bool,
+) -> Any:
+    """Return a CIGAR-emitting Stage-2 aligner for cgMLST minimap2, or *aligner*."""
+    aligner_emit_cigar = bool(getattr(aligner, "fasta_emit_cigar", True))
+    aligner_min_dp = getattr(aligner, "min_dp_score", None)
+    core_mod = getattr(ctx, "core", None)
+    get_aligner_fn = getattr(core_mod, "get_aligner", None)
+    if (
+        backend == "minimap2"
+        and ctx.scheme_type in CGMLST_SCHEME_TYPES
+        and callable(get_aligner_fn)
+        and not aligner_emit_cigar
+    ):
+        stage2_kwargs: dict[str, Any] = {
+            "threads": ctx.threads,
+            "count_same_copy": count_same_copy,
+            "fasta_emit_cigar": True,
+            "fasta_speed_profile": "fast",
+        }
+        if aligner_min_dp is not None:
+            stage2_kwargs["min_dp_score"] = aligner_min_dp
+        return get_aligner_fn("minimap2", **stage2_kwargs)
+    return aligner
+
+
 def _should_run_stage0_cds(
     *,
     scheme_type: str,
@@ -219,6 +249,11 @@ def run_clustered_alignment_phase_impl(
     stage1_aligner = ctx.cluster_stage1_aligner or aligner
     cgmlst_mode = str(getattr(ctx, "cgmlst_mode", "fast")).strip().lower()
     count_same_copy = bool(getattr(ctx, "count_same_copy", False))
+    is_cgmlst_mm2 = (
+        backend == "minimap2"
+        and ctx.scheme_type in CGMLST_SCHEME_TYPES
+        and not count_same_copy
+    )
     reps_fasta = cluster_index.index_dir / "alleles.fasta"
     extra_exact_matches: list[AlleleMatch] = []
 
@@ -265,6 +300,7 @@ def run_clustered_alignment_phase_impl(
         and len(remaining_loci) * 2 <= len(scheme.loci)
         and reps_fasta.is_file()
     )
+    stage1_emitted_cigar = bool(getattr(stage1_aligner, "fasta_emit_cigar", False))
     stage1_aln: AlignmentResult | None = None
     if use_subset_reps:
         rep_offsets = _load_or_build_rep_offsets(
@@ -308,6 +344,7 @@ def run_clustered_alignment_phase_impl(
     # pyright cannot narrow stage1_aln from AlignmentResult | None on its own.
     assert stage1_aln is not None
 
+    sample_contigs: dict[str, str] = {}
     stage1_exact, stage2_loci = resolve_stage1_exact_matches(
         stage1_aln=stage1_aln,
         cluster_index=cluster_index,
@@ -318,6 +355,7 @@ def run_clustered_alignment_phase_impl(
         cgmlst_refine_missing_cap=cgmlst_refine_missing_cap,
         extra_matches_out=extra_exact_matches,
         count_same_copy=count_same_copy,
+        sample_contigs=sample_contigs,
     )
     exact_matches = {**cds_exact_matches, **stage1_exact}
 
@@ -343,18 +381,11 @@ def run_clustered_alignment_phase_impl(
         )
 
     # Tier 1 — ultrafast: single-pass Stage-1 reuse (zero Stage-2 minimap2 call)
-    is_cgmlst_mm2 = (
-        backend == "minimap2"
-        and ctx.scheme_type in CGMLST_SCHEME_TYPES
-        and not count_same_copy
-    )
     if is_cgmlst_mm2 and cgmlst_mode == "ultrafast":
         stage2_aln = _reuse_stage1_for_ultrafast(
             stage1_aln=stage1_aln,
             stage2_loci=stage2_loci,
-            stage1_emitted_cigar=bool(
-                getattr(stage1_aligner, "fasta_emit_cigar", False)
-            ),
+            stage1_emitted_cigar=stage1_emitted_cigar,
         )
         logger.info(
             "Clustered Stage 0/1 resolved %d exact loci (%d CDS, %d Stage 1); "
@@ -378,26 +409,12 @@ def run_clustered_alignment_phase_impl(
         )
 
     # Tier 2 & 3 — fast (reps only) / balanced (reps + selective full-.tfa rescue)
-    stage2_aligner = aligner
-    aligner_emit_cigar = bool(getattr(aligner, "fasta_emit_cigar", True))
-    aligner_min_dp = getattr(aligner, "min_dp_score", None)
-    core_mod = getattr(ctx, "core", None)
-    get_aligner_fn = getattr(core_mod, "get_aligner", None)
-    if (
-        backend == "minimap2"
-        and ctx.scheme_type in CGMLST_SCHEME_TYPES
-        and callable(get_aligner_fn)
-        and not aligner_emit_cigar
-    ):
-        stage2_kwargs: dict[str, Any] = {
-            "threads": ctx.threads,
-            "count_same_copy": count_same_copy,
-            "fasta_emit_cigar": True,
-            "fasta_speed_profile": "fast",
-        }
-        if aligner_min_dp is not None:
-            stage2_kwargs["min_dp_score"] = aligner_min_dp
-        stage2_aligner = get_aligner_fn("minimap2", **stage2_kwargs)
+    stage2_aligner = _resolve_stage2_aligner(
+        ctx=ctx,
+        aligner=aligner,
+        backend=backend,
+        count_same_copy=count_same_copy,
+    )
 
     stage2_mode_label = "full-tfa"
     stage2_input_count = len(stage2_loci)
@@ -429,6 +446,7 @@ def run_clustered_alignment_phase_impl(
                 scheme_type=ctx.scheme_type,
                 extra_matches_out=extra_exact_matches,
                 count_same_copy=count_same_copy,
+                sample_contigs=sample_contigs,
             )
             if stage2_exact:
                 stage2_promoted = len(stage2_exact)
@@ -481,7 +499,7 @@ def run_clustered_alignment_phase_impl(
                     stage2_aln = _merge_selective_rescue(
                         stage2_aln, rescue_aln, [loc for loc, _ in rescue_pairs]
                     )
-                    stage2_mode_label = f"reps+tfa({len(rescue_pairs)})"
+                    stage2_mode_label = f"{stage2_mode_label}+tfa({len(rescue_pairs)})"
 
     if stage2_aln is None:
         stage2_pairs = [

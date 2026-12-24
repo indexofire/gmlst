@@ -150,22 +150,33 @@ def resolve_cds_exact_matches(
     if not genes:
         return {}
 
-    len_to_loci = length_to_loci(cluster_index)
     loci_set = set(loci)
     hits_by_locus: dict[str, list[tuple[Any, tuple[str, ...], str]]] = defaultdict(list)
 
-    for gene in genes:
-        seq = gene.sequence.upper()
-        cand_loci = len_to_loci.get(len(seq))
-        if not cand_loci:
-            continue
-        digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
-        for loc in cand_loci:
-            if loc not in loci_set:
+    use_global = bool(getattr(cluster_index, "has_global_digest_index", False))
+    if use_global and callable(getattr(cluster_index, "lookup_global_digest", None)):
+        for gene in genes:
+            seq = gene.sequence.upper()
+            if not seq:
                 continue
-            hit_ids = cluster_index.locus_hashes.get(loc, {}).get(digest)
-            if hit_ids:
-                hits_by_locus[loc].append((gene, hit_ids, seq))
+            digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
+            for loc, hit_ids in cluster_index.lookup_global_digest(digest):
+                if loc in loci_set and hit_ids:
+                    hits_by_locus[loc].append((gene, hit_ids, seq))
+    else:
+        len_to_loci = length_to_loci(cluster_index)
+        for gene in genes:
+            seq = gene.sequence.upper()
+            cand_loci = len_to_loci.get(len(seq))
+            if not cand_loci:
+                continue
+            digest = xxhash.xxh3_128_digest(seq.encode("ascii"))
+            for loc in cand_loci:
+                if loc not in loci_set:
+                    continue
+                hit_ids = cluster_index.locus_hashes.get(loc, {}).get(digest)
+                if hit_ids:
+                    hits_by_locus[loc].append((gene, hit_ids, seq))
 
     exact_matches: dict[str, AlleleMatch] = {}
     for loc, entries in hits_by_locus.items():

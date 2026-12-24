@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import functools
 import threading
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -17,33 +19,36 @@ from gmlst.schema_versions import (
     VISUAL_MST_SUMMARY_V1,
     VISUAL_MST_V1,
 )
-from gmlst.visual._cli_export import emit_export_payload
-from gmlst.visual._cli_helpers import (
-    cli_catch_value_errors,
-    emit_rows_by_format,
-    emit_versioned_json_payload,
-    heatmap_rows,
-    is_force_large,
-    matrix_rows,
-    maybe_validate_tsv_scale,
-    read_input_text,
-)
-from gmlst.visual.app import create_visual_app
-from gmlst.visual.mst import (
-    VALID_MST_METHODS,
-    MstMethod,
-    build_allele_heatmap_from_tsv,
-    build_distance_matrix_from_tsv,
-    build_locus_diff_from_tsv,
-    build_mst_from_tsv,
-    build_result_comparison_from_tsv,
-)
-from gmlst.visual.mst_shared import _MAX_COMBINED_CELLS, _MAX_MST_CELLS
+
+if TYPE_CHECKING:
+    from gmlst.visual.mst import MstMethod
 
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 TABULAR_FORMATS = click.Choice(["json", "tsv", "table"], case_sensitive=False)
 MST_FORMATS = click.Choice(["json", "tsv", "table", "summary"], case_sensitive=False)
 EXPORT_SCHEMA_VERSION = "gmlst-visual-export-v1"
+VALID_MST_METHODS: tuple[str, ...] = (
+    "edmonds",
+    "grapetree_v2",
+    "grapetree_classic",
+)
+
+# Lazily resolved inside ``cmd_visual_web`` so importing this module does not
+# pull in Flask; kept at module scope so tests can monkeypatch it directly.
+create_visual_app: Callable[..., Any] | None = None
+
+
+def _cli_catch_value_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """Decorator: convert builder ValueError to click.UsageError (no tracebacks)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return fn(*args, **kwargs)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+
+    return wrapper
 
 
 @click.group(
@@ -85,7 +90,11 @@ def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
             ),
             err=True,
         )
-    app = create_visual_app(
+    app_factory = create_visual_app
+    if app_factory is None:
+        from gmlst.visual.app import create_visual_app as app_factory
+
+    app = app_factory(
         title="gmlst visual web",
         enforce_host_allowlist=is_loopback,
     )
@@ -165,7 +174,7 @@ def cmd_visual_web(host: str, port: int, open_browser: bool) -> None:
     help="MST algorithm method.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_mst(
     ctx: click.Context,
     input_path: Path,
@@ -178,6 +187,16 @@ def cmd_visual_mst(
     method: MstMethod,
 ) -> None:
     """Generate MST node/edge payload without starting the web server."""
+    from gmlst.visual._cli_helpers import (
+        emit_rows_by_format,
+        emit_versioned_json_payload,
+        is_force_large,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import build_mst_from_tsv
+    from gmlst.visual.mst_shared import _MAX_MST_CELLS
+
     tsv_text = read_input_text(input_path, label="input")
     maybe_validate_tsv_scale(ctx, tsv_text, max_cells=_MAX_MST_CELLS)
     metadata_text = (
@@ -296,7 +315,7 @@ def cmd_visual_mst(
     help="Collapse duplicate profiles before distance calculation.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_matrix(
     ctx: click.Context,
     input_path: Path,
@@ -308,6 +327,16 @@ def cmd_visual_matrix(
     aggregate_profiles: bool,
 ) -> None:
     """Generate a full pairwise allele distance matrix payload."""
+    from gmlst.visual._cli_helpers import (
+        emit_rows_by_format,
+        emit_versioned_json_payload,
+        is_force_large,
+        matrix_rows,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import build_distance_matrix_from_tsv
+
     tsv_text = read_input_text(input_path, label="input")
     maybe_validate_tsv_scale(ctx, tsv_text)
     metadata_text = (
@@ -386,7 +415,7 @@ def cmd_visual_matrix(
     help="Collapse duplicate profiles before heatmap generation.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_heatmap(
     ctx: click.Context,
     input_path: Path,
@@ -396,6 +425,16 @@ def cmd_visual_heatmap(
     aggregate_profiles: bool,
 ) -> None:
     """Generate allele heatmap rows/cells without web startup."""
+    from gmlst.visual._cli_helpers import (
+        emit_rows_by_format,
+        emit_versioned_json_payload,
+        heatmap_rows,
+        is_force_large,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import build_allele_heatmap_from_tsv
+
     tsv_text = read_input_text(input_path, label="input")
     maybe_validate_tsv_scale(ctx, tsv_text)
     metadata_text = (
@@ -470,7 +509,7 @@ def cmd_visual_heatmap(
     help="Output format.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_compare(
     ctx: click.Context,
     left_path: Path,
@@ -479,6 +518,14 @@ def cmd_visual_compare(
     output_format: str,
 ) -> None:
     """Compare ST and locus-level differences between two result sets."""
+    from gmlst.visual._cli_helpers import (
+        emit_rows_by_format,
+        emit_versioned_json_payload,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import build_result_comparison_from_tsv
+
     left_tsv = read_input_text(left_path, label="left")
     right_tsv = read_input_text(right_path, label="right")
     maybe_validate_tsv_scale(ctx, left_tsv)
@@ -556,7 +603,7 @@ def cmd_visual_compare(
     help="Treat comma-separated multicopy calls (e.g. 1,2) as missing (NIPH-like).",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_locus_diff(
     ctx: click.Context,
     input_path: Path,
@@ -569,6 +616,15 @@ def cmd_visual_locus_diff(
     multicopy_as_missing: bool,
 ) -> None:
     """Generate pairwise locus diff payload for two sample labels."""
+    from gmlst.visual._cli_helpers import (
+        emit_rows_by_format,
+        emit_versioned_json_payload,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import build_locus_diff_from_tsv
+    from gmlst.visual.mst_shared import _MAX_MST_CELLS
+
     tsv_text = read_input_text(input_path, label="input")
     maybe_validate_tsv_scale(ctx, tsv_text, max_cells=_MAX_MST_CELLS)
     metadata_text = (
@@ -690,7 +746,7 @@ def cmd_visual_locus_diff(
     help="Comma-separated column list for tabular export formats.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_export(
     ctx: click.Context,
     kind: str,
@@ -710,6 +766,21 @@ def cmd_visual_export(
     columns_spec: str | None,
 ) -> None:
     """Export visual payload without choosing a specific generation subcommand."""
+    from gmlst.visual._cli_export import emit_export_payload
+    from gmlst.visual._cli_helpers import (
+        is_force_large,
+        maybe_validate_tsv_scale,
+        read_input_text,
+    )
+    from gmlst.visual.mst import (
+        build_allele_heatmap_from_tsv,
+        build_distance_matrix_from_tsv,
+        build_locus_diff_from_tsv,
+        build_mst_from_tsv,
+        build_result_comparison_from_tsv,
+    )
+    from gmlst.visual.mst_shared import _MAX_COMBINED_CELLS, _MAX_MST_CELLS
+
     metadata_text = (
         read_input_text(metadata, label="metadata") if metadata is not None else None
     )
@@ -908,7 +979,7 @@ def cmd_visual_export(
     help="Also export a gmlst_session.json for handoff to gmlst visual web.",
 )
 @click.pass_context
-@cli_catch_value_errors
+@_cli_catch_value_errors
 def cmd_visual_render(
     ctx: click.Context,
     input_path: Path | None,
@@ -931,6 +1002,7 @@ def cmd_visual_render(
     """Render an MST figure (SVG/PNG) using declarative visual options."""
     import json as _json
 
+    from gmlst.visual._cli_helpers import is_force_large
     from gmlst.visual.session import VisualSessionStore
 
     if input_path is None and session_json_path is None:
@@ -995,7 +1067,6 @@ def cmd_visual_render(
 def cmd_visual_mcp(max_sessions: int) -> None:
     """Serve stateful MST exploration and SVG/PNG rendering over MCP stdio."""
     from gmlst.visual.mcp_server import VisualMcpServer
-    from gmlst.visual.session import VisualSessionStore
 
-    server = VisualMcpServer(store=VisualSessionStore(max_sessions=max_sessions))
+    server = VisualMcpServer(max_sessions=max_sessions)
     server.serve_stdio()

@@ -659,3 +659,186 @@ def test_run_clustered_full_tfa_fallback_empty_and_populated_pairs(
     assert len(aln_full.matches) == 1
     assert aln_full.matches[0].allele_id == "7"
     assert aln_full.runtime_seconds == pytest.approx(1.0)
+
+
+def test_resolve_stage1_exact_matches_reuses_sample_contigs_across_stages(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import xxhash
+
+    from gmlst.core import cluster_stage1
+    from gmlst.core.cluster_stage1 import resolve_stage1_exact_matches
+
+    flank = "G" * 50
+    allele_a = "A" * 50 + "C" * 50
+    allele_b = "T" * 50 + "G" * 50
+    genome = tmp_path / "sample.fna"
+    genome.write_text(f">c1\n{flank}{allele_a}{flank}{allele_b}{flank}\n")
+
+    idx = ClusteredSchemeIndex(
+        index_dir=tmp_path,
+        locus_hashes={
+            "locA": {xxhash.xxh3_128_digest(allele_a.encode()): ("1",)},
+            "locB": {xxhash.xxh3_128_digest(allele_b.encode()): ("2",)},
+        },
+        locus_lengths={"locA": (100,), "locB": (100,)},
+        total_alleles=2,
+        representative_alleles=2,
+    )
+    # Clipped hits (sequence=None) force contig slicing from sample_path
+    frag_a = AlleleMatch(
+        locus="locA",
+        allele_id="repA",
+        identity=98.0,
+        coverage=0.96,
+        strand="+",
+        alignment_length=96,
+        query_contig="c1",
+        query_contig_length=350,
+        query_start=52,
+        query_end=148,
+        allele_length=100,
+        allele_start=2,
+        allele_end=98,
+    )
+    frag_b = AlleleMatch(
+        locus="locB",
+        allele_id="repB",
+        identity=98.0,
+        coverage=0.96,
+        strand="+",
+        alignment_length=96,
+        query_contig="c1",
+        query_contig_length=350,
+        query_start=202,
+        query_end=298,
+        allele_length=100,
+        allele_start=2,
+        allele_end=98,
+    )
+
+    orig_iter = cluster_stage1.iter_fasta_records
+    load_calls = 0
+
+    def _counting_iter(path: Path) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_iter(path)
+
+    monkeypatch.setattr(cluster_stage1, "iter_fasta_records", _counting_iter)
+
+    shared_contigs: dict[str, str] = {}
+    exact1, stage2_loci = resolve_stage1_exact_matches(
+        stage1_aln=AlignmentResult(
+            sample_id="s1",
+            matches=[frag_a],
+            fragments=[frag_a],
+            failed_loci=["locB"],
+            backend="minimap2",
+        ),
+        cluster_index=idx,
+        sample_path=genome,
+        loci=["locA", "locB"],
+        backend="minimap2",
+        scheme_type="mlst",
+        sample_contigs=shared_contigs,
+    )
+    assert list(exact1) == ["locA"]
+    assert stage2_loci == ["locB"]
+    assert load_calls == 1
+    assert "c1" in shared_contigs
+
+    # Second call (e.g. Stage 2) reuses shared_contigs without re-reading FASTA
+    exact2, remaining = resolve_stage1_exact_matches(
+        stage1_aln=AlignmentResult(
+            sample_id="s1",
+            matches=[frag_b],
+            fragments=[frag_b],
+            failed_loci=[],
+            backend="minimap2",
+        ),
+        cluster_index=idx,
+        sample_path=genome,
+        loci=["locB"],
+        backend="minimap2",
+        scheme_type="mlst",
+        sample_contigs=shared_contigs,
+    )
+    assert list(exact2) == ["locB"]
+    assert remaining == []
+    assert load_calls == 1
+
+    # End-to-end unfused Stage 1 + Stage 2a in run_clustered_alignment_phase_impl
+    # also reads sample_path only once across both resolve_stage1_exact_matches calls.
+    load_calls = 0
+    cluster_idx = _make_cluster_index(tmp_path, ["locA", "locB"])
+    full_idx = ClusteredSchemeIndex(
+        index_dir=cluster_idx.index_dir,
+        locus_hashes=idx.locus_hashes,
+        locus_lengths=idx.locus_lengths,
+        total_alleles=2,
+        representative_alleles=2,
+    )
+    frag_b_miss = AlleleMatch(
+        locus="locB",
+        allele_id="repB",
+        identity=95.0,
+        coverage=0.80,
+        strand="+",
+        alignment_length=80,
+        query_contig="c1",
+        query_contig_length=350,
+        query_start=210,
+        query_end=290,
+        allele_length=100,
+        allele_start=0,
+        allele_end=80,
+    )
+
+    class _S1Aligner:
+        fasta_emit_cigar = False
+
+        def align(self, *_a: Any, **_k: Any) -> AlignmentResult:
+            return AlignmentResult(
+                sample_id="s1",
+                matches=[frag_a, frag_b_miss],
+                fragments=[frag_a, frag_b_miss],
+                failed_loci=[],
+                backend="minimap2",
+                runtime_seconds=0.1,
+            )
+
+    class _S2Aligner:
+        fasta_emit_cigar = True
+
+        def align(self, *_a: Any, **_k: Any) -> AlignmentResult:
+            return AlignmentResult(
+                sample_id="s1",
+                matches=[frag_b],
+                fragments=[frag_b],
+                failed_loci=[],
+                backend="minimap2",
+                runtime_seconds=0.1,
+            )
+
+    ctx = SimpleNamespace(
+        cluster_index=full_idx,
+        cluster_stage1_aligner=_S1Aligner(),
+        cgmlst_mode="fast",
+        count_same_copy=False,
+        scheme_type="cgmlst",
+        threads=1,
+    )
+    exact_both, aln_both = ct.run_clustered_alignment_phase_impl(
+        ctx=ctx,
+        sample=SimpleNamespace(sample_id="s1", path=genome),
+        scheme=SimpleNamespace(loci=["locA", "locB"], allele_files={}),
+        aligner=_S2Aligner(),
+        backend="minimap2",
+        sample_source=genome,
+        write_merged_fasta_fn=lambda _p, _d: None,
+    )
+    assert set(exact_both) == {"locA", "locB"}
+    assert aln_both.matches == []
+    assert load_calls == 1

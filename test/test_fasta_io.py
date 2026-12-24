@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gzip
+from collections.abc import Iterator
+from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import pytest
 import gmlst.fasta_io as fasta_io
 from gmlst.core.refinement_helpers import _write_merged_fasta_impl
 from gmlst.fasta_io import (
+    is_valid_fasta,
     iter_fasta_records,
     iter_fasta_sequences,
     merge_fasta_files,
@@ -146,3 +149,63 @@ def test_write_merged_fasta_impl_handles_missing_newline_gz_and_atomicity(
 
     assert out.read_text(encoding="utf-8") == ">loc1_1\nATGC\n>loc2_1\nGGCC\n"
     assert list(out.parent.glob("*.tmp")) == []
+
+
+def test_is_valid_fasta_early_exits_and_handles_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Large multi-record file: must return True immediately after first valid record.
+    large = tmp_path / "large.fasta"
+    large.write_text(
+        "".join(f">rec_{i}\nACGTACGT\n" for i in range(500)),
+        encoding="utf-8",
+    )
+
+    real_open_text = fasta_io.open_text
+    lines_read = 0
+
+    @contextmanager
+    def _counting_open_text(path: Path) -> Iterator[Iterator[str]]:
+        def _iter_lines(handle: Iterator[str]) -> Iterator[str]:
+            nonlocal lines_read
+            for line in handle:
+                lines_read += 1
+                yield line
+
+        with real_open_text(path) as handle:
+            yield _iter_lines(handle)
+
+    monkeypatch.setattr(fasta_io, "open_text", _counting_open_text)
+    assert is_valid_fasta(large) is True
+    assert lines_read == 2
+
+    # Restore real open_text for edge-case checks.
+    monkeypatch.setattr(fasta_io, "open_text", real_open_text)
+
+    assert is_valid_fasta(tmp_path / "missing.fasta") is False
+    assert is_valid_fasta(tmp_path) is False
+
+    empty = tmp_path / "empty.fasta"
+    empty.write_text("", encoding="utf-8")
+    assert is_valid_fasta(empty) is False
+
+    blank = tmp_path / "blank.fasta"
+    blank.write_text("\n   \n\t\n", encoding="utf-8")
+    assert is_valid_fasta(blank) is False
+
+    header_only = tmp_path / "header_only.fasta"
+    header_only.write_text(">h1\n>h2\n", encoding="utf-8")
+    assert is_valid_fasta(header_only) is False
+
+    seq_only = tmp_path / "seq_only.fasta"
+    seq_only.write_text("ACGT\nTGCA\n", encoding="utf-8")
+    assert is_valid_fasta(seq_only) is False
+
+    seq_before_header = tmp_path / "seq_before_header.fasta"
+    seq_before_header.write_text("ACGT\n>h1\n", encoding="utf-8")
+    assert is_valid_fasta(seq_before_header) is True
+
+    gz = tmp_path / "valid.fasta.gz"
+    with gzip.open(gz, "wt", encoding="utf-8") as fh:
+        fh.write(">g1\nACGT\n>g2\nTTTT\n")
+    assert is_valid_fasta(gz) is True

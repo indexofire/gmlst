@@ -246,6 +246,7 @@ def resolve_stage1_exact_matches(
     cgmlst_refine_missing_cap: int = 0,
     extra_matches_out: list[AlleleMatch] | None = None,
     count_same_copy: bool = False,
+    sample_contigs: dict[str, str] | None = None,
 ) -> tuple[dict[str, AlleleMatch], list[str]]:
     """Resolve unambiguous exact allele matches from Stage 1 hits.
 
@@ -255,7 +256,9 @@ def resolve_stage1_exact_matches(
     When *extra_matches_out* is provided, identical-sequence sibling allele IDs
     (or distinct paralogous exact alleles when ``count_same_copy`` is False)
     are appended so downstream calling produces full multi-hit exact calls
-    without needing Stage 2.
+    without needing Stage 2. When *sample_contigs* is provided, populated
+    contigs are reused directly and an empty dict is populated lazily on first
+    need so subsequent calls avoid re-reading *sample_path*.
     """
     source_hits = stage1_aln.fragments if stage1_aln.fragments else stage1_aln.matches
     by_locus: dict[str, list[AlleleMatch]] = defaultdict(list)
@@ -263,7 +266,8 @@ def resolve_stage1_exact_matches(
         by_locus[frag.locus].append(frag)
     hit_loci = set(by_locus)
 
-    contigs: dict[str, str] | None = None
+    contigs: dict[str, str] = sample_contigs if sample_contigs is not None else {}
+    contigs_loaded = bool(contigs)
     exact_matches: dict[str, AlleleMatch] = {}
     is_blastn = backend == "blastn"
 
@@ -391,8 +395,9 @@ def resolve_stage1_exact_matches(
                 if frag_matched:
                     continue
 
-            if contigs is None:
-                contigs = dict(iter_fasta_records(sample_path))
+            if not contigs_loaded:
+                contigs.update(iter_fasta_records(sample_path))
+                contigs_loaded = True
             contig_seq = contigs.get(contig)
             if contig_seq is None:
                 continue

@@ -8,6 +8,7 @@ import logging
 import random
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1037,3 +1038,412 @@ def test_balanced_selective_rescue_picks_boundary_loci_only() -> None:
         "locPartial": "99",
     }
     assert merged.failed_loci == ["locMiss"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 W2-A tests: V3 global lookup, Stage-0 parity, dedup/parallel, flock
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("threshold", [0, 10**9])
+def test_cluster_hash_store_v3_global_lookup_and_v2_backward_compat(
+    tmp_path: Path,
+    threshold: int,
+) -> None:
+    import struct
+
+    from gmlst.core.cluster_hash_store import (
+        _BINARY_MAGIC_V3,
+        _GLOBAL_DIR_BYTES,
+        _GLOBAL_REC_SIZE,
+        _HEADER_V3_STRUCT,
+        MmapClusterHashStore,
+        MmapGlobalLocusTable,
+        open_exact_hashes_v3,
+        write_exact_hashes_v2,
+        write_exact_hashes_v3,
+    )
+    from gmlst.core.cluster_index import _read_exact_hashes_bin
+
+    # Craft digests that intentionally share the same 16-bit prefix (0xAB, 0xCD)
+    # and 64-bit d_hi (0xABCD00...) to exercise prefix-bounded binary search,
+    # reverse-locus d_lo tie resolution, multi-locus collisions, and misses.
+    d_b_first = b"\xab\xcd" + b"\x00" * 13 + b"\x00"
+    d_p0 = b"\xab\xcd" + b"\x00" * 13 + b"\x01"
+    d_shared = b"\xab\xcd" + b"\x00" * 13 + b"\x05"
+    d_p2 = b"\xab\xcd" + b"\x00" * 13 + b"\x09"
+    d_between = b"\xab\xcd" + b"\x00" * 13 + b"\x03"
+    d_before = b"\xab\xcc" + b"\xff" * 14
+    d_after = b"\xab\xcd" + b"\xff" * 14
+    d_other = b"\x12\x34" + b"\x56" * 14
+    d_empty_bucket = b"\xfe\xdc" + b"\x00" * 14
+
+    hashes = {
+        "locA": {
+            d_p0: ("42",),
+            d_shared: ("007",),
+        },
+        "locEmpty": {},
+        "locB": {
+            d_b_first: ("3",),
+            d_shared: ("9", "10"),
+            d_p2: ("new_1",),
+            d_other: ("77",),
+        },
+    }
+    lengths = {"locA": (100,), "locEmpty": (), "locB": (100, 120)}
+
+    v3_path = tmp_path / f"v3_{threshold}.bin"
+    write_exact_hashes_v3(v3_path, hashes, lengths, 7, 3)
+
+    store, out_lengths, out_total, out_reps = open_exact_hashes_v3(
+        v3_path,
+        mmap_threshold_bytes=threshold,
+    )
+    locus_a_view = store["locA"]
+    try:
+        assert isinstance(store, MmapClusterHashStore)
+        assert isinstance(locus_a_view, MmapGlobalLocusTable)
+        assert store.has_global_index is True
+        assert out_lengths == lengths
+        assert out_total == 7
+        assert out_reps == 3
+        assert store == hashes
+        assert locus_a_view[d_p0] == ("42",)
+        assert locus_a_view[d_shared] == ("007",)
+        assert d_p0 in locus_a_view
+        assert d_p2 not in locus_a_view
+        assert 123 not in locus_a_view
+        with pytest.raises(KeyError):
+            _ = locus_a_view[d_p2]
+        assert list(store["locEmpty"]) == []
+        assert len(store["locB"]) == 4
+        assert store.lookup_global_digest(d_b_first) == [("locB", ("3",))]
+        assert store.lookup_global_digest(d_p0) == [("locA", ("42",))]
+        assert store.lookup_global_digest(d_shared) == [
+            ("locA", ("007",)),
+            ("locB", ("9", "10")),
+        ]
+        assert store.lookup_global_digest(d_p2) == [("locB", ("new_1",))]
+        assert store.lookup_global_digest(d_other) == [("locB", ("77",))]
+        raw_ba: Any = bytearray(d_other)
+        assert store.lookup_global_digest(raw_ba) == [("locB", ("77",))]
+        assert store.lookup_global_digest(d_between) == []
+        assert store.lookup_global_digest(d_before) == []
+        assert store.lookup_global_digest(d_after) == []
+        assert store.lookup_global_digest(d_empty_bucket) == []
+        assert store.lookup_global_digest(b"too_short") == []
+    finally:
+        store.close()
+
+    with pytest.raises(ValueError, match="closed"):
+        store.lookup_global_digest(d_p0)
+    with pytest.raises(ValueError, match="closed"):
+        locus_a_view.get(d_p0)
+
+    # Empty V3 store works cleanly
+    empty_v3 = tmp_path / f"empty_v3_{threshold}.bin"
+    write_exact_hashes_v3(empty_v3, {"locEmpty": {}}, {"locEmpty": ()}, 0, 0)
+    empty_store, _, _, _ = open_exact_hashes_v3(
+        empty_v3,
+        mmap_threshold_bytes=threshold,
+    )
+    try:
+        assert empty_store.has_global_index is True
+        assert empty_store.lookup_global_digest(d_p0) == []
+    finally:
+        empty_store.close()
+
+    # Corrupt V3 prefix-directory endpoint is rejected on open
+    bad_v3 = tmp_path / f"bad_v3_{threshold}.bin"
+    hdr_size = len(_BINARY_MAGIC_V3) + _HEADER_V3_STRUCT.size
+    bad_dir = bytearray(_GLOBAL_DIR_BYTES)
+    struct.pack_into("<I", bad_dir, 0, 1)  # first_idx must be 0
+    bad_v3.write_bytes(
+        _BINARY_MAGIC_V3
+        + _HEADER_V3_STRUCT.pack(
+            0, 0, 0, hdr_size, hdr_size, hdr_size, hdr_size + _GLOBAL_DIR_BYTES, 0
+        )
+        + bytes(bad_dir)
+    )
+    with pytest.raises(ValueError, match="endpoints"):
+        open_exact_hashes_v3(bad_v3, mmap_threshold_bytes=threshold)
+
+    # V2 backward compatibility: loads cleanly without global index, matches V3
+    v2_path = tmp_path / f"v2_{threshold}.bin"
+    write_exact_hashes_v2(v2_path, hashes, lengths, 7, 3)
+    # Single-table V3 omits V2's duplicate per-locus entry section.
+    assert (
+        v3_path.stat().st_size
+        < v2_path.stat().st_size + _GLOBAL_DIR_BYTES + 6 * _GLOBAL_REC_SIZE
+    )
+    v2_idx = _read_exact_hashes_bin(v2_path, tmp_path)
+    v3_idx = _read_exact_hashes_bin(v3_path, tmp_path)
+    assert v2_idx.has_global_digest_index is False
+    assert v3_idx.has_global_digest_index is True
+    assert v2_idx == v3_idx
+    with pytest.raises(ValueError, match="not available"):
+        v2_idx.lookup_global_digest(d_p0)
+
+
+def test_cluster_stage0_global_lookup_parity_with_per_locus_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import xxhash
+
+    from gmlst.aligners.base import AlleleMatch
+    from gmlst.core import cluster_stage0
+    from gmlst.core.cluster_hash_store import (
+        write_exact_hashes_v2,
+        write_exact_hashes_v3,
+    )
+    from gmlst.core.cluster_index import _read_exact_hashes_bin
+    from gmlst.core.gene_predictor import PredictedGene
+
+    s1 = "ATG" + "GCT" * 30 + "TAA"
+    s_multi = "ATG" + "CGA" * 30 + "TAG"
+    s_shared = "ATG" + "TTA" * 30 + "TGA"
+    s_dup = "ATG" + "CCA" * 30 + "TAA"
+    s_excl = "ATG" + "GGA" * 30 + "TAA"
+    s_miss = "ATG" + "AAA" * 30 + "TAA"
+
+    hashes = {
+        "loc1": {xxhash.xxh3_128_digest(s1.encode()): ("7",)},
+        "locMulti": {xxhash.xxh3_128_digest(s_multi.encode()): ("1", "22")},
+        "locSharedA": {xxhash.xxh3_128_digest(s_shared.encode()): ("3",)},
+        "locSharedB": {xxhash.xxh3_128_digest(s_shared.encode()): ("8",)},
+        "locDup": {xxhash.xxh3_128_digest(s_dup.encode()): ("5",)},
+        "locExcluded": {xxhash.xxh3_128_digest(s_excl.encode()): ("9",)},
+    }
+    lengths = {loc: (len(s1),) for loc in hashes}
+
+    v2_path = tmp_path / "exact_v2.bin"
+    v3_path = tmp_path / "exact_v3.bin"
+    write_exact_hashes_v2(v2_path, hashes, lengths, 7, 6)
+    write_exact_hashes_v3(v3_path, hashes, lengths, 7, 6)
+    v2_idx = _read_exact_hashes_bin(v2_path, tmp_path)
+    v3_idx = _read_exact_hashes_bin(v3_path, tmp_path)
+
+    genes = [
+        PredictedGene("s", "g0", "", contig_id="c1", start=1, end=1, strand="+"),
+        PredictedGene(
+            "s", "g1", s1.lower(), contig_id="c1", start=10, end=105, strand="+"
+        ),
+        PredictedGene(
+            "s", "g2", s_multi, contig_id="c1", start=200, end=295, strand="-"
+        ),
+        PredictedGene(
+            "s", "g3", s_shared, contig_id="c1", start=400, end=495, strand="+"
+        ),
+        PredictedGene("s", "g4", s_dup, contig_id="c1", start=600, end=695, strand="+"),
+        PredictedGene("s", "g5", s_dup, contig_id="c2", start=10, end=105, strand="-"),
+        PredictedGene(
+            "s", "g6", s_excl, contig_id="c2", start=200, end=295, strand="+"
+        ),
+        PredictedGene(
+            "s", "g7", s_miss, contig_id="c2", start=400, end=495, strand="+"
+        ),
+    ]
+    ctx = SimpleNamespace(
+        core=SimpleNamespace(
+            _exact_hash_prefilter_flag=lambda: None,
+            _predict_cds_genes=lambda *_a, **_k: genes,
+        ),
+        count_same_copy=False,
+        cds_prediction_mode="single",
+        cds_training_file=None,
+        cds_closed_ends=False,
+    )
+    req_loci = ["loc1", "locMulti", "locSharedA", "locSharedB", "locDup"]
+
+    extra_v2: list[AlleleMatch] = []
+    exact_v2 = cluster_stage0.resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "sample.fna",
+        cluster_index=v2_idx,
+        loci=req_loci,
+        backend="minimap2",
+        extra_matches_out=extra_v2,
+    )
+
+    # Confirm V3 global lookup never invokes per-locus length_to_loci fallback
+    def _forbid_len_to_loci(_idx: object) -> dict[int, tuple[str, ...]]:
+        raise AssertionError("V3 global path must not call length_to_loci")
+
+    monkeypatch.setattr(cluster_stage0, "length_to_loci", _forbid_len_to_loci)
+    extra_v3: list[AlleleMatch] = []
+    exact_v3 = cluster_stage0.resolve_cds_exact_matches(
+        ctx=ctx,
+        sample_path=tmp_path / "sample.fna",
+        cluster_index=v3_idx,
+        loci=req_loci,
+        backend="minimap2",
+        extra_matches_out=extra_v3,
+    )
+
+    assert exact_v3 == exact_v2
+    assert extra_v3 == extra_v2
+    assert set(exact_v3) == {"loc1", "locMulti", "locSharedA", "locSharedB"}
+    assert [m.allele_id for m in extra_v3] == ["22"]
+
+
+def test_cluster_index_build_dedup_parallel_determinism(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from gmlst.core import cluster_index as ci_mod
+
+    clear_scheme_load_memos()
+    allele_files: dict[str, Path] = {}
+    for idx in range(6):
+        locus = f"loc{idx:02d}"
+        base = _seq(800 + idx, 300)
+        alt = _mutate(base, [5, 100, 250])
+        div = _mutate(base, list(range(0, 300, 6)))
+        # Include repeated identical sequences under distinct allele IDs
+        records = [
+            ("1", base),
+            ("2", base),
+            ("3", alt),
+            ("4", alt),
+            ("5", base),
+            ("6", div),
+            ("7", div),
+        ]
+        tfa = tmp_path / f"{locus}.tfa"
+        tfa.write_text(
+            "".join(f">{locus}_{aid}\n{seq}\n" for aid, seq in records),
+            encoding="utf-8",
+        )
+        allele_files[locus] = tfa
+
+    orig_cluster_group = ci_mod._cluster_equal_length_group
+    seen_group_sizes: list[int] = []
+
+    def _recording_cluster_group(
+        group: list[tuple[str, str]],
+        length: int,
+        max_mismatch_ratio: float,
+    ) -> list[tuple[str, str]]:
+        # Identical sequences must be deduplicated before greedy clustering
+        seqs = [seq for _, seq in group]
+        assert len(seqs) == len(set(seqs))
+        seen_group_sizes.append(len(group))
+        return orig_cluster_group(group, length, max_mismatch_ratio)
+
+    monkeypatch.setattr(ci_mod, "_cluster_equal_length_group", _recording_cluster_group)
+
+    log = logging.getLogger(__name__)
+    dir_seq = tmp_path / "idx_seq"
+    dir_par = tmp_path / "idx_par"
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    idx_seq = load_or_build_cluster_index_impl(
+        allele_files=allele_files,
+        index_dir=dir_seq,
+        force_reindex=True,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    idx_par = load_or_build_cluster_index_impl(
+        allele_files=allele_files,
+        index_dir=dir_par,
+        force_reindex=True,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+
+    # 7 raw alleles per locus -> 3 unique sequences passed into clustering
+    assert seen_group_sizes == [3] * 12
+    assert idx_seq.total_alleles == 42
+    assert idx_par.total_alleles == 42
+    assert idx_seq.representative_alleles == idx_par.representative_alleles == 12
+    assert (dir_seq / "alleles.fasta").read_bytes() == (
+        dir_par / "alleles.fasta"
+    ).read_bytes()
+    assert (dir_seq / "exact_hashes.bin").read_bytes() == (
+        dir_par / "exact_hashes.bin"
+    ).read_bytes()
+    offsets_seq = json.loads((dir_seq / "reps_offsets.json").read_text())["offsets"]
+    offsets_par = json.loads((dir_par / "reps_offsets.json").read_text())["offsets"]
+    assert offsets_seq == offsets_par
+    assert idx_par.has_global_digest_index is True
+
+
+def test_cluster_index_build_flock_serializes_and_degrades_gracefully(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gmlst.core import cluster_index as ci_mod
+
+    clear_scheme_load_memos()
+    tfa = tmp_path / "loc.tfa"
+    tfa.write_text(">loc_1\n" + _seq(901, 240) + "\n", encoding="utf-8")
+    idx_dir = tmp_path / "clustered_locked"
+    log = logging.getLogger(__name__)
+
+    orig_build = ci_mod._build_and_persist_cluster_index
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+    builds = 0
+    barrier = threading.Barrier(4)
+
+    def _slow_build(**kwargs: Any) -> ci_mod.ClusteredSchemeIndex:
+        nonlocal active, max_active, builds
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+            builds += 1
+        try:
+            time.sleep(0.05)
+            return orig_build(**kwargs)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(ci_mod, "_build_and_persist_cluster_index", _slow_build)
+
+    def _worker() -> ci_mod.ClusteredSchemeIndex:
+        barrier.wait()
+        return load_or_build_cluster_index_impl(
+            allele_files={"loc": tfa},
+            index_dir=idx_dir,
+            force_reindex=False,
+            allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+            logger=log,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [fut.result() for fut in [pool.submit(_worker) for _ in range(4)]]
+
+    assert max_active == 1
+    assert builds == 1
+    assert all(res.total_alleles == 1 for res in results)
+    assert (tmp_path / f".{idx_dir.name}.lock").is_file()
+    assert not (idx_dir / f".{idx_dir.name}.lock").exists()
+
+    # Graceful no-op when fcntl is unavailable
+    monkeypatch.setattr(ci_mod, "_fcntl", None)
+    clear_scheme_load_memos()
+    idx_no_fcntl = tmp_path / "clustered_no_fcntl"
+    built = load_or_build_cluster_index_impl(
+        allele_files={"loc": tfa},
+        index_dir=idx_no_fcntl,
+        force_reindex=False,
+        allele_files_fingerprint_fn=allele_files_fingerprint_impl,
+        logger=log,
+    )
+    assert built.total_alleles == 1
+    assert not (tmp_path / f".{idx_no_fcntl.name}.lock").exists()

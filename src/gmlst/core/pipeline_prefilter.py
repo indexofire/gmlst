@@ -11,13 +11,120 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import fcntl
-from collections.abc import Iterator
+import inspect
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
 from gmlst.core.types import TypingContext
+from gmlst.kmer_prefilter import build_kmer_index
 from gmlst.readers.sample import SampleInput
+from gmlst.scheme_load_cache import _MEMO_LOCK, memo_store, register_memo
+
+_KmerIndex = dict[int, list[tuple[str, str]]]
+_PREBUILT_KMER_INDEX_MEMO: OrderedDict[
+    tuple[int, int, int],
+    tuple[object, _KmerIndex],
+] = OrderedDict()
+register_memo("prebuilt_kmer_index", _PREBUILT_KMER_INDEX_MEMO)
+_PREBUILT_KMER_BUILD_LOCK = threading.RLock()
+
+
+def _callable_accepts_kwargs(fn: Any, names: tuple[str, ...]) -> bool:
+    """Return True if *fn* accepts every keyword argument in *names*."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(
+        name in params
+        and params[name].kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        for name in names
+    )
+
+
+def _attach_ctx_kmer_index(
+    ctx: TypingContext,
+    key: tuple[int, int],
+    index: _KmerIndex,
+) -> None:
+    existing = getattr(ctx, "_prebuilt_kmer_indexes", None)
+    if isinstance(existing, dict):
+        existing[key] = index
+        return
+    with contextlib.suppress(AttributeError, TypeError):
+        # Frozen dataclass TypingContext supports object.__setattr__; ignore
+        # slot-only test stubs that disallow ad-hoc attributes.
+        object.__setattr__(ctx, "_prebuilt_kmer_indexes", {key: index})
+
+
+def _get_or_build_prebuilt_kmer_index(
+    ctx: TypingContext,
+    *,
+    alleles_source: Mapping[tuple[str, str], str] | None,
+    nested_cache: Mapping[str, Mapping[str, str]] | None,
+    k: int,
+    stride: int,
+) -> _KmerIndex | None:
+    """Lazily build and cache a reusable full-scheme k-mer index.
+
+    Caches on ``ctx._prebuilt_kmer_indexes`` (keyed by ``(k, stride)``) and
+    in a bounded process memo keyed by the shared immutable allele mapping's
+    object identity so evolved per-sample :class:`TypingContext` copies
+    reuse the exact same prebuilt index across an entire batch.
+    """
+    cache_owner: object | None = (
+        alleles_source if alleles_source is not None else nested_cache
+    )
+    if cache_owner is None:
+        return None
+
+    ctx_key = (k, stride)
+    ctx_cache = getattr(ctx, "_prebuilt_kmer_indexes", None)
+    if isinstance(ctx_cache, dict) and ctx_key in ctx_cache:
+        return ctx_cache[ctx_key]
+
+    memo_key = (id(cache_owner), k, stride)
+    with _MEMO_LOCK:
+        cached = _PREBUILT_KMER_INDEX_MEMO.get(memo_key)
+        if cached is not None and cached[0] is cache_owner:
+            _PREBUILT_KMER_INDEX_MEMO.move_to_end(memo_key)
+            _attach_ctx_kmer_index(ctx, ctx_key, cached[1])
+            return cached[1]
+
+    with _PREBUILT_KMER_BUILD_LOCK:
+        with _MEMO_LOCK:
+            cached = _PREBUILT_KMER_INDEX_MEMO.get(memo_key)
+            if cached is not None and cached[0] is cache_owner:
+                _PREBUILT_KMER_INDEX_MEMO.move_to_end(memo_key)
+                _attach_ctx_kmer_index(ctx, ctx_key, cached[1])
+                return cached[1]
+
+        flat_alleles: Mapping[tuple[str, str], str]
+        if alleles_source is not None:
+            flat_alleles = alleles_source
+        else:
+            assert nested_cache is not None
+            flat_alleles = {
+                (locus, allele_id): sequence
+                for locus, alleles in nested_cache.items()
+                for allele_id, sequence in alleles.items()
+            }
+        index = build_kmer_index(flat_alleles, k=k, stride=stride)
+        with _MEMO_LOCK:
+            memo_store(_PREBUILT_KMER_INDEX_MEMO, memo_key, (cache_owner, index))
+            _PREBUILT_KMER_INDEX_MEMO.move_to_end(memo_key)
+        _attach_ctx_kmer_index(ctx, ctx_key, index)
+        return index
 
 
 @contextlib.contextmanager
@@ -145,18 +252,39 @@ def _select_minimap2_candidate_fastas(
         else core_mod._minimap2_hash_locus_top_n()
     )
     if candidate_top_n > 0 and ctx.allele_sequence_cache is not None and candidate_loci:
-        candidate_alleles = {
-            (locus, allele_id): sequence
-            for locus in candidate_loci
-            for allele_id, sequence in ctx.allele_sequence_cache.get(locus, {}).items()
-        }
-        ranked_candidates = core_mod.prefilter_assembly_candidates(
-            allele_sequences=candidate_alleles,
-            assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
-            k=ctx.prefilter_k,
-            top_n=candidate_top_n,
-            stride=ctx.effective_prefilter_stride,
-        )
+        prefilter_fn = core_mod.prefilter_assembly_candidates
+        if _callable_accepts_kwargs(prefilter_fn, ("prebuilt_index", "allowed_loci")):
+            prebuilt_index = _get_or_build_prebuilt_kmer_index(
+                ctx,
+                alleles_source=None,
+                nested_cache=ctx.allele_sequence_cache,
+                k=ctx.prefilter_k,
+                stride=ctx.effective_prefilter_stride,
+            )
+            ranked_candidates = prefilter_fn(
+                allele_sequences={},
+                assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
+                k=ctx.prefilter_k,
+                top_n=candidate_top_n,
+                stride=ctx.effective_prefilter_stride,
+                prebuilt_index=prebuilt_index,
+                allowed_loci=candidate_loci,
+            )
+        else:
+            candidate_alleles = {
+                (locus, allele_id): sequence
+                for locus in candidate_loci
+                for allele_id, sequence in ctx.allele_sequence_cache.get(
+                    locus, {}
+                ).items()
+            }
+            ranked_candidates = prefilter_fn(
+                allele_sequences=candidate_alleles,
+                assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
+                k=ctx.prefilter_k,
+                top_n=candidate_top_n,
+                stride=ctx.effective_prefilter_stride,
+            )
         candidate_fastas = core_mod._write_candidate_fastas(
             ctx.allele_sequence_cache,
             ranked_candidates,
@@ -302,13 +430,35 @@ def _run_prefilter_phase(
                 )
             )
         else:
-            candidates = core_mod.prefilter_assembly_candidates(
-                allele_sequences=ctx.prefilter_alleles or {},
-                assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
-                k=ctx.prefilter_k,
-                top_n=ctx.effective_prefilter_top_n,
-                stride=ctx.effective_prefilter_stride,
-            )
+            prefilter_fn = core_mod.prefilter_assembly_candidates
+            prefilter_alleles = ctx.prefilter_alleles or {}
+            if _callable_accepts_kwargs(prefilter_fn, ("prebuilt_index",)) and (
+                ctx.prefilter_alleles is not None
+                or ctx.allele_sequence_cache is not None
+            ):
+                prebuilt_index = _get_or_build_prebuilt_kmer_index(
+                    ctx,
+                    alleles_source=ctx.prefilter_alleles,
+                    nested_cache=ctx.allele_sequence_cache,
+                    k=ctx.prefilter_k,
+                    stride=ctx.effective_prefilter_stride,
+                )
+                candidates = prefilter_fn(
+                    allele_sequences=prefilter_alleles,
+                    assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
+                    k=ctx.prefilter_k,
+                    top_n=ctx.effective_prefilter_top_n,
+                    stride=ctx.effective_prefilter_stride,
+                    prebuilt_index=prebuilt_index,
+                )
+            else:
+                candidates = prefilter_fn(
+                    allele_sequences=prefilter_alleles,
+                    assembly_sequences=core_mod._iter_fasta_sequences(sample.path),
+                    k=ctx.prefilter_k,
+                    top_n=ctx.effective_prefilter_top_n,
+                    stride=ctx.effective_prefilter_stride,
+                )
         prefilter_elapsed = core_mod.time.perf_counter() - prefilter_start
         core_mod.logger.info(
             "Prefilter completed in %.3fs for %s (%d loci candidates)",

@@ -297,7 +297,7 @@ class EnterobaseProvider:
         # stale .gz leftovers next to already-extracted .tfa files)
         self._extract_loci(dest_dir, loci, validate=False)
 
-        self._download_profiles(
+        profile_rows = self._download_profiles(
             dir_name,
             loci,
             dest_dir,
@@ -327,6 +327,7 @@ class EnterobaseProvider:
             profiles_remote=profiles_headers,
             locus_remote={},
             downloaded_at=utc_now_iso(),
+            profile_rows=profile_rows,
         )
         atomic_write_text(dest_dir / ".meta.json", json.dumps(meta, indent=2))
         logger.info("[enterobase] Done → %s", dest_dir)
@@ -604,6 +605,7 @@ class EnterobaseProvider:
             )
             self._extract_loci(dest_dir, changed_loci, validate=True, overwrite=True)
 
+        profile_rows: int | None = None
         if profile_changed:
             profile_kwargs: dict[str, Any] = {
                 "download_tool": download_tool,
@@ -612,13 +614,23 @@ class EnterobaseProvider:
             }
             if auth_headers:
                 profile_kwargs["headers"] = auth_headers
-            self._download_profiles(
+            profile_rows = self._download_profiles(
                 dir_name,
                 loci,
                 dest_dir,
                 scheme_name,
                 **profile_kwargs,
             )
+        else:
+            raw_profile_meta = local_meta.get("profile_meta")
+            if isinstance(raw_profile_meta, dict):
+                existing_records = raw_profile_meta.get("records")
+                if (
+                    isinstance(existing_records, int)
+                    and not isinstance(existing_records, bool)
+                    and existing_records > 0
+                ):
+                    profile_rows = existing_records
 
         removed_loci = sorted(local_loci - set(loci))
         for stale_locus in removed_loci:
@@ -639,6 +651,7 @@ class EnterobaseProvider:
             locus_remote=new_locus_meta,
             downloaded_at=str(local_meta.get("downloaded_at") or now),
             updated_at=now,
+            profile_rows=profile_rows,
         )
         atomic_write_text(meta_file, json.dumps(meta, indent=2))
 
@@ -677,18 +690,19 @@ class EnterobaseProvider:
         max_connections: int | None = None,
         overwrite: bool = False,
         headers: dict[str, str] | None = None,
-    ) -> None:
+    ) -> int | None:
         """Download and convert ST profiles to MLST format.
 
         Streams the archive line by line: cgMLST ``profiles.list.gz``
         archives reach ~1.5 GB compressed (~14 GB raw) and must never be
         held in memory at once. The ``.gz`` is kept when anything fails so
-        a retry resumes the download instead of restarting it.
+        a retry resumes the download instead of restarting it. Returns the
+        converted row count, or ``None`` when an existing file was reused.
         """
         dest_file = dest_dir / f"{scheme_name}.txt"
         if dest_file.exists() and not overwrite:
             logger.debug("Profiles already exist")
-            return
+            return None
 
         gz_path = dest_dir / "profiles.list.gz"
         url = f"{_BASE_URL}/{dir_name}/profiles.list.gz"
@@ -711,6 +725,7 @@ class EnterobaseProvider:
             ) from exc
         gz_path.unlink(missing_ok=True)
         logger.info("[enterobase] Profiles converted: %d STs", rows)
+        return rows
 
 
 def _convert_profiles_archive(gz_path: Path, dest_file: Path, loci: list[str]) -> int:
@@ -882,7 +897,13 @@ def _build_scheme_meta(
     locus_remote: dict[str, dict[str, str]],
     downloaded_at: str,
     updated_at: str | None = None,
+    profile_rows: int | None = None,
 ) -> dict[str, Any]:
+    resolved_profile_rows = (
+        profile_rows
+        if profile_rows is not None
+        else count_profile_rows(dest_dir / f"{scheme_name}.txt")
+    )
     meta: dict[str, Any] = {
         "scheme": scheme_name,
         "provider": provider_name,
@@ -895,7 +916,7 @@ def _build_scheme_meta(
             for locus in loci
         },
         "profile_meta": {
-            "records": count_profile_rows(dest_dir / f"{scheme_name}.txt"),
+            "records": resolved_profile_rows,
         },
         "profiles_remote": profiles_remote,
         "locus_remote": locus_remote,
