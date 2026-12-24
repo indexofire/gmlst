@@ -4,30 +4,20 @@ from __future__ import annotations
 
 import logging
 import threading
-from enum import StrEnum
 from typing import Any
 
 import numpy as np
+
+from gmlst.visual._numba_runtime import KernelState as _KernelState
+from gmlst.visual._numba_runtime import import_numba
+
+_import_numba = import_numba
 
 _NUMBA_MIN_CELLS = 50_000
 _NUMBA_BLOCK = 8
 _ARB_NUMBA_MIN_NODES = 64
 
 _logger = logging.getLogger(__name__)
-
-
-def _import_numba() -> Any:
-    try:
-        import numba  # noqa: PLC0415 - optional JIT backend loaded lazily
-    except Exception:  # pragma: no cover - only when numba is unavailable
-        return None
-    return numba
-
-
-class _KernelState(StrEnum):
-    UNINITIALIZED = "uninitialized"
-    READY = "ready"
-    COMPILE_FAILED = "compile_failed"
 
 
 _KERNEL_LOCK = threading.Lock()

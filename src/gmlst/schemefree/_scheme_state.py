@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +60,8 @@ class LoadedSchemeState:
     hash_to_allele: dict[str, str]
     max_locus_num: int
     profiles: dict[str, dict[str, Any]]
+    training_info_bytes: bytes | None = None
+    scheme_config: dict[str, Any] | None = None
 
 
 def build_scheme_hash_index(
@@ -93,30 +97,63 @@ def load_scheme_state(
         highest = max((trailing_int(allele_id) for allele_id in alleles), default=0)
         if highest:
             hash_strategy.reserve_allele_numbers(locus_id, highest)
+
+    raw_cfg = scheme.get("config")
+    scheme_cfg: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    raw_gp_cfg = scheme_cfg.get("gene_prediction")
+    gp_cfg: dict[str, Any] = dict(raw_gp_cfg) if isinstance(raw_gp_cfg, dict) else {}
+    training_info_bytes: bytes | None = None
+    b64_raw = gp_cfg.get("training_info_b64")
+    if isinstance(b64_raw, str) and b64_raw.strip():
+        try:
+            training_info_bytes = base64.b64decode(b64_raw.strip(), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(
+                f"Invalid base64 gene_prediction.training_info_b64 in {input_path}"
+            ) from exc
+
     return LoadedSchemeState(
         locus_alleles=locus_alleles,
         locus_representatives=dict(representatives),
         hash_to_allele=build_scheme_hash_index(locus_alleles),
         max_locus_num=max_locus_number(locus_alleles),
         profiles=scheme.get("profiles", {}),
+        training_info_bytes=training_info_bytes,
+        scheme_config=scheme_cfg,
     )
 
 
-def config_to_scheme_dict(config: SchemaFreeConfig) -> dict[str, Any]:
+def config_to_scheme_dict(
+    config: SchemaFreeConfig,
+    *,
+    training_info_bytes: bytes | None = None,
+) -> dict[str, Any]:
     """Serialize typing configuration subset stored in scheme JSON files."""
+    gene_prediction: dict[str, Any] = {
+        "tool": config.gene_prediction.tool,
+        "mode": config.gene_prediction.mode,
+        "min_gene_len": config.gene_prediction.min_gene_len,
+        "max_gene_len": config.gene_prediction.max_gene_len,
+        "closed_ends": config.gene_prediction.closed_ends,
+        "timeout_sec": config.gene_prediction.timeout_sec,
+    }
+    if training_info_bytes:
+        gene_prediction["training_info_b64"] = base64.b64encode(
+            training_info_bytes
+        ).decode("ascii")
     return {
         "hash_strategy": config.hash.strategy,
         "clustering": {
             "min_seq_id": config.clustering.min_seq_id,
             "coverage": config.clustering.coverage,
+            "min_presence": config.clustering.min_presence,
+            "method": config.clustering.method,
+            "cov_mode": config.clustering.cov_mode,
+            "cluster_mode": config.clustering.cluster_mode,
+            "freeze_loci": config.clustering.freeze_loci,
             "timeout_sec": config.clustering.timeout_sec,
         },
-        "gene_prediction": {
-            "mode": config.gene_prediction.mode,
-            "min_gene_len": config.gene_prediction.min_gene_len,
-            "max_gene_len": config.gene_prediction.max_gene_len,
-            "timeout_sec": config.gene_prediction.timeout_sec,
-        },
+        "gene_prediction": gene_prediction,
     }
 
 
@@ -142,6 +179,8 @@ def build_run_stats(
     multicopy_conflicting_calls: int,
     seconds_clustering: float,
     seconds_total: float,
+    frozen_loci: bool = False,
+    unanchored_genes_dropped: int = 0,
 ) -> dict[str, Any]:
     """Assemble the per-run statistics dictionary stored in ``last_run_stats``."""
     n_ok = len(batch.successful_sample_ids)
@@ -159,6 +198,8 @@ def build_run_stats(
         "multicopy_conflicting_calls": multicopy_conflicting_calls,
         "scheme_loci_anchored": len(final_loci & scheme_locus_ids),
         "novel_loci": len(final_loci - scheme_locus_ids),
+        "frozen_loci": frozen_loci,
+        "unanchored_genes_dropped": unanchored_genes_dropped,
         "seconds_assembly": round(batch.assembly_seconds, 6),
         "seconds_prediction": round(batch.prediction_seconds, 6),
         "seconds_clustering": round(seconds_clustering, 6),

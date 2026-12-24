@@ -175,8 +175,12 @@ def _run_schemefree_typing(
     min_presence: float = 0.95,
     prediction_mode: str = "auto",
     cluster_mode: str = "fast",
+    freeze_loci: bool = False,
     quiet: bool = False,
 ) -> int:
+    if freeze_loci and load_scheme_path is None:
+        err_console.print("[red]Error:[/red] --freeze-loci requires --load-scheme.")
+        sys.exit(1)
     if max_workers is not None and max_workers < 1:
         err_console.print("[red]Error:[/red] --jobs/--max-workers must be >= 1.")
         sys.exit(1)
@@ -199,6 +203,7 @@ def _run_schemefree_typing(
     config.clustering.coverage = min_cov
     config.clustering.min_presence = min_presence
     config.clustering.method = cluster_mode
+    config.clustering.freeze_loci = freeze_loci
     config.gene_prediction.mode = prediction_mode
 
     if max_workers is None and threads is not None:
@@ -470,6 +475,20 @@ def _run_schemefree_typing(
     hidden=True,
 )
 @click.option(
+    "--freeze-loci",
+    "freeze_loci",
+    is_flag=True,
+    help=(
+        "Do not create new loci for unanchored clusters when --load-scheme is active."
+    ),
+)
+@click.option(
+    "--schemefree-freeze-loci",
+    "freeze_loci",
+    is_flag=True,
+    hidden=True,
+)
+@click.option(
     "--stats",
     "show_stats",
     is_flag=True,
@@ -559,6 +578,7 @@ def cmd_typing_tgmlst(
     hash_strategy: str,
     save_scheme: Path | None,
     load_scheme: Path | None,
+    freeze_loci: bool,
     show_stats: bool,
     max_workers: int | None,
     threads: int,
@@ -592,6 +612,7 @@ def cmd_typing_tgmlst(
             min_presence=min_presence,
             prediction_mode=prediction_mode.lower(),
             cluster_mode=cluster_mode.lower(),
+            freeze_loci=freeze_loci,
             quiet=quiet,
         )
     if exit_code != 0:

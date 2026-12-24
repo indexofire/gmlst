@@ -496,6 +496,7 @@ def prepare_parallel_typing_context(
     call_policy: str = "default",
     chew_cds_gate: bool = True,
     write_cds_coordinates: bool = True,
+    preload_profiles: bool = True,
 ) -> tuple[TypingContext, list[SampleInput]]:
     """Build and pre-warm a shared :class:`TypingContext` for parallel workers."""
     import gmlst.core as core
@@ -526,9 +527,10 @@ def prepare_parallel_typing_context(
         chew_cds_gate=chew_cds_gate,
         write_cds_coordinates=write_cds_coordinates,
     )
-    load_profiles = getattr(base_ctx.scheme, "_load_profiles", None)
-    if callable(load_profiles):
-        load_profiles()
+    if preload_profiles:
+        load_profiles = getattr(base_ctx.scheme, "_load_profiles", None)
+        if callable(load_profiles):
+            load_profiles()
     return base_ctx.evolve(force_reindex=False), samples
 
 

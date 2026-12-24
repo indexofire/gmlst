@@ -63,6 +63,7 @@ class ClusteringConfig:
     cluster_mode: int = 0
     method: str = "fast"
     min_presence: float = 0.0
+    freeze_loci: bool = False
     threads: str = "auto"
     timeout_sec: float = 300.0
 
@@ -170,6 +171,7 @@ class SchemaFreeConfig:
                 "cluster_mode": self.clustering.cluster_mode,
                 "method": self.clustering.method,
                 "min_presence": self.clustering.min_presence,
+                "freeze_loci": self.clustering.freeze_loci,
                 "threads": self.clustering.threads,
                 "timeout_sec": self.clustering.timeout_sec,
             },

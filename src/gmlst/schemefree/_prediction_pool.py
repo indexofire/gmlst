@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -279,6 +279,7 @@ def _collect_outcomes(
     assembly_count = 0
     assembly_seconds = 0.0
     prediction_seconds = 0.0
+    seq_pool: dict[str, str] = {}
 
     for outcome in ordered_outcomes:
         if isinstance(outcome, SampleProcessingError):
@@ -297,7 +298,15 @@ def _collect_outcomes(
             assembly_count += 1
         assembly_seconds += assembly_dur
         prediction_seconds += prediction_dur
-        all_genes.extend(predicted)
+        for gene in predicted:
+            canonical = seq_pool.get(gene.sequence)
+            if canonical is None:
+                seq_pool[gene.sequence] = gene.sequence
+                all_genes.append(gene)
+            elif canonical is gene.sequence:
+                all_genes.append(gene)
+            else:
+                all_genes.append(replace(gene, sequence=canonical))
 
     return PredictionBatchResult(
         all_genes=all_genes,

@@ -7,16 +7,19 @@ import csv
 import heapq
 import json
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from gmlst.visual._api_helpers import (
+    DEFAULT_HC_THRESHOLDS,
     EXPORT_SCHEMA_VERSION,
     _build_table_rows,
     _choose_root_id,
     _cluster_nodes,
     _suggest_color_fields,
+    compute_hierarchical_clusters,
 )
 from gmlst.visual.mst import (
     VALID_MST_METHODS,
@@ -60,46 +63,92 @@ class _MaxHeapPair:
         return self.right > other.right
 
 
-DEFAULT_VISUAL_OPTIONS: dict[str, Any] = {
-    "analysis_view": "graph",
-    "layout_mode": "grapetree",
-    "edge_length_mode": "log",
-    "edge_length_scale": 1.0,
-    "long_branch_mode": "normal",
-    "long_branch_threshold": 0.0,
-    "max_weight": "",
-    "collapse_threshold": 0,
-    "collapsed_nodes": {},
-    "color_by": "",
-    "color_scheme": "default",
-    "shape_by": "",
-    "node_label_field": "",
-    "label_mode": "auto",
-    "show_node_labels": True,
-    "show_node_counts": True,
-    "scale_node_size": True,
-    "node_scale": 1.0,
-    "show_edge_labels": False,
-    "show_directed_arrows": False,
-    "show_svg_legend": True,
-    "show_scale_bar": True,
-    "svg_legend_pos": None,
-    "manual_root_id": None,
-    "cluster_filter": "",
-    "custom_node_colors": {},
-    "node_position_overrides": {},
-    "hidden_node_ids": {},
-    "hidden_legend_values": {},
-    "theme": "light",
-    "width": 1400,
-    "height": 900,
-}
-
 _VALID_LAYOUT_MODES = ("grapetree", "radial", "tree")
 _VALID_EDGE_LENGTH_MODES = ("linear", "log", "sqrt")
 _VALID_LONG_BRANCH_MODES = ("normal", "shorten", "hide")
 _VALID_LABEL_MODES = ("auto", "all", "off")
 _VALID_THEMES = ("light", "dark", "auto")
+
+
+@dataclass(slots=True)
+class VisualOptions:
+    """Typed single source of truth for visual layout and styling options."""
+
+    analysis_view: str = "graph"
+    layout_mode: str = "grapetree"
+    edge_length_mode: str = "log"
+    edge_length_scale: float = 1.0
+    long_branch_mode: str = "normal"
+    long_branch_threshold: float = 0.0
+    max_weight: str = ""
+    collapse_threshold: int = 0
+    collapsed_nodes: dict[str, Any] = field(default_factory=dict)
+    color_by: str = ""
+    color_scheme: str = "default"
+    shape_by: str = ""
+    node_label_field: str = ""
+    label_mode: str = "auto"
+    show_node_labels: bool = True
+    show_node_counts: bool = True
+    scale_node_size: bool = True
+    node_scale: float = 1.0
+    show_edge_labels: bool = False
+    show_directed_arrows: bool = False
+    show_svg_legend: bool = True
+    show_scale_bar: bool = True
+    svg_legend_pos: dict[str, Any] | None = None
+    manual_root_id: int | None = None
+    cluster_filter: str = ""
+    custom_node_colors: dict[str, str] = field(default_factory=dict)
+    node_position_overrides: dict[str, Any] = field(default_factory=dict)
+    hidden_node_ids: dict[str, bool] = field(default_factory=dict)
+    hidden_legend_values: dict[str, bool] = field(default_factory=dict)
+    theme: str = "light"
+    width: int = 1400
+    height: int = 900
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return an isolated dictionary snapshot of all visual options."""
+        return asdict(self)
+
+
+DEFAULT_VISUAL_OPTIONS: dict[str, Any] = VisualOptions().to_dict()
+
+_ENUM_OPTION_CHOICES: dict[str, tuple[str, ...]] = {
+    "layout_mode": _VALID_LAYOUT_MODES,
+    "edge_length_mode": _VALID_EDGE_LENGTH_MODES,
+    "long_branch_mode": _VALID_LONG_BRANCH_MODES,
+    "label_mode": _VALID_LABEL_MODES,
+    "theme": _VALID_THEMES,
+}
+
+
+def validate_visual_option(key: str, value: Any) -> Any:
+    """Validate and clone a single visual option key/value pair."""
+    if key not in DEFAULT_VISUAL_OPTIONS:
+        raise ValueError(
+            f"Unknown visual option {key!r}. Valid options: "
+            f"{', '.join(sorted(DEFAULT_VISUAL_OPTIONS))}"
+        )
+    if key in _ENUM_OPTION_CHOICES:
+        choices = _ENUM_OPTION_CHOICES[key]
+        if value not in choices:
+            if key == "layout_mode":
+                raise ValueError(f"layout_mode must be one of {choices}, got {value!r}")
+            raise ValueError(f"{key} must be one of {choices}")
+        return value
+    if key == "color_scheme":
+        if value not in COLOR_SCHEMES:
+            raise ValueError(
+                f"color_scheme must be one of {tuple(COLOR_SCHEMES.keys())}"
+            )
+        return value
+    if key in ("width", "height"):
+        ival = int(value)
+        if ival < 320 or ival > 6000:
+            raise ValueError(f"{key} must be between 320 and 6000")
+        return ival
+    return copy.deepcopy(value)
 
 
 def _extract_locus_names(tsv_text: str, metadata_fields: list[str]) -> list[str]:
@@ -145,9 +194,7 @@ class VisualSession:
     multicopy_as_missing: bool = False
     aggregate_profiles: bool = True
     force_large: bool = False
-    options: dict[str, Any] = field(
-        default_factory=lambda: copy.deepcopy(DEFAULT_VISUAL_OPTIONS)
-    )
+    options: dict[str, Any] = field(default_factory=lambda: VisualOptions().to_dict())
     nodes: list[dict[str, Any]] = field(default_factory=list)
     edges: list[dict[str, Any]] = field(default_factory=list)
     table_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -300,40 +347,55 @@ class VisualSession:
             raise ValueError("options must be a JSON object")
 
         for key, value in patch.items():
-            if key not in DEFAULT_VISUAL_OPTIONS:
-                raise ValueError(
-                    f"Unknown visual option {key!r}. Valid options: "
-                    f"{', '.join(sorted(DEFAULT_VISUAL_OPTIONS))}"
-                )
-            if key == "layout_mode" and value not in _VALID_LAYOUT_MODES:
-                raise ValueError(
-                    f"layout_mode must be one of {_VALID_LAYOUT_MODES}, got {value!r}"
-                )
-            if key == "edge_length_mode" and value not in _VALID_EDGE_LENGTH_MODES:
-                raise ValueError(
-                    f"edge_length_mode must be one of {_VALID_EDGE_LENGTH_MODES}"
-                )
-            if key == "long_branch_mode" and value not in _VALID_LONG_BRANCH_MODES:
-                raise ValueError(
-                    f"long_branch_mode must be one of {_VALID_LONG_BRANCH_MODES}"
-                )
-            if key == "label_mode" and value not in _VALID_LABEL_MODES:
-                raise ValueError(f"label_mode must be one of {_VALID_LABEL_MODES}")
-            if key == "theme" and value not in _VALID_THEMES:
-                raise ValueError(f"theme must be one of {_VALID_THEMES}")
-            if key == "color_scheme" and value not in COLOR_SCHEMES:
-                raise ValueError(
-                    f"color_scheme must be one of {tuple(COLOR_SCHEMES.keys())}"
-                )
-            if key in ("width", "height"):
-                ival = int(value)
-                if ival < 320 or ival > 6000:
-                    raise ValueError(f"{key} must be between 320 and 6000")
-                self.options[key] = ival
-                continue
-            self.options[key] = copy.deepcopy(value)
+            self.options[key] = validate_visual_option(key, value)
 
         return copy.deepcopy(self.options)
+
+    def inspect_hiercc(
+        self,
+        *,
+        thresholds: Sequence[int] | None = None,
+        query: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Compute multi-threshold HierCC-style clusters over the active MST."""
+        self.ensure_mst()
+        hc = compute_hierarchical_clusters(
+            self.nodes,
+            self.edges,
+            thresholds=thresholds if thresholds is not None else DEFAULT_HC_THRESHOLDS,
+        )
+        rows = hc["rows"]
+        q = query.strip().lower()
+        if q:
+            rows = [
+                row
+                for row in rows
+                if q
+                in " ".join(
+                    [
+                        str(row["node_id"]),
+                        str(row["sample_id"]),
+                        str(row["label"]),
+                        *(str(m) for m in row.get("members", [])[:20]),
+                        *(str(v) for v in (row.get("metadata") or {}).values()),
+                    ]
+                ).lower()
+            ]
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(500, int(limit)))
+        return {
+            "session_id": self.session_id,
+            "thresholds": hc["thresholds"],
+            "columns": hc["columns"],
+            "cluster_counts": hc["cluster_counts"],
+            "total_nodes": len(hc["rows"]),
+            "matching_nodes": len(rows),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "rows": rows[safe_offset : safe_offset + safe_limit],
+        }
 
     def inspect_clusters(self, limit: int = 50) -> dict[str, Any]:
         self.ensure_mst()
@@ -869,10 +931,33 @@ class VisualSession:
                 ]
                 lines.append("\t".join(vals))
             text = "\n".join(lines) + "\n"
+        elif kind_norm == "hiercc_tsv":
+            hc = compute_hierarchical_clusters(self.nodes, self.edges)
+            hc_cols: list[str] = hc["columns"]
+            cols = [
+                "sample_id",
+                "node_id",
+                "member_count",
+                *hc_cols,
+                *self.metadata_fields,
+            ]
+            lines = ["\t".join(cols)]
+            for row in hc["rows"]:
+                meta = row.get("metadata") or {}
+                hc_vals = row["hc"]
+                vals = [
+                    str(row.get("sample_id", "")),
+                    str(row.get("node_id", "")),
+                    str(row.get("member_count", "")),
+                    *(str(hc_vals[c]) for c in hc_cols),
+                    *(str(meta.get(f, "")) for f in self.metadata_fields),
+                ]
+                lines.append("\t".join(vals))
+            text = "\n".join(lines) + "\n"
         else:
             raise ValueError(
                 f"Unsupported export kind {kind!r}; choose from "
-                "session_json, newick, graph_json, table_tsv"
+                "session_json, newick, graph_json, table_tsv, hiercc_tsv"
             )
 
         info: dict[str, Any] = {

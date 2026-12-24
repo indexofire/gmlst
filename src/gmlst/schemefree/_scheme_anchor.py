@@ -25,13 +25,23 @@ def locus_sort_key(locus_id: str) -> tuple[int, str]:
     return (trailing_int(locus_id), locus_id)
 
 
-def compute_sequence_hash(sequence: str) -> str:
+def compute_sequence_hash(
+    sequence: str,
+    cache: dict[str, str] | None = None,
+) -> str:
     """Compute normalized MD5 hash for a nucleotide sequence."""
+    if cache is not None:
+        cached = cache.get(sequence)
+        if cached is not None:
+            return cached
     if "-" in sequence or " " in sequence:
         clean_seq = sequence.upper().replace("-", "").replace(" ", "")
     else:
         clean_seq = sequence.upper()
-    return hashlib.md5(clean_seq.encode()).hexdigest()
+    digest = hashlib.md5(clean_seq.encode()).hexdigest()
+    if cache is not None:
+        cache[sequence] = digest
+    return digest
 
 
 def build_anchor_genes(locus_representatives: dict[str, str]) -> list[PredictedGene]:
@@ -55,6 +65,8 @@ def resolve_exact_scheme_genes(
     genes: list[PredictedGene],
     scheme_hash_to_allele: dict[str, str],
     locus_alleles: dict[str, dict[str, str]],
+    *,
+    seq_hash_cache: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[PredictedGene]]:
     """Pre-resolve genes matching loaded scheme alleles before clustering."""
     if not scheme_hash_to_allele:
@@ -62,7 +74,9 @@ def resolve_exact_scheme_genes(
     exact_assignments: dict[str, str] = {}
     unmatched: list[PredictedGene] = []
     for gene in genes:
-        allele_id = scheme_hash_to_allele.get(compute_sequence_hash(gene.sequence))
+        allele_id = scheme_hash_to_allele.get(
+            compute_sequence_hash(gene.sequence, cache=seq_hash_cache)
+        )
         if allele_id is not None:
             locus_id = allele_id.rsplit("_", 1)[0]
             if locus_id in locus_alleles:
@@ -76,12 +90,15 @@ def remap_anchor_clusters(
     assignments: dict[str, str],
     anchor_loci: dict[str, str],
     scheme_max_locus_number: int,
+    *,
+    freeze_loci: bool = False,
 ) -> dict[str, str]:
     """Resolve raw cluster IDs to final locus IDs against scheme anchors.
 
     A cluster adopts the locus of its lowest-numbered anchor; an anchorless
     cluster gets a novel ID continuing after ``scheme_max_locus_number`` in
-    canonical order (sorted by smallest real-gene key).
+    canonical order (sorted by smallest real-gene key), unless *freeze_loci*
+    is True, in which case anchorless clusters are dropped.
     """
     clusters: dict[str, list[str]] = {}
     for gene_key, cluster_id in assignments.items():
@@ -106,6 +123,8 @@ def remap_anchor_clusters(
         if anchored:
             locus_id = anchored[0]
         else:
+            if freeze_loci:
+                continue
             novel_counter += 1
             locus_id = f"locus_{novel_counter}"
         for gene_key in real_keys:
@@ -118,12 +137,16 @@ def override_locus_for_exact_alleles(
     assignments: dict[str, str],
     scheme_hash_to_allele: dict[str, str],
     locus_alleles: dict[str, dict[str, str]],
+    *,
+    seq_hash_cache: dict[str, str] | None = None,
 ) -> None:
     """Pin exact scheme-allele matches to their allele's own locus."""
     if not scheme_hash_to_allele:
         return
     for gene in genes:
-        allele_id = scheme_hash_to_allele.get(compute_sequence_hash(gene.sequence))
+        allele_id = scheme_hash_to_allele.get(
+            compute_sequence_hash(gene.sequence, cache=seq_hash_cache)
+        )
         if allele_id is None:
             continue
         locus_id = allele_id.rsplit("_", 1)[0]
@@ -139,6 +162,8 @@ def cluster_with_scheme_anchors(
     scheme_hash_to_allele: dict[str, str],
     locus_alleles: dict[str, dict[str, str]],
     scheme_max_locus_number: int,
+    freeze_loci: bool = False,
+    seq_hash_cache: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], set[str]]:
     """Run Stage-0 exact scheme shortcut, anchored clustering, and exact override."""
     anchor_genes = build_anchor_genes(locus_representatives)
@@ -146,14 +171,16 @@ def cluster_with_scheme_anchors(
         all_genes,
         scheme_hash_to_allele,
         locus_alleles,
+        seq_hash_cache=seq_hash_cache,
     )
     if unmatched_genes:
         clustered = cluster_fn(unmatched_genes + anchor_genes)
-        if anchor_genes or scheme_max_locus_number > 0:
+        if anchor_genes or scheme_max_locus_number > 0 or freeze_loci:
             clustered = remap_anchor_clusters(
                 clustered,
                 {gene.key: gene.gene_id for gene in anchor_genes},
                 scheme_max_locus_number,
+                freeze_loci=freeze_loci,
             )
         assignments = {**clustered, **exact_assignments}
     else:

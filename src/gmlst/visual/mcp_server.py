@@ -163,7 +163,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "visual_inspect",
         "description": (
             "Drill down into a visual session without flooding context: inspect "
-            "'summary', 'clusters', 'nodes' (node_id + layout coordinates for "
+            "'summary', 'clusters', 'hiercc' (multi-threshold HC0/HC2/HC5/HC10/HC20/"
+            "HC50 assignments), 'nodes' (node_id + layout coordinates for "
             "rooting/coloring/dragging), 'sample' (metadata + paginated alleles), "
             "'pair_diff' (exact locus & optional SNP sequence alignment between two "
             "samples), 'matrix' (pairwise distance pairs), or 'heatmap' (loci)."
@@ -178,12 +179,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": [
                         "summary",
                         "clusters",
+                        "hiercc",
                         "nodes",
                         "sample",
                         "pair_diff",
                         "matrix",
                         "heatmap",
                     ],
+                },
+                "hc_thresholds": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": (
+                        "Optional distance thresholds for target='hiercc' "
+                        "(default [0, 2, 5, 10, 20, 50])."
+                    ),
                 },
                 "sample_id": {"type": "string"},
                 "query": {"type": "string"},
@@ -285,7 +295,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "visual_export",
         "description": (
             "Export session artifacts: 'session_json' (directly importable in gmlst "
-            "visual web for human handoff), 'newick', 'graph_json', or 'table_tsv'."
+            "visual web for human handoff), 'newick', 'graph_json', 'table_tsv', "
+            "or 'hiercc_tsv'."
         ),
         "inputSchema": {
             "type": "object",
@@ -294,7 +305,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "session_id": {"type": "string"},
                 "kind": {
                     "type": "string",
-                    "enum": ["session_json", "newick", "graph_json", "table_tsv"],
+                    "enum": [
+                        "session_json",
+                        "newick",
+                        "graph_json",
+                        "table_tsv",
+                        "hiercc_tsv",
+                    ],
                 },
                 "output_path": {
                     "type": "string",
@@ -464,6 +481,15 @@ class VisualMcpServer:
                 if target == "clusters":
                     return _tool_ok(
                         session.inspect_clusters(limit=int(args.get("limit", 50)))
+                    )
+                if target == "hiercc":
+                    return _tool_ok(
+                        session.inspect_hiercc(
+                            thresholds=args.get("hc_thresholds"),
+                            query=str(args.get("query", "")),
+                            limit=int(args.get("limit", 100)),
+                            offset=int(args.get("offset", 0)),
+                        )
                     )
                 if target == "nodes":
                     return _tool_ok(

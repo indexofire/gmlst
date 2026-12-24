@@ -43,7 +43,11 @@ from gmlst.schemefree._scheme_state import (
 from gmlst.schemefree.assembly_engine import MegahitAssembler
 from gmlst.schemefree.cluster_engine import MMseqsClusterEngine
 from gmlst.schemefree.config import SchemaFreeConfig
-from gmlst.schemefree.hasher import HashStrategy, HashStrategyManager
+from gmlst.schemefree.hasher import (
+    HashStrategy,
+    HashStrategyManager,
+    SafeHashStrategy,
+)
 from gmlst.schemefree.io_handler import write_scheme_json
 
 __all__ = [
@@ -103,6 +107,7 @@ class SchemeFreeTyper:
         self._scheme_hash_to_allele: dict[str, str] = {}
         self._scheme_max_locus_number: int = 0
         self._has_loaded_scheme: bool = False
+        self._seq_hash_cache: dict[str, str] = {}
         self.profiles: dict[str, dict[str, Any]] = {}
         self.last_run_stats: dict[str, Any] = {}
         self.last_run_errors: list[dict[str, str]] = []
@@ -169,6 +174,14 @@ class SchemeFreeTyper:
         if on_progress is not None:
             on_progress("clustering", 0, 1)
         cluster_start = time.perf_counter()
+        freeze_active = bool(
+            self.config.clustering.freeze_loci
+            and (
+                self._has_loaded_scheme
+                or bool(self.locus_representatives)
+                or bool(self._scheme_hash_to_allele)
+            )
+        )
         assignments, scheme_locus_ids = cluster_with_scheme_anchors(
             batch.all_genes,
             cluster_fn=self.cluster_engine.cluster_genes,
@@ -176,8 +189,15 @@ class SchemeFreeTyper:
             scheme_hash_to_allele=self._scheme_hash_to_allele,
             locus_alleles=self.locus_alleles,
             scheme_max_locus_number=self._scheme_max_locus_number,
+            freeze_loci=freeze_active,
+            seq_hash_cache=self._seq_hash_cache,
         )
         cluster_seconds = time.perf_counter() - cluster_start
+        unanchored_dropped = (
+            sum(1 for gene in batch.all_genes if gene.key not in assignments)
+            if freeze_active
+            else 0
+        )
         if on_progress is not None:
             on_progress("clustering", 1, 1)
 
@@ -232,7 +252,11 @@ class SchemeFreeTyper:
             multicopy_conflicting_calls=multicopy_conflict_count,
             seconds_clustering=cluster_seconds,
             seconds_total=time.perf_counter() - run_start,
+            frozen_loci=freeze_active,
+            unanchored_genes_dropped=unanchored_dropped,
         )
+        if len(self._seq_hash_cache) > 500_000:
+            self._seq_hash_cache.clear()
         return results
 
     def type_sequence(self, sequence: str, locus_id: str, sample_id: str) -> str:
@@ -253,7 +277,12 @@ class SchemeFreeTyper:
             ):
                 allele_id = candidate
         if allele_id is None:
-            allele_id = self.hash_strategy.get_allele_id(sequence, locus_id)
+            if isinstance(self.hash_strategy, SafeHashStrategy):
+                allele_id = self.hash_strategy.get_allele_id(
+                    sequence, locus_id, precomputed_md5=seq_hash
+                )
+            else:
+                allele_id = self.hash_strategy.get_allele_id(sequence, locus_id)
 
         self.locus_alleles[locus_id][allele_id] = seq_hash
         return allele_id
@@ -353,11 +382,27 @@ class SchemeFreeTyper:
         self._scheme_max_locus_number = state.max_locus_num
         self.profiles = dict(profiles_raw)
         self._has_loaded_scheme = True
+        if (
+            state.training_info_bytes is not None
+            and self.gene_predictor.training_file is None
+        ):
+            self.gene_predictor.training_info_bytes = state.training_info_bytes
+            self.gene_predictor._cached_training_info = None
 
     def _compute_hash(self, sequence: str) -> str:
         """Compute MD5 hash for a sequence (for tracking)."""
-        return compute_sequence_hash(sequence)
+        return compute_sequence_hash(sequence, cache=self._seq_hash_cache)
 
     def _config_to_dict(self) -> dict[str, Any]:
         """Convert config to dictionary for serialization."""
-        return config_to_scheme_dict(self.config)
+        trn_bytes = self.gene_predictor.training_info_bytes
+        if (
+            trn_bytes is None
+            and self.gene_predictor.training_file is not None
+            and self.gene_predictor.training_file.is_file()
+        ):
+            trn_bytes = self.gene_predictor.training_file.read_bytes()
+        return config_to_scheme_dict(
+            self.config,
+            training_info_bytes=trn_bytes,
+        )
