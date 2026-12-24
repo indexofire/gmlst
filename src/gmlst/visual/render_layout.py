@@ -343,10 +343,11 @@ def build_spanning_forest(
     for nid in adjacency:
         adjacency[nid].sort(key=lambda item: (item[1], item[0]))
 
-    ordered_starts: list[int] = []
-    if root_id is not None and int(root_id) in node_set:
-        ordered_starts.append(int(root_id))
-    ordered_starts.extend(nid for nid in node_ids if nid not in ordered_starts)
+    root_int = (
+        int(root_id) if root_id is not None and int(root_id) in node_set else None
+    )
+    ordered_starts: list[int] = [root_int] if root_int is not None else []
+    ordered_starts.extend(nid for nid in node_ids if nid != root_int)
 
     parent_of: dict[int, int] = {}
     children: dict[int, list[int]] = {nid: [] for nid in node_ids}

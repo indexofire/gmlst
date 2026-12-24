@@ -208,12 +208,50 @@ class TestDisjoint:
 
 
 class TestGrouping:
-    def test_strand_mismatch_groups_separately_no_join(self) -> None:
+    def test_cross_contig_opposite_strand_fragments_reconstruct(self) -> None:
+        """Fragments on different contigs have arbitrary orientation and can join."""
         allele = _random_seq(ALLELE_LENGTH, seed=10)
         joined = _join(
             [
                 _fragment(allele[:260], 0, contig="cA", strand="+"),
                 _fragment(allele[200:], 200, contig="cB", strand="-"),
+            ]
+        )
+        assert joined is not None
+        assert joined.kind == "reconstructed"
+        assert joined.synthetic is not None
+        assert joined.synthetic.sequence == allele
+        assert joined.synthetic.identity == 100.0
+        assert joined.synthetic.coverage == 1.0
+
+    def test_same_contig_opposite_strand_rejected(self) -> None:
+        """Opposite-strand hits on the same contig (inverted repeat) must not join."""
+        allele = _random_seq(ALLELE_LENGTH, seed=10)
+        joined = _join(
+            [
+                _fragment(allele[:260], 0, contig="cA", strand="+"),
+                _fragment(allele[200:], 200, contig="cA", strand="-"),
+            ]
+        )
+        assert joined is None
+
+    def test_unknown_contig_opposite_strand_rejected(self) -> None:
+        """When contig identity is missing, opposite strands are rejected."""
+        allele = _random_seq(ALLELE_LENGTH, seed=10)
+        f1 = _fragment(allele[:260], 0, contig="cA", strand="+")
+        f2 = _fragment(allele[200:], 200, contig="cB", strand="-")
+        f1.query_contig = None
+        assert _join([f1, f2]) is None
+
+    def test_chimeric_cross_contig_mixed_strand_still_rejected(self) -> None:
+        allele = _random_seq(ALLELE_LENGTH, seed=22)
+        other = _random_seq(ALLELE_LENGTH, seed=23)
+        joined = _join(
+            [
+                _fragment(allele[:260], 0, allele_id="1", contig="cA", strand="+"),
+                _fragment(allele[200:], 200, allele_id="1", contig="cB", strand="-"),
+                _fragment(other[:260], 0, allele_id="2", contig="cA", strand="+"),
+                _fragment(other[200:], 200, allele_id="2", contig="cB", strand="-"),
             ]
         )
         assert joined is None

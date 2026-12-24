@@ -2,6 +2,7 @@
 
 import contextlib
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from gseek.adapter import PlanContext
@@ -287,6 +288,83 @@ def test_build_locus_matches_vectorized_indels_het_and_missing() -> None:
     assert [m.allele_id for m in matches] == ["10", "11"]
     assert matches[0].sequence == expected_major
     assert matches[1].sequence == expected_minor
+    assert matches[0].coverage == pytest.approx(5 / 6)
+    assert matches[1].coverage == pytest.approx(5 / 6)
+
+
+def test_find_closest_allele_prefers_nearby_indel_over_divergent_same_length() -> None:
+    from gmlst.aligners._minimap2_fastq_pileup import find_closest_allele
+
+    consensus = "ACGT" * 125  # 500 bp
+    # Same-length allele with 25 substitutions -> 95.0% identity
+    divergent_same_len = "TTTT" * 6 + "T" + consensus[25:]
+    # 1-bp deletion allele -> ~99.9% identity
+    nearby_indel = consensus[:250] + consensus[251:]
+
+    aid, ident = find_closest_allele(
+        consensus,
+        {"1": divergent_same_len, "2": nearby_indel},
+    ) or (None, 0.0)
+    assert aid == "2"
+    assert ident > 99.5
+
+    # Exact 100% same-length match still wins immediately
+    exact_aid, exact_id = find_closest_allele(
+        consensus,
+        {"1": divergent_same_len, "2": nearby_indel, "3": consensus},
+    ) or (None, 0.0)
+    assert exact_aid == "3"
+    assert exact_id == 100.0
+
+
+def test_build_locus_matches_50_50_multi_het_recovers_pair_and_avoids_chimera() -> None:
+    import numpy as np
+
+    from gmlst.aligners._minimap2_fastq_pileup import build_locus_matches
+
+    # 8-bp locus with 50/50 ties at pos 1 (A/G) and pos 5 (C/T):
+    # True alleles are A..T ("1") and G..C ("2"). Alphabetical argmax alone
+    # would assemble chimeric A..C and G..T.
+    counts = np.array(
+        [
+            [0, 40, 0, 0, 0],  # pos 0: C
+            [20, 0, 20, 0, 0],  # pos 1: 50/50 A/G
+            [40, 0, 0, 0, 0],  # pos 2: A
+            [0, 0, 40, 0, 0],  # pos 3: G
+            [0, 0, 0, 40, 0],  # pos 4: T
+            [0, 20, 0, 20, 0],  # pos 5: 50/50 C/T
+            [40, 0, 0, 0, 0],  # pos 6: A
+            [0, 40, 0, 0, 0],  # pos 7: C
+        ],
+        dtype=np.int32,
+    )
+    allele_1 = "CAAGTTAC"  # A at 1, T at 5
+    allele_2 = "CGAGTCAC"  # G at 1, C at 5
+    chimera = "CAAGTCAC"  # A at 1, C at 5 (bogus alphabetical chimera)
+
+    # Known pair recovery: finds both true alleles even though argmax chose A..C
+    matches = build_locus_matches(
+        locus="hetloc",
+        loc_counts=counts,
+        loc_ins={},
+        seq_to_id={allele_1: "1", allele_2: "2"},
+        id_to_seq={"1": allele_1, "2": allele_2},
+    )
+    assert sorted(m.allele_id for m in matches) == ["1", "2"]
+    assert all(m.identity == 100.0 and m.coverage == 1.0 for m in matches)
+
+    # Unresolvable 50/50 multi-het tie (no complementary pair in DB): must NOT
+    # fabricate an ACGT chimera or falsely exact-match the chimeric sequence.
+    unresolved = build_locus_matches(
+        locus="hetloc",
+        loc_counts=counts,
+        loc_ins={},
+        seq_to_id={allele_1: "1", chimera: "99"},
+        id_to_seq={"1": allele_1, "99": chimera},
+    )
+    assert len(unresolved) == 1
+    assert unresolved[0].sequence == "CNAGTNAC"
+    assert unresolved[0].identity < 100.0
 
 
 def test_stream_minimap2_pileup_batched_cigar_quals_and_indels(
@@ -408,7 +486,7 @@ def test_fastq_refinement_passes_skip_fasta_only_minimap2_passes(
         loci = ["loc1", "loc2"]
         allele_files = {"loc1": Path("/tmp/loc1.tfa"), "loc2": Path("/tmp/loc2.tfa")}
 
-    def _fail(*_a: object, **_k: object) -> object:
+    def _fail(*_a: object, **_k: object) -> NoReturn:
         raise AssertionError("FASTA-only refinement must not run on FASTQ samples")
 
     overrides = CgmlstModeOverrides(
@@ -493,7 +571,7 @@ def test_fastq_refinement_passes_skip_fasta_only_minimap2_passes(
         force_reindex=False,
         cgmlst_evidence_fallback_backend_fn=lambda: "blastn",
         cgmlst_evidence_fallback_max_loci_fn=lambda: 500,
-        low_confidence_loci_fn=lambda c: list(c.keys()),
+        low_confidence_loci_fn=lambda c: set(c.keys()),
         get_aligner_fn=lambda *_a, **_k: _NoFastqAligner(),
         align_evidence_fallback_loci_fn=_fail,
         merge_calls_from_alignment_fn=_fail,

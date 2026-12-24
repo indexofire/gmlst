@@ -202,7 +202,7 @@ def test_megahit_assembler_never_escapes_output_dir(
     else:
         monkeypatch.setattr(asm_mod.shutil, "which", lambda _: None)
 
-    assembler = MegahitAssembler(min_contig_len=4, enable_fallback=True)
+    assembler = MegahitAssembler(min_contig_len=4, allow_fallback=True)
     result = assembler.assemble(fastq, bad_id, work_dir)
 
     assert result.exists()
@@ -237,7 +237,7 @@ def test_megahit_assembler_cleans_partial_retry_and_failed_temp_dir(
 
     monkeypatch.setattr(asm_mod.subprocess, "run", fake_run)
 
-    assembler = MegahitAssembler(min_contig_len=4, retries=2, enable_fallback=False)
+    assembler = MegahitAssembler(min_contig_len=4, retries=2, allow_fallback=False)
     with pytest.raises(subprocess.CalledProcessError):
         assembler.assemble(fastq, "s1", work_dir)
 
@@ -245,7 +245,7 @@ def test_megahit_assembler_cleans_partial_retry_and_failed_temp_dir(
     assert list(work_dir.iterdir()) == []
 
     fallback_assembler = MegahitAssembler(
-        min_contig_len=4, retries=1, enable_fallback=True
+        min_contig_len=4, retries=1, allow_fallback=True
     )
     fallback_out = fallback_assembler.assemble(fastq, "s1", work_dir)
     assert fallback_out.exists()
@@ -257,7 +257,7 @@ def test_megahit_fallback_cleans_temp_dir_on_read_error(
 ) -> None:
     work_dir = tmp_path / "work"
     monkeypatch.setattr(asm_mod.shutil, "which", lambda _: None)
-    assembler = MegahitAssembler(min_contig_len=4, enable_fallback=True)
+    assembler = MegahitAssembler(min_contig_len=4, allow_fallback=True)
 
     with pytest.raises(FileNotFoundError):
         assembler.assemble(tmp_path / "missing.fastq", "s1", work_dir)
@@ -287,7 +287,7 @@ def test_megahit_assembler_parallel_identical_ids_do_not_race(
         return None
 
     monkeypatch.setattr(asm_mod.subprocess, "run", fake_run)
-    assembler = MegahitAssembler(min_contig_len=4, enable_fallback=False)
+    assembler = MegahitAssembler(min_contig_len=4, allow_fallback=False)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(assembler.assemble, fq1, "same", work_dir)
@@ -307,7 +307,7 @@ def test_megahit_fallback_parallel_identical_ids_and_newline_header(
     work_dir = tmp_path / "work"
     fq = _write_fastq(tmp_path / "r.fastq", "ATCGATCG")
     monkeypatch.setattr(asm_mod.shutil, "which", lambda _: None)
-    assembler = MegahitAssembler(min_contig_len=4, enable_fallback=True)
+    assembler = MegahitAssembler(min_contig_len=4, allow_fallback=True)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(assembler.assemble, fq, "same\nid", work_dir)
@@ -326,7 +326,7 @@ def test_prepare_sample_genes_isolates_and_cleans_sample_dir(
     fastq = _write_fastq(tmp_path / "reads.fastq")
     work_dir = tmp_path / "work"
     monkeypatch.setattr(asm_mod.shutil, "which", lambda _: None)
-    assembler = MegahitAssembler(min_contig_len=4, enable_fallback=True)
+    assembler = MegahitAssembler(min_contig_len=4, allow_fallback=True)
     predictor = ProdigalPredictor()
     seen_input: list[Path] = []
 

@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1032,22 +1033,31 @@ def _resolve_scheme_url(
 # ---------------------------------------------------------------------------
 
 
-def _sweep_stale_temp_files(dest_dir: Path) -> None:
+_STALE_TEMP_GRACE_SECONDS = 3600.0
+
+
+def _sweep_stale_temp_files(
+    dest_dir: Path, *, min_age_seconds: float = _STALE_TEMP_GRACE_SECONDS
+) -> None:
     """Delete leftover temp files from earlier failed or interrupted runs.
 
-    Only called after a download/update finished successfully, when every
-    legitimate ``.tmp`` file has already been promoted to its final name,
-    so anything matching here is debris. ``*.aria2`` control files belong
-    to the same class: their download completed (or was finished by another
-    backend), so the control file is no longer meaningful.
+    Only removes ``*.tmp`` and ``*.aria2`` files whose modification time is
+    older than *min_age_seconds* (default: 1 hour) so an active peer process
+    writing an in-flight staging or resume file is never clobbered.
     """
+    cutoff = time.time() - min_age_seconds
     for pattern in ("*.tmp", "*.aria2"):
         for stale in dest_dir.glob(pattern):
-            if stale.is_file():
-                logger.info(
-                    "[%s] Removing stale temp file: %s", dest_dir.name, stale.name
-                )
-                stale.unlink(missing_ok=True)
+            if not stale.is_file():
+                continue
+            try:
+                mtime = stale.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > cutoff:
+                continue
+            logger.info("[%s] Removing stale temp file: %s", dest_dir.name, stale.name)
+            stale.unlink(missing_ok=True)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:

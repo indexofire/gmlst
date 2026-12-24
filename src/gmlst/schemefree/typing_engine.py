@@ -86,6 +86,7 @@ class SchemeFreeTyper:
             preset=asm.preset,
             retries=asm.retries,
             timeout_sec=asm.assemble_timeout_sec,
+            allow_fallback=asm.allow_fallback,
         )
         cl = self.config.clustering
         self.cluster_engine = MMseqsClusterEngine(

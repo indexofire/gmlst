@@ -93,6 +93,7 @@ class AssemblyConfig:
     retries: int = 1
     max_parallel_samples: int = 2
     assemble_timeout_sec: float = 600.0
+    allow_fallback: bool = False
 
 
 @dataclass
@@ -191,6 +192,7 @@ class SchemaFreeConfig:
                 "retries": self.assembly.retries,
                 "max_parallel_samples": self.assembly.max_parallel_samples,
                 "assemble_timeout_sec": self.assembly.assemble_timeout_sec,
+                "allow_fallback": self.assembly.allow_fallback,
             },
         }
 

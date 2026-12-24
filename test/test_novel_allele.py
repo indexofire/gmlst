@@ -459,3 +459,62 @@ class TestEdgeCases:
 
         lines = (tmp_path / "dnaN_novel.fasta").read_text().splitlines()
         assert lines == [">dnaN_n1 sample=iso_A_b_c", "ATGC"]
+
+    def test_incremental_writer_preloads_existing_and_uses_sha256(
+        self, tmp_path: Path
+    ) -> None:
+        """Incremental runs preserve n1..nK IDs, sequences, and sample lists."""
+        # Run 1 writes n1 and n2 for dnaN, and n1 for gyrB.
+        w1 = NovelAlleleWriter(tmp_path)
+        assert w1.add_novel_allele("dnaN", "isoA", "ATGCATGC") == "n1"
+        assert w1.add_novel_allele("dnaN", "isoB", "GGGGCCCC") == "n2"
+        assert w1.add_novel_allele("gyrB", "isoA", "TTTTAAAA") == "n1"
+        assert set(w1.write()) == {"dnaN", "gyrB"}
+
+        # Run 2 initializes on the same directory.
+        w2 = NovelAlleleWriter(tmp_path)
+        # Dedup key uses full 64-hex-char SHA-256, not 16-char MD5.
+        assert all(len(seq_hash) == 64 for _loc, seq_hash in w2._seen_sequences)
+        # Writing without changes is a no-op.
+        assert w2.write() == {}
+
+        # Existing sequence from a new sample reuses n1 and appends sample.
+        assert w2.add_novel_allele("dnaN", "isoC", "ATGCATGC") == "n1"
+        # New sequence continues numbering at n3 (does not overwrite n1/n2).
+        assert w2.add_novel_allele("dnaN", "isoD", "ACACACAC") == "n3"
+        written = w2.write()
+        # Only modified locus is rewritten; untouched gyrB is preserved as-is.
+        assert set(written) == {"dnaN"}
+
+        alleles, _ = NovelDataReader(tmp_path).read_all()
+        assert [(a.allele_id, a.sequence, a.samples) for a in alleles["dnaN"]] == [
+            ("n1", "ATGCATGC", ["isoA", "isoC"]),
+            ("n2", "GGGGCCCC", ["isoB"]),
+            ("n3", "ACACACAC", ["isoD"]),
+        ]
+        assert [(a.allele_id, a.sequence, a.samples) for a in alleles["gyrB"]] == [
+            ("n1", "TTTTAAAA", ["isoA"]),
+        ]
+
+    def test_novel_allele_writer_atomic_replace_preserves_existing_on_failure(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Failed atomic replace leaves prior FASTA intact with no leftover tmp."""
+        w1 = NovelAlleleWriter(tmp_path)
+        assert w1.add_novel_allele("dnaN", "isoA", "ATGCATGC") == "n1"
+        w1.write()
+        fasta = tmp_path / "dnaN_novel.fasta"
+        original = fasta.read_text()
+
+        w2 = NovelAlleleWriter(tmp_path)
+        assert w2.add_novel_allele("dnaN", "isoB", "GGGGCCCC") == "n2"
+
+        def _boom(_src: object, _dst: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("gmlst.novel.writer.os.replace", _boom)
+        with pytest.raises(OSError, match="disk full"):
+            w2.write()
+
+        assert fasta.read_text() == original
+        assert list(tmp_path.glob("*.tmp")) == []

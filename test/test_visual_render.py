@@ -10,7 +10,11 @@ from click.testing import CliRunner
 
 from gmlst.cli import main
 from gmlst.visual.mst import build_mst_from_tsv
-from gmlst.visual.render_layout import build_newick_from_mst, compute_mst_layout
+from gmlst.visual.render_layout import (
+    build_newick_from_mst,
+    build_spanning_forest,
+    compute_mst_layout,
+)
 from gmlst.visual.render_svg import rasterize_svg_to_png, render_mst_svg
 
 SAMPLE_PROFILE_TSV = (
@@ -176,3 +180,34 @@ def test_cli_visual_render_svg_png_and_session_roundtrip(tmp_path: Path) -> None
     )
     assert res_session_svg.exit_code == 0, res_session_svg.output
     assert svg_from_session.exists()
+
+
+def test_build_spanning_forest_respects_root_and_multiple_components() -> None:
+    """build_spanning_forest places root_id first and handles large/multi-component."""
+    nodes = [{"id": i} for i in range(6)]
+    edges = [
+        {"source": 0, "target": 1, "weight": 1},
+        {"source": 1, "target": 2, "weight": 2},
+        {"source": 3, "target": 4, "weight": 1},
+    ]
+    roots, parent_of, children, _weights = build_spanning_forest(
+        nodes, edges, root_id=2
+    )
+    assert roots == [2, 3, 5]
+    assert parent_of[2] == -1
+    assert parent_of[1] == 2
+    assert parent_of[0] == 1
+    assert children[3] == [4]
+
+    # Invalid root_id falls back cleanly to node order
+    roots_fallback, _, _, _ = build_spanning_forest(nodes, edges, root_id=999)
+    assert roots_fallback == [0, 3, 5]
+
+    # Large graph (linear O(N) ordered_starts)
+    large_nodes = [{"id": i} for i in range(2000)]
+    large_edges = [{"source": i, "target": i + 1, "weight": 1} for i in range(1999)]
+    large_roots, large_parents, _, _ = build_spanning_forest(
+        large_nodes, large_edges, root_id=1000
+    )
+    assert large_roots == [1000]
+    assert len(large_parents) == 2000

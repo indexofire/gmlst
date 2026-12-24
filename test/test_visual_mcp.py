@@ -353,6 +353,100 @@ def test_mcp_stdio_ndjson_noise_resilience_and_content_length_transports() -> No
     assert json.loads(raw_out.split("\r\n\r\n", 1)[1])["id"] == 9
 
 
+def test_mcp_content_length_utf8_multibyte_cjk_framing() -> None:
+    """Content-Length framing counts UTF-8 bytes on both text and binary stdio."""
+    cjk_tsv = "FILE\t地区\tL1\tL2\n样本甲\t北京\t1\t1\n样本乙\t上海\t1\t2\n"
+    msg1 = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "visual_open_session",
+                "arguments": {"tsv_text": cjk_tsv},
+            },
+        },
+        ensure_ascii=False,
+    )
+    msg2 = json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"})
+
+    def _frame_bytes(text: str) -> bytes:
+        raw = text.encode("utf-8")
+        return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+    def _parse_framed_bytes(raw: bytes) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+        pos = 0
+        while pos < len(raw):
+            sep = raw.index(b"\r\n\r\n", pos)
+            header = raw[pos:sep].decode("ascii")
+            assert header.lower().startswith("content-length:")
+            length = int(header.split(":", 1)[1].strip())
+            body_start = sep + 4
+            body_end = body_start + length
+            body_bytes = raw[body_start:body_end]
+            assert len(body_bytes) == length
+            messages.append(json.loads(body_bytes.decode("utf-8")))
+            pos = body_end
+        return messages
+
+    framed_payload_bytes = _frame_bytes(msg1) + _frame_bytes(msg2)
+
+    # 1) Binary-backed stdio (TextIOWrapper around BytesIO, mirroring real sys.stdin)
+    bin_in = io.TextIOWrapper(io.BytesIO(framed_payload_bytes), encoding="utf-8")
+    bin_out_raw = io.BytesIO()
+    bin_out = io.TextIOWrapper(bin_out_raw, encoding="utf-8")
+    VisualMcpServer().serve_stdio(stdin=bin_in, stdout=bin_out)
+    bin_responses = _parse_framed_bytes(bin_out_raw.getvalue())
+    assert [r["id"] for r in bin_responses] == [101, 102]
+    opened_bin = _json_text(bin_responses[0]["result"])
+    assert "地区" in opened_bin["metadata_fields"]
+
+    # 2) Pure text stream (StringIO without .buffer)
+    txt_in = io.StringIO(framed_payload_bytes.decode("utf-8"))
+    txt_out = io.StringIO()
+    VisualMcpServer().serve_stdio(stdin=txt_in, stdout=txt_out)
+    txt_responses = _parse_framed_bytes(txt_out.getvalue().encode("utf-8"))
+    assert [r["id"] for r in txt_responses] == [101, 102]
+    opened_txt = _json_text(txt_responses[0]["result"])
+    assert "地区" in opened_txt["metadata_fields"]
+
+
+def test_visual_session_options_deep_copy_isolation() -> None:
+    """Mutating nested option dicts on one session must not leak to others/defaults."""
+    from gmlst.visual.session import DEFAULT_VISUAL_OPTIONS, VisualSessionStore
+
+    store = VisualSessionStore()
+    s1 = store.open_session(tsv_text=PROFILE_TSV, metadata_text=META_TSV)
+    s2 = store.open_session(tsv_text=PROFILE_TSV, metadata_text=META_TSV)
+
+    s1.options["custom_node_colors"]["0"] = "#ff0000"
+    s1.options["node_position_overrides"]["0"] = {"x": 10, "y": 20}
+    s1.options["hidden_node_ids"]["0"] = True
+    s1.options["hidden_legend_values"]["North"] = True
+
+    for key in (
+        "custom_node_colors",
+        "node_position_overrides",
+        "hidden_node_ids",
+        "hidden_legend_values",
+    ):
+        assert s2.options[key] == {}
+        assert DEFAULT_VISUAL_OPTIONS[key] == {}
+
+    patch: dict[str, Any] = {
+        "custom_node_colors": {"1": "#00ff00"},
+        "svg_legend_pos": {"x": 12, "y": 34},
+    }
+    returned = s2.configure(patch)
+    patch["custom_node_colors"]["1"] = "#0000ff"
+    patch["svg_legend_pos"]["x"] = 999
+    returned["custom_node_colors"]["2"] = "#123456"
+
+    assert s2.options["custom_node_colors"] == {"1": "#00ff00"}
+    assert s2.options["svg_legend_pos"] == {"x": 12, "y": 34}
+
+
 def test_cli_visual_mcp_and_top_level_mcp_help() -> None:
     runner = CliRunner()
     res_visual = runner.invoke(main, ["visual", "mcp", "--help"])

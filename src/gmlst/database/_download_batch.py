@@ -24,18 +24,16 @@ from gmlst.database._download_policy import (
     _short_host,
     _throttle_request,
 )
+from gmlst.database._download_policy import (
+    _is_download_complete as _is_download_complete,
+)
 from gmlst.database._download_tools import _run_aria2c_batch
 from gmlst.database._rate_limit import get_host_gate
 from gmlst.database.url_guard import UrlGuardError, assert_public_url
 
 logger = logging.getLogger(__name__)
 
-
-def _is_download_complete(path: Path) -> bool:
-    """Return True when *path* is non-empty and has no ``.aria2`` partial sidecar."""
-    return (
-        path.exists() and path.stat().st_size > 0 and not Path(f"{path}.aria2").exists()
-    )
+_MAX_BATCH_SUBPROCESS_TIMEOUT = 3600.0
 
 
 def download_batch_threadpool_impl(
@@ -345,7 +343,12 @@ def download_single_batch_impl(
             permanent_failures=permanent_failures,
         )
 
-    return _run_aria2c_batch(pending, max_concurrent, tool, headers)
+    concurrency = max(1, max_concurrent)
+    waves = max(1, (len(pending) + concurrency - 1) // concurrency)
+    batch_timeout = min(_MAX_BATCH_SUBPROCESS_TIMEOUT, max(timeout, timeout * waves))
+    return _run_aria2c_batch(
+        pending, max_concurrent, tool, headers, timeout=batch_timeout
+    )
 
 
 def download_files_batch_impl(

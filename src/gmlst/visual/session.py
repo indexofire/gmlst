@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import uuid
@@ -118,7 +119,7 @@ class VisualSession:
     aggregate_profiles: bool = True
     force_large: bool = False
     options: dict[str, Any] = field(
-        default_factory=lambda: dict(DEFAULT_VISUAL_OPTIONS)
+        default_factory=lambda: copy.deepcopy(DEFAULT_VISUAL_OPTIONS)
     )
     nodes: list[dict[str, Any]] = field(default_factory=list)
     edges: list[dict[str, Any]] = field(default_factory=list)
@@ -260,9 +261,9 @@ class VisualSession:
                     raise ValueError(f"{key} must be between 320 and 6000")
                 self.options[key] = ival
                 continue
-            self.options[key] = value
+            self.options[key] = copy.deepcopy(value)
 
-        return dict(self.options)
+        return copy.deepcopy(self.options)
 
     def inspect_clusters(self, limit: int = 50) -> dict[str, Any]:
         self.ensure_mst()
@@ -573,7 +574,7 @@ class VisualSession:
                 "metadata_tsv": self.metadata_text,
             },
             "options": {
-                **self.options,
+                **copy.deepcopy(self.options),
                 "include_missing": self.include_missing,
                 "aggregate_profiles": self.aggregate_profiles,
                 "mst_method": self.method,

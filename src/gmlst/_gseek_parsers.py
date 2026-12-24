@@ -275,7 +275,7 @@ def parse_blast_tsv_fast(
                 strand = "-"
                 seq_start, seq_end = se, ss
             a_start, a_end = (qs - 1, qe) if qs <= qe else (qe - 1, qs)
-            coverage = (aln_len / qlen) if qlen > 0 else 0.0
+            coverage = min(max((a_end - a_start) / qlen, 0.0), 1.0) if qlen > 0 else 0.0
 
             key = (locus, allele_id)
             if count_same_copy:

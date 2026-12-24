@@ -517,34 +517,78 @@ class VisualMcpServer:
         """Run the blocking MCP JSON-RPC 2.0 stdio loop until EOF."""
         in_stream = stdin or sys.stdin
         out_stream = stdout or sys.stdout
+        raw_in_candidate: Any = getattr(in_stream, "buffer", None)
+        raw_in: Any = (
+            raw_in_candidate
+            if raw_in_candidate is not None
+            and hasattr(raw_in_candidate, "readline")
+            and hasattr(raw_in_candidate, "read")
+            else None
+        )
 
         try:
             while True:
-                raw_line = in_stream.readline()
-                if not raw_line:
-                    break
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-
-                # Support optional Content-Length framing as well as standard NDJSON
-                if stripped.lower().startswith("content-length:"):
-                    try:
-                        length = int(stripped.split(":", 1)[1].strip())
-                    except ValueError:
-                        continue
-                    while True:
-                        hdr = in_stream.readline()
-                        if not hdr or hdr.strip() == "":
-                            break
-                    body = in_stream.read(length)
-                    if not body:
+                if raw_in is not None:
+                    raw_bytes = raw_in.readline()
+                    if not raw_bytes:
                         break
-                    payload_text = body
-                    use_framing = True
+                    stripped_bytes = raw_bytes.strip()
+                    if not stripped_bytes:
+                        continue
+
+                    if stripped_bytes.lower().startswith(b"content-length:"):
+                        try:
+                            length = int(stripped_bytes.split(b":", 1)[1].strip())
+                        except ValueError:
+                            continue
+                        if length <= 0:
+                            continue
+                        while True:
+                            hdr_bytes = raw_in.readline()
+                            if not hdr_bytes or hdr_bytes.strip() == b"":
+                                break
+                        body_bytes = _read_exact_bytes(raw_in, length)
+                        if len(body_bytes) < length:
+                            break
+                        try:
+                            payload_text = body_bytes.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        use_framing = True
+                    else:
+                        try:
+                            payload_text = stripped_bytes.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        use_framing = False
                 else:
-                    payload_text = stripped
-                    use_framing = False
+                    raw_line = in_stream.readline()
+                    if not raw_line:
+                        break
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+
+                    # Support optional Content-Length framing as well as NDJSON
+                    if stripped.lower().startswith("content-length:"):
+                        try:
+                            length = int(stripped.split(":", 1)[1].strip())
+                        except ValueError:
+                            continue
+                        if length <= 0:
+                            continue
+                        while True:
+                            hdr = in_stream.readline()
+                            if not hdr or hdr.strip() == "":
+                                break
+                        body = _read_exact_utf8_bytes_text(in_stream, length)
+                        if not body:
+                            break
+                        payload_text = body
+                        use_framing = True
+                    else:
+                        payload_text = stripped
+                        use_framing = False
 
                 try:
                     message = json.loads(payload_text)
@@ -560,6 +604,36 @@ class VisualMcpServer:
                     _write_message(out_stream, response, framed=use_framing)
         finally:
             self.close()
+
+
+def _read_exact_bytes(stream: Any, byte_length: int) -> bytes:
+    """Read *byte_length* bytes (or until EOF) from a binary stream."""
+    if byte_length <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = byte_length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_exact_utf8_bytes_text(stream: TextIO, byte_length: int) -> str:
+    """Read *byte_length* UTF-8 bytes worth of characters from a text stream."""
+    if byte_length <= 0:
+        return ""
+    chunks: list[str] = []
+    remaining = byte_length
+    while remaining > 0:
+        ch = stream.read(1)
+        if not ch:
+            break
+        chunks.append(ch)
+        remaining -= len(ch.encode("utf-8"))
+    return "".join(chunks)
 
 
 def _jsonrpc_ok(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -585,9 +659,20 @@ def _tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _write_message(stream: TextIO, payload: dict[str, Any], *, framed: bool) -> None:
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    encoded_bytes = encoded.encode("utf-8")
+    raw_out = getattr(stream, "buffer", None)
+    if raw_out is not None and hasattr(raw_out, "write"):
+        stream.flush()
+        if framed:
+            header = f"Content-Length: {len(encoded_bytes)}\r\n\r\n".encode("ascii")
+            raw_out.write(header + encoded_bytes)
+        else:
+            raw_out.write(encoded_bytes + b"\n")
+        raw_out.flush()
+        return
+
     if framed:
-        byte_len = len(encoded.encode("utf-8"))
-        stream.write(f"Content-Length: {byte_len}\r\n\r\n{encoded}")
+        stream.write(f"Content-Length: {len(encoded_bytes)}\r\n\r\n{encoded}")
     else:
         stream.write(encoded + "\n")
     stream.flush()

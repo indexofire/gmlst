@@ -54,6 +54,7 @@ from gmlst.commands.scheme_render import (
     render_scheme_show_table,
 )
 from gmlst.commands.scheme_update import cmd_update
+from gmlst.database._cache_sync import scheme_lock
 from gmlst.database.cache import DatabaseCache
 from gmlst.database.providers import AVAILABLE_PROVIDERS
 from gmlst.fasta_io import count_profile_rows
@@ -783,12 +784,13 @@ def cmd_remove(
         )
         sys.exit(1)
 
-    with _locked_local_catalog(cache):
+    with _locked_local_catalog(cache), scheme_lock(cache, scheme, provider):
         try:
             shutil.rmtree(scheme_path)
         except OSError as exc:
             err_console.print(f"[red]Error:[/red] Failed to remove '{scheme}': {exc}")
             sys.exit(1)
+        cache.prune_scheme_indexes(scheme, provider=provider)
         if provider == "local":
             try:
                 _remove_from_local_catalog(cache, scheme)

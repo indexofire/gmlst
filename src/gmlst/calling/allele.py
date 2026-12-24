@@ -17,6 +17,7 @@ from gmlst.calling.fragment_join import join_locus_fragments
 MIN_IDENTITY: float = 95.0
 MIN_COVERAGE: float = 0.95
 MIN_DEPTH: float = 10.0  # for FASTQ only
+MIN_NOVEL_IDENTITY: float = 70.0
 
 
 @dataclass
@@ -45,6 +46,7 @@ def call_best_allele(
     min_identity: float = MIN_IDENTITY,
     min_coverage: float = MIN_COVERAGE,
     min_depth: float = MIN_DEPTH,
+    min_novel_identity: float = MIN_NOVEL_IDENTITY,
     fragments: list[AlleleMatch] | None = None,
     min_join_overlap: int = 10,
 ) -> LocusCall:
@@ -109,16 +111,20 @@ def call_best_allele(
                 min_identity=min_identity,
                 min_coverage=min_coverage,
                 min_depth=min_depth,
+                min_novel_identity=min_novel_identity,
             )
             if retry.call_type != "missing" and retry.best_match is joined.synthetic:
                 retry.fragments = joined.fragment_coords
                 return retry
-        # Full-coverage, depth-eligible hits below min_identity represent
-        # divergent novel alleles rather than truncated partial hits.
+        # Full-coverage, depth-eligible hits below min_identity (above the
+        # novel identity floor) represent divergent novel alleles rather than
+        # truncated partial hits or low-identity alignment noise.
         novel_candidates = [
             m
             for m in matches
-            if m.coverage >= min_coverage and (m.depth is None or m.depth >= min_depth)
+            if m.coverage >= min_coverage
+            and m.identity >= min_novel_identity
+            and (m.depth is None or m.depth >= min_depth)
         ]
         if novel_candidates:
             best = _rank_matches(novel_candidates)[0]
@@ -249,6 +255,7 @@ def call_all_loci(
     min_identity: float = MIN_IDENTITY,
     min_coverage: float = MIN_COVERAGE,
     min_depth: float = MIN_DEPTH,
+    min_novel_identity: float = MIN_NOVEL_IDENTITY,
     min_join_overlap: int = 10,
 ) -> dict[str, LocusCall]:
     """Call every locus in *loci* from an :class:`AlignmentResult`.
@@ -266,6 +273,7 @@ def call_all_loci(
             min_identity=min_identity,
             min_coverage=min_coverage,
             min_depth=min_depth,
+            min_novel_identity=min_novel_identity,
             fragments=result.fragments_for(locus),
             min_join_overlap=min_join_overlap,
         )
@@ -286,15 +294,23 @@ def call_all_loci(
 
 
 def _rank_matches(matches: list[AlleleMatch]) -> list[AlleleMatch]:
-    """Sort matches best-first by identity, coverage, then score/depth.
+    """Sort matches best-first by exactness, full coverage, identity, coverage, score.
 
-    Identity leads so that a full-length exact match cannot be displaced by a
-    longer, slightly imperfect allele whose extra aligned bases give it a
-    higher BLAST bitscore.
+    Full-length exact matches lead so a longer imperfect allele with a higher
+    bitscore cannot displace them; full-coverage hits precede truncated hits so
+    a 100%-identical clipped hit (``coverage < 1.0``, classified as ``partial``)
+    cannot displace a full-length ``closest`` hit.
     """
     return sorted(
         matches,
-        key=lambda m: (m.identity, m.coverage, m.score, m.depth or 0.0),
+        key=lambda m: (
+            m.identity == 100.0 and m.coverage >= 1.0,
+            m.coverage >= 1.0,
+            m.identity,
+            m.coverage,
+            m.score,
+            m.depth or 0.0,
+        ),
         reverse=True,
     )
 

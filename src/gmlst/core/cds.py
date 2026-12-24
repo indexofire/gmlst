@@ -148,6 +148,7 @@ def predict_cds_genes_impl(
     predictor = ProdigalPredictor(
         tool="pyrodigal",
         mode=cds_prediction_mode,
+        max_gene_len=None,
         training_file=cds_training_file,
         closed_ends=cds_closed_ends,
         enable_fallback=True,

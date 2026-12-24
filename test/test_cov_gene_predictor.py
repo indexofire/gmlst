@@ -492,3 +492,65 @@ def test_fallback_predict_whole_sliced_and_short_contigs(tmp_path: Path) -> None
     assert (win1.partial_begin, win1.partial_end) == (False, True)
     assert (win2.contig_id, win2.start, win2.end) == ("long_contig", 201, 400)
     assert (win2.partial_begin, win2.partial_end) == (True, True)
+
+
+def test_long_gene_over_5kb_retained_when_uncapped_and_filtered_when_capped(
+    tmp_path: Path,
+) -> None:
+    """Valid >5 kb bacterial ORFs must be kept when max_gene_len is None."""
+    rng = random.Random(99)
+    sense_codons = [
+        "GCT",
+        "GCC",
+        "GAA",
+        "GAG",
+        "CTG",
+        "AAA",
+        "ATC",
+        "GGT",
+        "CCG",
+        "GAC",
+        "TTC",
+        "CAG",
+        "CGT",
+        "AGC",
+        "ACC",
+        "GTG",
+    ]
+    # Build a 6,006 bp ORF (ATG + 2000 sense codons + TAA) flanked by RBS/spacer.
+    long_orf = "ATG" + "".join(rng.choice(sense_codons) for _ in range(2000)) + "TAA"
+    assert len(long_orf) == 6006
+    contig = "AAGGAGTTTTTT" + long_orf + "TTACGTACGTTT"
+
+    sample = tmp_path / "long_gene.fna"
+    sample.write_text(f">c1\n{contig}\n", encoding="utf-8")
+
+    # Uncapped default (max_gene_len=None) keeps the >5 kb gene.
+    uncapped = gp.ProdigalPredictor(tool="pyrodigal", mode="meta")
+    uncapped_genes = uncapped.predict(sample, "s1")
+    assert any(len(g.sequence) > 5000 for g in uncapped_genes)
+
+    # Explicit int cap preserves backward compatibility and filters it out.
+    capped = gp.ProdigalPredictor(tool="pyrodigal", mode="meta", max_gene_len=5000)
+    capped_genes = capped.predict(sample, "s1")
+    assert all(len(g.sequence) <= 5000 for g in capped_genes)
+
+    # Prodigal CLI parser also respects max_gene_len=None vs explicit int.
+    genes_fna = tmp_path / "prodigal_out.fna"
+    genes_fna.write_text(
+        f">c1_1 # 13 # 6018 # 1 # ID=1_1;partial=00\n{long_orf}\n",
+        encoding="utf-8",
+    )
+    assert len(uncapped._parse_predicted_genes(genes_fna, "s1")) == 1
+    assert len(capped._parse_predicted_genes(genes_fna, "s1")) == 0
+
+    # cds.predict_cds_genes_impl retains >5 kb genes.
+    from gmlst.core.cds import predict_cds_genes_impl
+
+    cds_genes = predict_cds_genes_impl(
+        sample,
+        cds_prediction_mode="meta",
+        cds_training_file=None,
+        cds_closed_ends=False,
+    )
+    assert any(len(g.sequence) > 5000 for g in cds_genes)

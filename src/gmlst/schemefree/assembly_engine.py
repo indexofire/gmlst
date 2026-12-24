@@ -16,23 +16,36 @@ _FALLBACK_CHUNK_SIZE = 1000
 
 
 class MegahitAssembler:
-    """Assemble FASTQ reads into contigs for tgMLST, with a no-tool fallback."""
+    """Assemble FASTQ reads into contigs for tgMLST, with optional fallback."""
 
     def __init__(
         self,
         min_contig_len: int = 500,
         preset: str = "meta-sensitive",
         megahit_bin: str = "megahit",
-        enable_fallback: bool = True,
+        allow_fallback: bool = False,
         retries: int = 1,
         timeout_sec: float | None = 600.0,
+        *,
+        enable_fallback: bool | None = None,
     ) -> None:
         self.min_contig_len = min_contig_len
         self.preset = preset
         self.megahit_bin = megahit_bin
-        self.enable_fallback = enable_fallback
+        self.allow_fallback = (
+            enable_fallback if enable_fallback is not None else allow_fallback
+        )
         self.retries = max(1, retries)
         self.timeout_sec = timeout_sec
+
+    @property
+    def enable_fallback(self) -> bool:
+        """Backwards-compatible alias for :attr:`allow_fallback`."""
+        return self.allow_fallback
+
+    @enable_fallback.setter
+    def enable_fallback(self, value: bool) -> None:
+        self.allow_fallback = value
 
     def assemble(
         self,
@@ -45,17 +58,19 @@ class MegahitAssembler:
     ) -> Path:
         """Assemble one sample (single-end or paired-end), returning contigs FASTA.
 
-        Runs megahit (with retries and a timeout); falls back to a
-        read-filtering/pseudo-assembly when megahit is missing, fails, or
-        produces empty output — unless fallback is disabled, in which case
-        errors propagate.
+        Runs megahit (with retries and a timeout). Raises ``RuntimeError`` (or
+        the underlying subprocess error) when megahit is missing, fails, or
+        produces empty output unless ``allow_fallback=True`` is explicitly set.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
 
         if shutil.which(self.megahit_bin) is None:
-            if self.enable_fallback:
+            if self.allow_fallback:
                 return self._fallback_assemble(sample_path, sample_id, output_dir)
-            raise ImportError("megahit is required for schemefree FASTQ assembly")
+            raise RuntimeError(
+                f"megahit executable '{self.megahit_bin}' not found in PATH; "
+                "install megahit for schemefree FASTQ assembly"
+            )
 
         sample_tmp = Path(tempfile.mkdtemp(prefix="megahit_", dir=output_dir))
         # MEGAHIT refuses to run when its -o directory already exists.
@@ -104,7 +119,7 @@ class MegahitAssembler:
                     last_error = err
                     continue
 
-            if not self.enable_fallback:
+            if not self.allow_fallback:
                 if last_error is not None:
                     raise last_error
                 raise RuntimeError(f"megahit failed for sample {sample_id}")

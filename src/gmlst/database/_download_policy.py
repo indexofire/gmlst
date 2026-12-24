@@ -91,6 +91,13 @@ def _extract_error_message(exc: BaseException) -> str:
     return " ".join(msg.split())[:240]
 
 
+def _is_download_complete(path: Path) -> bool:
+    """Return True when *path* is non-empty and has no ``.aria2`` partial sidecar."""
+    return (
+        path.exists() and path.stat().st_size > 0 and not Path(f"{path}.aria2").exists()
+    )
+
+
 def _cleanup_partial_download(dest: Path, *, backend: str) -> None:
     """Remove partial download output unless managed atomically or by aria2c."""
     if backend == "aria2c":

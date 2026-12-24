@@ -125,7 +125,7 @@ class ProdigalPredictor:
         tool: str = "pyrodigal",
         mode: str = "meta",
         min_gene_len: int = 100,
-        max_gene_len: int = 5000,
+        max_gene_len: int | None = None,
         training_file: Path | str | None = None,
         training_info_bytes: bytes | None = None,
         closed_ends: bool = False,
@@ -387,7 +387,7 @@ class ProdigalPredictor:
             for gene in predicted_genes:
                 sequence = gene.sequence().upper()
                 seq_len = len(sequence)
-                if seq_len < min_len or seq_len > max_len:
+                if seq_len < min_len or (max_len is not None and seq_len > max_len):
                     continue
                 genes.append(
                     PredictedGene(
@@ -411,7 +411,9 @@ class ProdigalPredictor:
         genes: list[PredictedGene] = []
         for index, record in enumerate(FastaReader(genes_fna).records(), start=1):
             seq = record.sequence
-            if len(seq) < self.min_gene_len or len(seq) > self.max_gene_len:
+            if len(seq) < self.min_gene_len or (
+                self.max_gene_len is not None and len(seq) > self.max_gene_len
+            ):
                 continue
             header_parts = [part.strip() for part in record.header.split("#")]
             contig_id = header_parts[0] if header_parts else None
@@ -469,15 +471,15 @@ class ProdigalPredictor:
     ) -> list[PredictedGene]:
         genes: list[PredictedGene] = []
         index = 1
+        effective_max = (
+            self.max_gene_len
+            if self.max_gene_len is not None
+            else _FALLBACK_WINDOW_SIZE
+        )
         for record in FastaReader(sample_path).records():
             sequence = record.sequence
-            window = max(
-                self.min_gene_len, min(_FALLBACK_WINDOW_SIZE, self.max_gene_len)
-            )
-            if (
-                len(sequence) <= self.max_gene_len
-                and len(sequence) >= self.min_gene_len
-            ):
+            window = max(self.min_gene_len, min(_FALLBACK_WINDOW_SIZE, effective_max))
+            if len(sequence) <= effective_max and len(sequence) >= self.min_gene_len:
                 genes.append(
                     PredictedGene(
                         sample_id=sample_id,

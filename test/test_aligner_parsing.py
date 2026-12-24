@@ -94,8 +94,12 @@ class TestParseBlastOutput:
         self._write_blast(
             blast,
             [
-                self._make_row("arcC_1", pident=98.0, length=400, qlen=480),
-                self._make_row("arcC_1", pident=98.0, length=460, qlen=480),
+                self._make_row(
+                    "arcC_1", pident=98.0, length=400, qlen=480, qstart=1, qend=400
+                ),
+                self._make_row(
+                    "arcC_1", pident=98.0, length=460, qlen=480, qstart=1, qend=460
+                ),
             ],
         )
         matches, _fragments = _parse_blast_output(blast, self.loci)
@@ -196,6 +200,43 @@ class TestParseBlastOutput:
         assert len(matches) == 2
         loci_found = {m.locus for m in matches}
         assert loci_found == {"arcC", "aroE"}
+
+    def test_query_gaps_do_not_inflate_coverage_above_aligned_span(
+        self, tmp_path: Path
+    ) -> None:
+        """Query gaps increase aln_len > qlen, but coverage must reflect query span."""
+        blast = tmp_path / "gapped.tsv"
+        self._write_blast(
+            blast,
+            [
+                # 96 of 100 query bp aligned, with 9 query gap columns -> aln_len=105.
+                self._make_row(
+                    "arcC_1",
+                    pident=91.4,
+                    length=105,
+                    qlen=100,
+                    qstart=1,
+                    qend=96,
+                    sstart=1,
+                    send=105,
+                ),
+                # Full 100 query bp aligned, with 5 query gaps -> aln_len=105, cov=1.0.
+                self._make_row(
+                    "aroE_1",
+                    pident=95.2,
+                    length=105,
+                    qlen=100,
+                    qstart=1,
+                    qend=100,
+                    sstart=1,
+                    send=105,
+                ),
+            ],
+        )
+        matches, _fragments = _parse_blast_output(blast, self.loci)
+        by_locus = {m.locus: m for m in matches}
+        assert by_locus["arcC"].coverage == pytest.approx(0.96)
+        assert by_locus["aroE"].coverage == pytest.approx(1.0)
 
 
 if __name__ == "__main__":

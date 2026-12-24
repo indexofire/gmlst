@@ -173,7 +173,7 @@ class TestJointAlignment:
         assert call.best_match.coverage < 0.95
         assert call.fragments is None
 
-    def test_opposite_strand_second_fragment_stays_partial(
+    def test_opposite_strand_cross_contig_reconstructs_exact(
         self, backend_cls: type, tmp_path: Path
     ) -> None:
         scheme = _build_scheme(tmp_path, ALLELE, ALLELE_2)
@@ -183,6 +183,30 @@ class TestJointAlignment:
             {
                 "cA": FLANK_L + ALLELE[:260],
                 "cB": _revcomp(ALLELE[200:]) + FLANK_R,
+            },
+            tmp_path,
+        )
+        assert call.call_type == "exact"
+        assert call.allele_id == "1"
+        assert call.best_match is not None
+        assert call.best_match.sequence == ALLELE
+        assert call.fragments is not None
+        assert len(call.fragments) == 2
+
+    def test_opposite_strand_same_contig_stays_partial(
+        self, backend_cls: type, tmp_path: Path
+    ) -> None:
+        scheme = _build_scheme(tmp_path, ALLELE, ALLELE_2)
+        spacer = _random_seq(808, 300)
+        call = _type_contigs(
+            backend_cls,
+            scheme,
+            {
+                "cA": FLANK_L
+                + ALLELE[:260]
+                + spacer
+                + _revcomp(ALLELE[200:])
+                + FLANK_R,
             },
             tmp_path,
         )

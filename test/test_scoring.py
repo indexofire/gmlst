@@ -194,3 +194,76 @@ def test_cli_typing_minscore_option_is_plumbed(tmp_path: Path, monkeypatch) -> N
 
     assert result.exit_code == 0, result.output
     assert captured.get("minscore") == 60.0
+
+
+# ---------------------------------------------------------------------------
+# chewBBACA failure-category demotion in scoring (P0-6)
+# ---------------------------------------------------------------------------
+
+
+def test_chew_failure_categories_score_zero_and_prevent_perfect() -> None:
+    failure_codes = (
+        "LNF",
+        "ASM",
+        "ALM",
+        "PLOT5",
+        "PLOT3",
+        "NIPH",
+        "NIPHEM",
+        "EXC",
+        "PAMA",
+        "LOTSC",
+    )
+    exact_call = _call(locus="a", call_type="exact", confidence=1.0)
+    for code in failure_codes:
+        assert locus_score(exact_call, chew_code=code) == 0.0
+
+        res = STResult(
+            sample_id="s1",
+            scheme="cg_demo",
+            st=1,
+            locus_calls={
+                "a": _call(locus="a", call_type="exact", confidence=1.0),
+                "b": _call(locus="b", call_type="exact", confidence=1.0),
+            },
+            call_policy="chewbbaca",
+            chew_style_calls={"a": code, "b": "1"},
+        )
+        scored = score_result(res)
+        assert scored.score == 50.0
+        if code in ("NIPH", "NIPHEM"):
+            assert scored.status == "MIXED"
+        else:
+            assert scored.status == "MISSING"
+
+    # All loci demoted -> 0.0 / BAD.
+    all_demoted = STResult(
+        sample_id="s2",
+        scheme="cg_demo",
+        st=1,
+        locus_calls={
+            "a": _call(locus="a", call_type="exact", confidence=1.0),
+            "b": _call(locus="b", call_type="exact", confidence=1.0),
+        },
+        call_policy="chewbbaca",
+        chew_style_calls={"a": "LNF", "b": "ASM"},
+    )
+    demoted_scored = score_result(all_demoted)
+    assert demoted_scored.score == 0.0
+    assert demoted_scored.status == "BAD"
+
+    # Non-failure chew calls preserve exact 100.0 / PERFECT.
+    clean = STResult(
+        sample_id="s3",
+        scheme="cg_demo",
+        st=1,
+        locus_calls={
+            "a": _call(locus="a", call_type="exact", confidence=1.0),
+            "b": _call(locus="b", call_type="exact", confidence=1.0),
+        },
+        call_policy="chewbbaca",
+        chew_style_calls={"a": "1", "b": "2"},
+    )
+    clean_scored = score_result(clean)
+    assert clean_scored.score == 100.0
+    assert clean_scored.status == "PERFECT"

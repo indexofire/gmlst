@@ -140,3 +140,27 @@ def test_prepare_sample_inputs_pairs_distinct_cross_dir_and_keeps_unknown_ext(
         SampleInput.from_fastq_pair(b_r1, b_r2, "S2"),
         unknown,
     ]
+
+
+def test_prepare_sample_inputs_sra_numeric_pairs_strip_mate_suffix(
+    tmp_path: Path,
+) -> None:
+    srr_r1 = tmp_path / "SRR123_1.fastq.gz"
+    srr_r2 = tmp_path / "SRR123_2.fastq.gz"
+    err_r1 = tmp_path / "ERR456.1.fq.gz"
+    err_r2 = tmp_path / "ERR456.2.fq.gz"
+    illumina_r1 = tmp_path / "22VPA0001_S1_L001_R1_001.fastq.gz"
+    illumina_r2 = tmp_path / "22VPA0001_S1_L001_R2_001.fastq.gz"
+    unpaired = tmp_path / "isolate_1.fastq.gz"
+
+    prepared = prepare_sample_inputs(
+        [srr_r1, srr_r2, err_r1, err_r2, illumina_r1, illumina_r2, unpaired]
+    )
+
+    assert prepared == [
+        SampleInput.from_fastq_pair(srr_r1, srr_r2, "SRR123"),
+        SampleInput.from_fastq_pair(err_r1, err_r2, "ERR456"),
+        SampleInput.from_fastq_pair(illumina_r1, illumina_r2, "22VPA0001"),
+        unpaired,
+    ]
+    assert SampleInput.from_path(unpaired).sample_id == "isolate_1"

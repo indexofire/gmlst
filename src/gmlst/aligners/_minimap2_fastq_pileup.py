@@ -34,7 +34,10 @@ _BASE_BYTES = np.frombuffer(b"ACGT", dtype=np.uint8)
 _MIN_BASE_QUAL_ORD = 48  # Phred Q15 (ASCII 33 + 15)
 _HET_MIN_READS = 5
 _HET_MIN_FRAC = 0.25
+_MAX_PHASE_TIED_SITES = 4
 _CLOSEST_ALLELE_CHUNK = 4096
+_NEARBY_LEN_MAX_DIFF = 15
+_NEARBY_LEN_TOP_N = 32
 _BUCKET_MAX_POS = 100_000  # 500k int32 slots = 2 MB/bucket (<= 4 MB bincount temp)
 _BUCKET_FLUSH_BASES = 262_144
 _GLOBAL_FLUSH_BASES = 2_000_000  # <= ~4 MB span buffer across all buckets
@@ -144,8 +147,10 @@ def find_closest_allele(
                         if matches > best_matches:
                             best_matches = matches
                             best_aid = aid
+                            if best_matches == cons_len:
+                                return best_aid, 100.0
             if best_aid is not None:
-                return best_aid, best_matches * 100.0 / cons_len
+                best_id = best_matches * 100.0 / cons_len
         else:
             best_matches = -1
             for aid, seq in same_len:
@@ -153,14 +158,41 @@ def find_closest_allele(
                 if matches > best_matches:
                     best_matches = matches
                     best_aid = aid
+                    if best_matches == cons_len:
+                        return best_aid, 100.0
             if best_aid is not None:
-                return best_aid, best_matches * 100.0 / cons_len
+                best_id = best_matches * 100.0 / cons_len
+
+        # When same-length alleles do not yield an exact 100% match, also
+        # compare nearby-length alleles so a 1-bp indel allele with ~99.8%
+        # identity beats a divergent same-length allele.
+        nearby = [
+            (aid, seq)
+            for aid, seq in aid_map.items()
+            if 0 < abs(len(seq) - cons_len) <= _NEARBY_LEN_MAX_DIFF
+        ]
+        nearby.sort(key=lambda item: abs(len(item[1]) - cons_len))
+        for aid, seq in nearby[:_NEARBY_LEN_TOP_N]:
+            upper = 200.0 * min(cons_len, len(seq)) / (cons_len + len(seq))
+            if upper <= best_id:
+                continue
+            ident = (
+                SequenceMatcher(None, consensus, seq, autojunk=False).ratio() * 100.0
+            )
+            if ident > best_id:
+                best_id = ident
+                best_aid = aid
+        if best_aid is not None:
+            return best_aid, best_id
 
     length_sorted = sorted(
         aid_map.items(), key=lambda item: abs(len(item[1]) - cons_len)
     )
     for aid, seq in length_sorted[:64]:
-        ident = SequenceMatcher(None, consensus, seq).ratio() * 100.0
+        upper = 200.0 * min(cons_len, len(seq)) / (cons_len + len(seq))
+        if upper <= best_id:
+            continue
+        ident = SequenceMatcher(None, consensus, seq, autojunk=False).ratio() * 100.0
         if ident > best_id:
             best_id = ident
             best_aid = aid
@@ -255,7 +287,7 @@ def build_locus_matches(
     best_cnt = arr[np.arange(loc_len), best_idx]
     rem = (tot - arr[:, 4]) - best_cnt
     het_cand_mask = is_base & (rem >= _HET_MIN_READS) & (rem >= tot * _HET_MIN_FRAC)
-    het_updates: list[tuple[int, int]] = []
+    het_updates: list[tuple[int, int, bool]] = []
     if het_cand_mask.any():
         for pos_i in np.flatnonzero(het_cand_mask):
             p = int(pos_i)
@@ -271,11 +303,12 @@ def build_locus_matches(
                     second_cnt = cnt_j
                     second_idx = j
             if second_cnt >= _HET_MIN_READS and second_cnt / t >= _HET_MIN_FRAC:
-                het_updates.append((p, int(_BASE_BYTES[second_idx])))
+                is_tied = second_cnt == int(arr[p, b])
+                het_updates.append((p, int(_BASE_BYTES[second_idx]), is_tied))
 
     if het_updates:
         minor_bytes = major_bytes.copy()
-        for p, mb in het_updates:
+        for p, mb, _is_tied in het_updates:
             minor_bytes[p] = mb
         minor_seq = _materialize_consensus(minor_bytes, keep, ins_events)
         minor_aid = seq_to_id.get(minor_seq)
@@ -285,8 +318,8 @@ def build_locus_matches(
                     locus=locus,
                     allele_id=major_aid,
                     identity=100.0,
-                    coverage=1.0,
-                    score=100.0 * mean_depth,
+                    coverage=cov_frac,
+                    score=100.0 * cov_frac * mean_depth,
                     depth=mean_depth,
                     alignment_length=len(major_seq),
                     sequence=major_seq,
@@ -295,13 +328,63 @@ def build_locus_matches(
                     locus=locus,
                     allele_id=minor_aid,
                     identity=100.0,
-                    coverage=1.0,
-                    score=99.0 * mean_depth,
+                    coverage=cov_frac,
+                    score=99.0 * cov_frac * mean_depth,
                     depth=mean_depth,
                     alignment_length=len(minor_seq),
                     sequence=minor_seq,
                 ),
             ]
+
+        tied_positions = [p for p, _mb, is_tied in het_updates if is_tied]
+        if tied_positions and len(het_updates) >= 2:
+            # Exact 50/50 ties have arbitrary alphabetical tie-breaking from
+            # np.argmax. When multiple het sites exist, probe alternative phase
+            # assignments of tied sites for a known allele pair; if none match,
+            # mask tied sites to 'N' instead of fabricating a chimeric allele.
+            all_tied = len(tied_positions) == len(het_updates)
+            free_tied = tied_positions[1:] if all_tied else tied_positions
+            if len(free_tied) <= _MAX_PHASE_TIED_SITES:
+                for mask in range(1, 1 << len(free_tied)):
+                    cand_a = major_bytes.copy()
+                    cand_b = minor_bytes.copy()
+                    for bit_idx, pos in enumerate(free_tied):
+                        if mask & (1 << bit_idx):
+                            cand_a[pos], cand_b[pos] = cand_b[pos], cand_a[pos]
+                    seq_a = _materialize_consensus(cand_a, keep, ins_events)
+                    aid_a = seq_to_id.get(seq_a)
+                    if aid_a is None:
+                        continue
+                    seq_b = _materialize_consensus(cand_b, keep, ins_events)
+                    aid_b = seq_to_id.get(seq_b)
+                    if aid_b is not None and aid_a != aid_b:
+                        return [
+                            AlleleMatch(
+                                locus=locus,
+                                allele_id=aid_a,
+                                identity=100.0,
+                                coverage=cov_frac,
+                                score=100.0 * cov_frac * mean_depth,
+                                depth=mean_depth,
+                                alignment_length=len(seq_a),
+                                sequence=seq_a,
+                            ),
+                            AlleleMatch(
+                                locus=locus,
+                                allele_id=aid_b,
+                                identity=100.0,
+                                coverage=cov_frac,
+                                score=99.0 * cov_frac * mean_depth,
+                                depth=mean_depth,
+                                alignment_length=len(seq_b),
+                                sequence=seq_b,
+                            ),
+                        ]
+
+            for pos in tied_positions:
+                major_bytes[pos] = 78  # ord("N")
+            major_seq = _materialize_consensus(major_bytes, keep, ins_events)
+            major_aid = seq_to_id.get(major_seq)
 
     if major_aid is not None:
         return [
@@ -309,8 +392,8 @@ def build_locus_matches(
                 locus=locus,
                 allele_id=major_aid,
                 identity=100.0,
-                coverage=1.0,
-                score=100.0 * mean_depth,
+                coverage=cov_frac,
+                score=100.0 * cov_frac * mean_depth,
                 depth=mean_depth,
                 alignment_length=len(major_seq),
                 sequence=major_seq,

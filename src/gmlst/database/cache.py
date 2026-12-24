@@ -24,6 +24,7 @@ is still empty.
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +113,44 @@ class DatabaseCache:
         idx = self.root / "_indexes" / provider / backend / scheme_name
         idx.mkdir(parents=True, exist_ok=True)
         return idx
+
+    def prune_scheme_indexes(self, name: str, provider: str = "pubmlst") -> list[Path]:
+        """Remove all cached aligner/prefilter index directories for a scheme.
+
+        Indexes live under ``<cache_root>/_indexes/<provider>/<backend>/<name>``.
+        Returns the list of removed index directories.
+        """
+        _validate_scheme_identifier(name, "scheme name")
+        _validate_scheme_identifier(provider, "provider")
+        provider_indexes = self.root / "_indexes" / provider
+        if not provider_indexes.is_dir():
+            return []
+
+        resolved_root = self.root.resolve()
+        removed: list[Path] = []
+        for backend_dir in sorted(provider_indexes.iterdir()):
+            if not backend_dir.is_dir():
+                continue
+            target = backend_dir / name
+            if not target.exists() and not target.is_symlink():
+                continue
+            resolved_target = target.resolve()
+            try:
+                resolved_target.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Refusing to delete index path outside cache root: "
+                    f"{resolved_target}"
+                ) from exc
+            try:
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink(missing_ok=True)
+                removed.append(target)
+            except OSError as exc:
+                logger.warning("Failed to prune index directory %s: %s", target, exc)
+        return removed
 
     # ------------------------------------------------------------------
     # Ensure / update / load / list

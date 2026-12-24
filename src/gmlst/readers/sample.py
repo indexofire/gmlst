@@ -135,7 +135,11 @@ def prepare_sample_inputs(samples: list[Path]) -> list[Path | SampleInput]:
         mates = mates_by_key.setdefault(pair_key, {})
         existing_mate = mates.get(mate)
         if existing_mate is not None:
-            sample_id = SampleInput.from_path(sample).sample_id
+            sample_id = (
+                _normalize_fastq_sample_id(stem)
+                if stem
+                else SampleInput.from_path(sample).sample_id
+            )
             raise ValueError(
                 f"Duplicate FASTQ mate {mate} for sample_id '{sample_id}': "
                 f"'{existing_mate}' and '{sample}'"
@@ -164,7 +168,12 @@ def prepare_sample_inputs(samples: list[Path]) -> list[Path | SampleInput]:
             if pair_key not in emitted_keys:
                 r1 = mates_by_key[pair_key]["1"]
                 r2 = mates_by_key[pair_key]["2"]
-                sample_id = SampleInput.from_path(r1).sample_id
+                pair_base = pair_key[1]
+                sample_id = (
+                    _normalize_fastq_sample_id(pair_base)
+                    if pair_base
+                    else SampleInput.from_path(r1).sample_id
+                )
                 prepared.append(SampleInput.from_fastq_pair(r1, r2, sample_id))
                 emitted_keys.add(pair_key)
             continue

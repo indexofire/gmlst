@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -343,15 +345,46 @@ def test_download_scheme_removes_stale_temp_files_on_success(
         lambda _url, dest, **_kwargs: dest.write_text("ST\tabc\tdef\n1\t1\t1\n"),
     )
 
-    (tmp_path / "removed_locus.tfa.tmp").write_text("stale from failed run")
-    (tmp_path / "abc.tfa.aria2").write_text("stale aria2 control file")
+    stale_tmp = tmp_path / "removed_locus.tfa.tmp"
+    stale_aria = tmp_path / "abc.tfa.aria2"
+    fresh_tmp = tmp_path / "in_flight.tfa.tmp"
+    fresh_aria = tmp_path / "in_flight.tfa.aria2"
+    stale_tmp.write_text("stale from failed run")
+    stale_aria.write_text("stale aria2 control file")
+    fresh_tmp.write_text("active peer staging file")
+    fresh_aria.write_text("active peer aria2 control file")
+    old_mtime = time.time() - 7200.0
+    os.utime(stale_tmp, (old_mtime, old_mtime))
+    os.utime(stale_aria, (old_mtime, old_mtime))
 
     provider.download_scheme("demo_1", tmp_path)
 
-    assert not (tmp_path / "removed_locus.tfa.tmp").exists()
-    assert not (tmp_path / "abc.tfa.aria2").exists()
+    assert not stale_tmp.exists()
+    assert not stale_aria.exists()
+    assert fresh_tmp.exists()
+    assert fresh_aria.exists()
     assert (tmp_path / "abc.tfa").exists()
     assert (tmp_path / "demo_1.txt").exists()
+
+
+def test_sweep_stale_temp_files_respects_grace_period(tmp_path: Path) -> None:
+    old_tmp = tmp_path / "old.tfa.tmp"
+    old_aria = tmp_path / "old.tfa.aria2"
+    recent_tmp = tmp_path / "recent.tfa.tmp"
+    recent_aria = tmp_path / "recent.tfa.aria2"
+    for path in (old_tmp, old_aria, recent_tmp, recent_aria):
+        path.write_text("data")
+
+    expired = time.time() - 3700.0
+    os.utime(old_tmp, (expired, expired))
+    os.utime(old_aria, (expired, expired))
+
+    bigsdb._sweep_stale_temp_files(tmp_path)
+
+    assert not old_tmp.exists()
+    assert not old_aria.exists()
+    assert recent_tmp.exists()
+    assert recent_aria.exists()
 
 
 def test_update_scheme_cleans_locus_tmp_files_on_verification_failure(

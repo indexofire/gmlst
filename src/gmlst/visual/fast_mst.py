@@ -68,6 +68,7 @@ def _import_numba() -> Any:
 
 
 _NUMBA = _import_numba()
+_PRANGE: Any = _NUMBA.prange if _NUMBA is not None else range
 _logger = logging.getLogger(__name__)
 _NUMBA_WARNING_EMITTED = False
 
@@ -277,71 +278,86 @@ def parse_packed_table(
     )
 
 
-def _numba_kernel(numba: Any) -> Any:
-    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
-    def kernel(codes: np.ndarray, out: np.ndarray, block: int) -> None:
-        n, locus_count = codes.shape
-        blocks = (n + block - 1) // block
-        for block_index in numba.prange(blocks):
-            start = block_index * block
-            stop = min(start + block, n)
-            for left in range(start, stop):
-                left_codes = codes[left]
-                for right in range(left + 1, n):
-                    right_codes = codes[right]
-                    differences = 0
-                    comparable = 0
-                    for locus in range(locus_count):
-                        a = left_codes[locus]
-                        b = right_codes[locus]
-                        if a and b:
-                            comparable += 1
-                            if a != b:
-                                differences += 1
-                    if comparable > 0:
-                        value = (differences + 0.01) * locus_count / (comparable + 0.01)
-                    else:
-                        value = float(locus_count)
-                    out[left, right] = value
-                    out[right, left] = value
+def _pairwise_distance_kernel_impl(
+    codes: np.ndarray,
+    out: np.ndarray,
+    block: int,
+) -> None:
+    n, locus_count = codes.shape
+    blocks = (n + block - 1) // block
+    for block_index in _PRANGE(blocks):
+        start = block_index * block
+        stop = min(start + block, n)
+        for left in range(start, stop):
+            left_codes = codes[left]
+            for right in range(left + 1, n):
+                right_codes = codes[right]
+                differences = 0
+                comparable = 0
+                for locus in range(locus_count):
+                    a = left_codes[locus]
+                    b = right_codes[locus]
+                    if a and b:
+                        comparable += 1
+                        if a != b:
+                            differences += 1
+                if comparable > 0:
+                    value = (differences + 0.01) * locus_count / (comparable + 0.01)
+                else:
+                    value = float(locus_count)
+                out[left, right] = value
+                out[right, left] = value
 
-    return kernel
+
+def _numba_kernel(numba: Any) -> Any:
+    global _PRANGE
+    _PRANGE = numba.prange
+    return numba.njit(parallel=True, cache=True, boundscheck=False, nogil=True)(
+        _pairwise_distance_kernel_impl
+    )
+
+
+def _packed_pairwise_distance_kernel_impl(
+    codes: np.ndarray,
+    out: np.ndarray,
+    block: int,
+) -> None:
+    n, locus_count = codes.shape
+    blocks = (n + block - 1) // block
+    for block_index in _PRANGE(blocks):
+        start = block_index * block
+        stop = min(start + block, n)
+        for left in range(start, stop):
+            left_codes = codes[left]
+            for right in range(left + 1, n):
+                right_codes = codes[right]
+                differences = 0
+                comparable = 0
+                for locus in range(locus_count):
+                    a = left_codes[locus]
+                    b = right_codes[locus]
+                    if a and b:
+                        comparable += 1
+                        if a != b:
+                            differences += 1
+                if comparable > 0:
+                    value = (differences + 0.01) * locus_count / (comparable + 0.01)
+                else:
+                    value = float(locus_count)
+                rounded = np.int32(np.rint(value))
+                trunc = np.int32(value)
+                packed = np.int32((rounded << 1) | (rounded - trunc))
+                out[left, right] = packed
+                out[right, left] = packed
 
 
 def _packed_numba_kernel(numba: Any) -> Any:
     """Fused float64 distance kernel packing ``(rint << 1) | (rint - trunc)``."""
-
-    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
-    def kernel(codes: np.ndarray, out: np.ndarray, block: int) -> None:
-        n, locus_count = codes.shape
-        blocks = (n + block - 1) // block
-        for block_index in numba.prange(blocks):
-            start = block_index * block
-            stop = min(start + block, n)
-            for left in range(start, stop):
-                left_codes = codes[left]
-                for right in range(left + 1, n):
-                    right_codes = codes[right]
-                    differences = 0
-                    comparable = 0
-                    for locus in range(locus_count):
-                        a = left_codes[locus]
-                        b = right_codes[locus]
-                        if a and b:
-                            comparable += 1
-                            if a != b:
-                                differences += 1
-                    if comparable > 0:
-                        value = (differences + 0.01) * locus_count / (comparable + 0.01)
-                    else:
-                        value = float(locus_count)
-                    rounded = np.int32(np.rint(value))
-                    trunc = np.int32(value)
-                    packed = np.int32((rounded << 1) | (rounded - trunc))
-                    out[left, right] = packed
-                    out[right, left] = packed
-
-    return kernel
+    global _PRANGE
+    _PRANGE = numba.prange
+    return numba.njit(parallel=True, cache=True, boundscheck=False, nogil=True)(
+        _packed_pairwise_distance_kernel_impl
+    )
 
 
 class _KernelState(StrEnum):

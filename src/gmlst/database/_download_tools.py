@@ -16,6 +16,7 @@ from gmlst.database._download_policy import (
     _CHUNK_SIZE,
     DownloadTool,
     _cleanup_partial_download,
+    _is_download_complete,
     _short_host,
 )
 from gmlst.database._rate_limit import (
@@ -28,6 +29,9 @@ from gmlst.database.url_guard import UrlGuardError, assert_public_url
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_TOOL_TIMEOUT = 300.0
+_DEFAULT_BATCH_TOOL_TIMEOUT = 1800.0
+
 
 def _try_aria2c(
     url: str,
@@ -35,6 +39,7 @@ def _try_aria2c(
     *,
     silent: bool = True,
     headers: dict[str, str] | None = None,
+    timeout: float = _DEFAULT_TOOL_TIMEOUT,
 ) -> bool:
     if not shutil.which("aria2c"):
         return False
@@ -59,12 +64,17 @@ def _try_aria2c(
         for key, value in headers.items():
             cmd.append(f"--header={key}: {value}")
     cmd.append(url)
-    result = subprocess.run(
-        cmd,
-        stdout=subprocess.DEVNULL if silent else None,
-        stderr=subprocess.DEVNULL if silent else None,
-    )
-    return result.returncode == 0 and dest.exists()
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL if silent else None,
+            stderr=subprocess.DEVNULL if silent else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("aria2c timed out after %.1fs for %s", timeout, url)
+        return False
+    return result.returncode == 0 and _is_download_complete(dest)
 
 
 def _try_curl(
@@ -73,6 +83,7 @@ def _try_curl(
     *,
     silent: bool = True,
     headers: dict[str, str] | None = None,
+    timeout: float = _DEFAULT_TOOL_TIMEOUT,
 ) -> bool:
     if not shutil.which("curl"):
         return False
@@ -97,11 +108,16 @@ def _try_curl(
         if silent:
             cmd.extend(["-w", "%{http_code}"])
         cmd.append(url)
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE if silent else None,
-            stderr=subprocess.DEVNULL if silent else None,
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE if silent else None,
+                stderr=subprocess.DEVNULL if silent else None,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("curl timed out after %.1fs for %s", timeout, url)
+            return False
         if silent and result.returncode != 0:
             status_out = (result.stdout or b"").strip()
             if status_out.endswith(b"429"):
@@ -121,6 +137,7 @@ def _try_wget(
     *,
     silent: bool = True,
     headers: dict[str, str] | None = None,
+    timeout: float = _DEFAULT_TOOL_TIMEOUT,
 ) -> bool:
     if not shutil.which("wget"):
         return False
@@ -142,11 +159,16 @@ def _try_wget(
             for key, value in headers.items():
                 cmd.extend(["--header", f"{key}: {value}"])
         cmd.append(url)
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL if silent else None,
-            stderr=subprocess.DEVNULL if silent else None,
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL if silent else None,
+                stderr=subprocess.DEVNULL if silent else None,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("wget timed out after %.1fs for %s", timeout, url)
+            return False
         if result.returncode == 0 and tmp_path.exists():
             os.replace(tmp_path, dest)
             Path(f"{dest}.aria2").unlink(missing_ok=True)
@@ -283,15 +305,26 @@ def download_with_tool_fallback(
                 dest,
                 silent=True,
                 headers=req_headers or None,
+                timeout=timeout,
             ),
         ),
         (
             "curl",
-            lambda: curl_fn(url, dest, headers=req_headers or None),
+            lambda: curl_fn(
+                url,
+                dest,
+                headers=req_headers or None,
+                timeout=timeout,
+            ),
         ),
         (
             "wget",
-            lambda: wget_fn(url, dest, headers=req_headers or None),
+            lambda: wget_fn(
+                url,
+                dest,
+                headers=req_headers or None,
+                timeout=timeout,
+            ),
         ),
         ("httpx", lambda: asyncio.run(httpx_async_fn(url, dest, timeout))),
     ]
@@ -314,11 +347,11 @@ def download_with_tool_fallback(
         if name != "httpx" and not shutil.which(name):
             raise RuntimeError(f"Requested download tool not found in PATH: {name}")
         if name == "aria2c":
-            ok = aria2c_fn(url, dest, silent=False)
+            ok = aria2c_fn(url, dest, silent=False, timeout=timeout)
         elif name == "curl":
-            ok = curl_fn(url, dest, silent=False)
+            ok = curl_fn(url, dest, silent=False, timeout=timeout)
         elif name == "wget":
-            ok = wget_fn(url, dest, silent=False)
+            ok = wget_fn(url, dest, silent=False, timeout=timeout)
         else:
             ok = bool(fn())
         if ok:
@@ -371,6 +404,8 @@ def _run_aria2c_batch(
     max_concurrent: int,
     tool: DownloadTool,
     headers: dict[str, str] | None,
+    *,
+    timeout: float = _DEFAULT_BATCH_TOOL_TIMEOUT,
 ) -> tuple[int, int]:
     """Download *pending* files into a shared directory using ``aria2c -i``."""
     # All files must go to same directory for aria2c -i
@@ -420,22 +455,28 @@ def _run_aria2c_batch(
         if headers:
             for key, value in headers.items():
                 aria_cmd.append(f"--header={key}: {value}")
-        result = subprocess.run(
-            aria_cmd,
-            stdout=None if show_progress else subprocess.DEVNULL,
-            stderr=None if show_progress else subprocess.DEVNULL,
-        )
+        try:
+            result = subprocess.run(
+                aria_cmd,
+                stdout=None if show_progress else subprocess.DEVNULL,
+                stderr=None if show_progress else subprocess.DEVNULL,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("aria2c batch download timed out after %.1fs", timeout)
+            success = sum(1 for _, d in pending if _is_download_complete(d))
+            return (success, len(pending) - success)
 
         if result.returncode != 0:
             logger.warning(
                 "aria2c batch download failed with exit code %d", result.returncode
             )
-            success = sum(1 for _, d in pending if d.exists())
+            success = sum(1 for _, d in pending if _is_download_complete(d))
             return (success, len(pending) - success)
 
         success, fail = 0, 0
         for url, dest in pending:
-            if dest.exists():
+            if _is_download_complete(dest):
                 success += 1
             else:
                 fail += 1

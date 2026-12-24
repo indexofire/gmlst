@@ -97,9 +97,9 @@ def join_locus_fragments(
     if not usable:
         return None
 
-    groups: dict[tuple[str, str], list[_Frag]] = {}
+    groups: dict[str, list[_Frag]] = {}
     for frag in usable:
-        groups.setdefault((frag.match.allele_id, frag.match.strand), []).append(frag)
+        groups.setdefault(frag.match.allele_id, []).append(frag)
 
     joinable = [
         sorted(
@@ -110,11 +110,13 @@ def join_locus_fragments(
                 -f.match.identity,
                 -f.match.score,
                 f.match.query_contig or "",
+                f.match.strand,
                 f.seq,
             ),
         )
         for group in groups.values()
         if 2 <= len(group) <= _MAX_JOIN_FRAGMENTS
+        and not _has_same_contig_strand_conflict(group)
     ]
     if not joinable:
         return None
@@ -128,7 +130,7 @@ def join_locus_fragments(
     joinable.sort(key=strength, reverse=True)
     best = joinable[0]
     if len(joinable) > 1 and strength(joinable[1]) == strength(best):
-        # Chimeric guard: equally strong evidence for another (allele, strand).
+        # Chimeric guard: equally strong evidence for another allele.
         return None
 
     allele_length = best[0].allele_length
@@ -184,6 +186,31 @@ def join_locus_fragments(
         synthetic=synthetic,
         fragment_coords=coords,
     )
+
+
+def _has_same_contig_strand_conflict(group: list[_Frag]) -> bool:
+    """Return True when two fragments on the same contig have opposite strands.
+
+    Fragments on *different* contigs have arbitrary contig orientation and are
+    already allele-oriented, so mixed strands across contigs are valid.  Two
+    opposite-strand hits on the *same* contig (or when contig identity is
+    unknown) indicate an inverted repeat / rearrangement and must not join.
+    """
+    strands_by_contig: dict[str, set[str]] = {}
+    unknown_strands: set[str] = set()
+    for frag in group:
+        contig = frag.match.query_contig
+        if not contig:
+            unknown_strands.add(frag.match.strand)
+        else:
+            strands_by_contig.setdefault(contig, set()).add(frag.match.strand)
+    if len(unknown_strands) > 1:
+        return True
+    if unknown_strands and any(
+        strands - unknown_strands for strands in strands_by_contig.values()
+    ):
+        return True
+    return any(len(strands) > 1 for strands in strands_by_contig.values())
 
 
 def _union_len(sorted_group: list[_Frag]) -> int:

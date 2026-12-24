@@ -228,3 +228,48 @@ def test_scheme_remove_requires_scheme_name(tmp_path: Path) -> None:
 
     assert result.exit_code == 2
     assert "Scheme name is required." in result.output
+
+
+def test_scheme_remove_prunes_aligner_indexes_only_for_removed_scheme(
+    tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+    cache = DatabaseCache(tmp_path)
+    scheme_dir = _make_cached_scheme(cache, "ecoli_1", "pubmlst")
+
+    idx_blast = cache.index_dir("ecoli_1", "blastn", provider="pubmlst")
+    idx_mmi = cache.index_dir("ecoli_1", "minimap2", provider="pubmlst")
+    idx_clustered = cache.index_dir("ecoli_1", "clustered", provider="pubmlst")
+    idx_other_scheme = cache.index_dir("saureus_1", "blastn", provider="pubmlst")
+    idx_other_provider = cache.index_dir("ecoli_1", "blastn", provider="local")
+
+    for idx in (
+        idx_blast,
+        idx_mmi,
+        idx_clustered,
+        idx_other_scheme,
+        idx_other_provider,
+    ):
+        (idx / "alleles.fasta").write_text(">a_1\nATGC\n")
+
+    result = runner.invoke(
+        main,
+        [
+            "scheme",
+            "remove",
+            "ecoli_1",
+            "-p",
+            "pubmlst",
+            "--yes",
+            "--cache-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert not scheme_dir.exists()
+    assert not idx_blast.exists()
+    assert not idx_mmi.exists()
+    assert not idx_clustered.exists()
+    assert idx_other_scheme.exists()
+    assert idx_other_provider.exists()

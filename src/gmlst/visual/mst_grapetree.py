@@ -36,6 +36,7 @@ def _import_numba() -> Any:
 
 
 _NUMBA: Any = _import_numba()
+_PRANGE: Any = _NUMBA.prange if _NUMBA is not None else range
 _logger = logging.getLogger(__name__)
 
 
@@ -49,52 +50,56 @@ _KERNEL_LOCK = threading.Lock()
 _ASYM_KERNEL_STATE: tuple[_KernelState, Any] = (_KernelState.UNINITIALIZED, None)
 
 
-def _compile_asym_kernel(numba: Any) -> Any:
-    @numba.njit(parallel=True, cache=False, boundscheck=False, nogil=True)
-    def kernel(
-        codes: np.ndarray,
-        out: np.ndarray,
-        include_missing: bool,
-    ) -> None:
-        n, n_loci = codes.shape
-        for t in numba.prange(n):
-            col_t = codes[t]
-            if include_missing:
-                for s in range(n):
-                    if s == t:
-                        out[s, t] = np.float32(0.0)
-                        continue
-                    row_s = codes[s]
-                    diffs = 0
-                    for k in range(n_loci):
-                        a = row_s[k]
-                        b = col_t[k]
-                        if (a != 0 or b != 0) and a != b:
-                            diffs += 1
-                    out[s, t] = np.float32(diffs)
-            else:
-                present_t = 0
-                for k in range(n_loci):
-                    if col_t[k] != 0:
-                        present_t += 1
-                if present_t == 0:
-                    for s in range(n):
-                        out[s, t] = np.float32(0.0)
+def _asym_distance_kernel_impl(
+    codes: np.ndarray,
+    out: np.ndarray,
+    include_missing: bool,
+) -> None:
+    n, n_loci = codes.shape
+    for t in _PRANGE(n):
+        col_t = codes[t]
+        if include_missing:
+            for s in range(n):
+                if s == t:
+                    out[s, t] = np.float32(0.0)
                     continue
-                scale = float(n_loci) / float(present_t)
+                row_s = codes[s]
+                diffs = 0
+                for k in range(n_loci):
+                    a = row_s[k]
+                    b = col_t[k]
+                    if (a != 0 or b != 0) and a != b:
+                        diffs += 1
+                out[s, t] = np.float32(diffs)
+        else:
+            present_t = 0
+            for k in range(n_loci):
+                if col_t[k] != 0:
+                    present_t += 1
+            if present_t == 0:
                 for s in range(n):
-                    if s == t:
-                        out[s, t] = np.float32(0.0)
-                        continue
-                    row_s = codes[s]
-                    diffs = 0
-                    for k in range(n_loci):
-                        b = col_t[k]
-                        if b != 0 and row_s[k] != b:
-                            diffs += 1
-                    out[s, t] = np.float32(diffs * scale)
+                    out[s, t] = np.float32(0.0)
+                continue
+            scale = float(n_loci) / float(present_t)
+            for s in range(n):
+                if s == t:
+                    out[s, t] = np.float32(0.0)
+                    continue
+                row_s = codes[s]
+                diffs = 0
+                for k in range(n_loci):
+                    b = col_t[k]
+                    if b != 0 and row_s[k] != b:
+                        diffs += 1
+                out[s, t] = np.float32(diffs * scale)
 
-    return kernel
+
+def _compile_asym_kernel(numba: Any) -> Any:
+    global _PRANGE
+    _PRANGE = numba.prange
+    return numba.njit(parallel=True, cache=True, boundscheck=False, nogil=True)(
+        _asym_distance_kernel_impl
+    )
 
 
 def _get_asym_kernel() -> Any:
@@ -234,7 +239,8 @@ def _shortcut_links_and_contract(
             continue
         scores = work[sources, target] + weights[sources]
         best = int(np.argmin(scores))
-        shortcuts.append((int(sources[best]), target, float(int(scores[best]))))
+        best_source = int(sources[best])
+        shortcuts.append((best_source, target, float(work[best_source, target])))
 
     for source, target, _score in shortcuts:
         np.minimum(work[source], work[target], out=work[source])
@@ -315,9 +321,9 @@ def _branch_recraft_v2(
     childrens: dict[int, list[int]] = {node: [] for node in endpoints}
 
     ordered = sorted(
-        branches,
+        [(u, v, float(dist[u, v])) for u, v, _ in branches],
         key=lambda br: (
-            float(dist[br[0], br[1]]),
+            br[2],
             min(float(weights[br[0]]), float(weights[br[1]])),
             max(float(weights[br[0]]), float(weights[br[1]])),
         ),
@@ -493,13 +499,9 @@ def solve_grapetree_v2_from_codes(
         )
         np.fill_diagonal(sub, np.inf)
         for u_sub, v_sub in solve_rootless_arborescence(sub):
-            branches.append(
-                (
-                    int(presence[u_sub]),
-                    int(presence[v_sub]),
-                    float(int(sub[u_sub, v_sub])),
-                )
-            )
+            src_idx = int(presence[u_sub])
+            tgt_idx = int(presence[v_sub])
+            branches.append((src_idx, tgt_idx, float(dist[src_idx, tgt_idx])))
     branches.extend(shortcuts)
 
     recrafted_pairs = _branch_recraft_v2(branches, dist, weights, n_loci)

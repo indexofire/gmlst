@@ -410,7 +410,7 @@ def test_multicopy_as_missing_matches_niph_across_slow_fast_matrix_and_cli(
         aggregate_profiles=False,
     )
     assert edges_s == edges_f
-    assert sorted(int(e["weight"]) for e in edges_s) == [0, 1]
+    assert sorted(int(cast(int, e["weight"])) for e in edges_s) == [0, 1]
 
     # Locus diff reports distance 0 between s1 and s2 when multicopy_as_missing=True
     diff = build_locus_diff_from_tsv(
@@ -441,3 +441,66 @@ def test_multicopy_as_missing_matches_niph_across_slow_fast_matrix_and_cli(
     assert res.exit_code == 0, res.output
     payload = json.loads(res.output)["data"]
     assert sorted(int(e["weight"]) for e in payload["edges"]) == [0, 1]
+
+
+def test_numba_kernels_compile_with_disk_cache() -> None:
+    """All visual MST Numba kernels must compile and execute with cache=True."""
+    from gmlst.visual import _mst_edmonds_kernels, mst_edmonds, mst_grapetree
+
+    if fast_mst._NUMBA is None:
+        pytest.skip("numba not installed")
+
+    codes_u8 = np.array([[1, 1, 2], [1, 2, 2], [2, 2, 0]], dtype=np.uint8)
+    codes_i32 = codes_u8.astype(np.int32)
+    out_f32 = np.zeros((3, 3), dtype=np.float32)
+    out_i32 = np.zeros((3, 3), dtype=np.int32)
+
+    k_float = fast_mst._get_or_compile_kernel(1, packed=False)
+    k_packed = fast_mst._get_or_compile_kernel(1, packed=True)
+    k_asym = mst_grapetree._get_asym_kernel()
+    k_sym_asym = _mst_edmonds_kernels.get_sym_asym_kernel(mst_edmonds._NUMBA)
+    k_contract = _mst_edmonds_kernels.get_edmonds_contract_kernel(mst_edmonds._NUMBA)
+
+    assert k_float is not None and k_float._cache is not None
+    assert k_packed is not None and k_packed._cache is not None
+    assert k_asym is not None and k_asym._cache is not None
+    assert k_sym_asym is not None and k_sym_asym._cache is not None
+    assert k_contract is not None and k_contract._cache is not None
+
+    k_float(codes_u8, out_f32, 8)
+    k_packed(codes_u8, out_i32, 8)
+    k_asym(codes_i32, out_f32, False)
+    k_sym_asym(codes_i32, out_i32, out_i32.copy(), False, 8)
+
+    w = np.array([[np.inf, 1.0], [2.0, np.inf]], dtype=np.float64)
+    ou = np.array([[0, 0], [1, 1]], dtype=np.int32)
+    ov = np.array([[0, 1], [0, 1]], dtype=np.int32)
+    k_contract(w, ou, ov, 0)
+
+
+def test_grapetree_v2_shortcuts_preserve_exact_float_distances() -> None:
+    """Shortcuts and branch recrafting preserve exact float dist (no int trunc)."""
+    from gmlst.visual.mst_grapetree import (
+        _branch_recraft_v2,
+        _shortcut_links_and_contract,
+    )
+
+    dist = np.array(
+        [
+            [0.0, 1.5, 1.75],
+            [1.5, 0.0, 2.5],
+            [1.75, 2.5, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    weights = np.array([0.0, 0.33, 0.66], dtype=np.float64)
+    shortcuts, presence = _shortcut_links_and_contract(dist.copy(), weights)
+
+    assert len(shortcuts) == 2
+    by_target = {tgt: (src, length) for src, tgt, length in shortcuts}
+    assert by_target[1] == (0, pytest.approx(1.5))
+    assert by_target[2] == (0, pytest.approx(1.75))
+    assert presence.tolist() == [0]
+
+    recrafted = _branch_recraft_v2(shortcuts, dist, weights, n_loci=4)
+    assert recrafted == [(0, 1), (0, 2)]

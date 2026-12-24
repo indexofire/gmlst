@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import os
 import re
+import tempfile
 from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
@@ -40,6 +42,11 @@ def _sanitize_tsv_cell(value: str) -> str:
     return _TSV_UNSAFE_RE.sub("_", value)
 
 
+def _sequence_hash(sequence: str) -> str:
+    """Return full SHA-256 hex digest for a normalized DNA sequence."""
+    return hashlib.sha256(sequence.encode("utf-8")).hexdigest()
+
+
 class NovelAlleleWriter:
     """Write novel alleles to FASTA files.
 
@@ -67,6 +74,72 @@ class NovelAlleleWriter:
 
         # Buffer for writing: {locus: [(allele_id, sample, sequence), ...]}
         self._buffer: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+
+        # Loci added or updated since initialization / last write
+        self._dirty_loci: set[str] = set()
+
+        self._load_existing_alleles()
+
+    def _load_existing_alleles(self) -> None:
+        """Preload existing ``{locus}_novel.fasta`` files to preserve IDs."""
+        for fasta_path in sorted(self.output_dir.glob("*_novel.fasta")):
+            if not fasta_path.is_file():
+                continue
+            locus = fasta_path.stem.removesuffix("_novel")
+            if not _is_valid_locus(locus):
+                continue
+
+            current_id: str | None = None
+            current_samples: list[str] = []
+            seq_parts: list[str] = []
+
+            def _commit(
+                loc: str,
+                aid: str | None,
+                samples: list[str],
+                parts: list[str],
+            ) -> None:
+                if not aid:
+                    return
+                seq = _SEQ_STRIP_RE.sub("", "".join(parts).upper())
+                if not seq:
+                    return
+                if aid.startswith("n"):
+                    # Non-numeric novel allele suffix (e.g. "n-") — skip counter update
+                    with suppress(ValueError):
+                        self._counters[loc] = max(self._counters[loc], int(aid[1:]))
+                full_id = f"{loc}_{aid}"
+                for s in samples:
+                    clean = _sanitize_sample(s)
+                    if clean and clean not in self._allele_samples[full_id]:
+                        self._allele_samples[full_id].append(clean)
+                first_sample = (
+                    self._allele_samples[full_id][0]
+                    if self._allele_samples[full_id]
+                    else ""
+                )
+                self._seen_sequences.setdefault((loc, _sequence_hash(seq)), aid)
+                self._buffer[loc].append((aid, first_sample, seq))
+
+            with fasta_path.open("r", encoding="utf-8") as handle:
+                for raw_line in handle:
+                    line = raw_line.strip()
+                    if line.startswith(">"):
+                        _commit(locus, current_id, current_samples, seq_parts)
+                        header = line[1:]
+                        full_id, _sep, sample_part = header.partition(" sample=")
+                        prefix = f"{locus}_"
+                        if full_id.startswith(prefix):
+                            current_id = full_id[len(prefix) :]
+                        elif "_" in full_id:
+                            current_id = full_id.rsplit("_", 1)[1]
+                        else:
+                            current_id = full_id
+                        current_samples = sample_part.split() if sample_part else []
+                        seq_parts = []
+                    elif line:
+                        seq_parts.append(line)
+                _commit(locus, current_id, current_samples, seq_parts)
 
     def add_novel_allele(
         self,
@@ -100,7 +173,7 @@ class NovelAlleleWriter:
             return None
 
         # Check for duplicate sequence
-        seq_hash = hashlib.md5(sequence.encode()).hexdigest()[:16]
+        seq_hash = _sequence_hash(sequence)
         key = (locus, seq_hash)
 
         if key in self._seen_sequences:
@@ -109,6 +182,7 @@ class NovelAlleleWriter:
             full_id = f"{locus}_{allele_id}"
             if clean_sample not in self._allele_samples[full_id]:
                 self._allele_samples[full_id].append(clean_sample)
+                self._dirty_loci.add(locus)
             return allele_id
 
         # New allele, assign number
@@ -119,11 +193,12 @@ class NovelAlleleWriter:
         self._seen_sequences[key] = allele_id
         self._allele_samples[full_id].append(clean_sample)
         self._buffer[locus].append((allele_id, clean_sample, sequence))
+        self._dirty_loci.add(locus)
 
         return allele_id
 
     def write(self) -> dict[str, Path]:
-        """Write all buffered novel alleles to FASTA files.
+        """Write all modified novel allele loci atomically to FASTA files.
 
         Returns:
             Mapping of locus to written file path
@@ -131,24 +206,38 @@ class NovelAlleleWriter:
         written_files: dict[str, Path] = {}
 
         for locus, entries in self._buffer.items():
-            if not entries:
+            if not entries or locus not in self._dirty_loci:
                 continue
 
             filepath = self.output_dir / f"{locus}_novel.fasta"
-
-            with filepath.open("w", encoding="utf-8") as f:
-                for allele_id, _sample, sequence in entries:
-                    full_id = f"{locus}_{allele_id}"
-                    samples = self._allele_samples[full_id]
-                    sample_str = " ".join(_sanitize_sample(s) for s in samples)
-
-                    f.write(f">{full_id} sample={sample_str}\n")
-                    # Write sequence in 60-char lines
-                    for i in range(0, len(sequence), 60):
-                        f.write(sequence[i : i + 60] + "\n")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=self.output_dir,
+                prefix=f".{locus}_novel.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    for allele_id, _sample, sequence in entries:
+                        full_id = f"{locus}_{allele_id}"
+                        samples = self._allele_samples[full_id]
+                        if samples:
+                            sample_str = " ".join(_sanitize_sample(s) for s in samples)
+                            f.write(f">{full_id} sample={sample_str}\n")
+                        else:
+                            f.write(f">{full_id}\n")
+                        # Write sequence in 60-char lines
+                        for i in range(0, len(sequence), 60):
+                            f.write(sequence[i : i + 60] + "\n")
+                os.replace(tmp_name, filepath)
+            except BaseException:
+                with suppress(OSError):
+                    # Temp file may already have been replaced or removed.
+                    os.unlink(tmp_name)
+                raise
 
             written_files[locus] = filepath
 
+        self._dirty_loci.clear()
         return written_files
 
 

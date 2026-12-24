@@ -581,3 +581,153 @@ def test_run_aria2c_batch_success_partial_failure_and_headers(
 
     monkeypatch.setattr(dl_tools.subprocess, "run", _run_nonzero)
     assert dl_tools._run_aria2c_batch(pending, 2, "auto", None) == (1, 1)
+
+
+def test_external_tools_handle_timeout_expired_and_clean_temp_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(dl_tools.shutil, "which", lambda name: f"/usr/bin/{name}")
+    seen_timeouts: list[float] = []
+
+    # 1. aria2c timeout -> returns False without raising.
+    dest_aria = tmp_path / "aria.tfa"
+
+    def _aria_timeout(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        seen_timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _aria_timeout)
+    assert (
+        dl_tools._try_aria2c("https://example.com/aria.tfa", dest_aria, timeout=12.5)
+        is False
+    )
+
+    # 2. curl timeout -> returns False, leaves existing dest intact, cleans .tmp.
+    dest_curl = tmp_path / "curl.tfa"
+    dest_curl.write_text("original", encoding="utf-8")
+
+    def _curl_timeout(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        seen_timeouts.append(kwargs["timeout"])
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        out_path.write_text("partial", encoding="utf-8")
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _curl_timeout)
+    assert (
+        dl_tools._try_curl("https://example.com/curl.tfa", dest_curl, timeout=15.0)
+        is False
+    )
+    assert dest_curl.read_text(encoding="utf-8") == "original"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 3. wget timeout -> returns False, leaves existing dest intact, cleans .tmp.
+    dest_wget = tmp_path / "wget.tfa"
+    dest_wget.write_text("original-wget", encoding="utf-8")
+
+    def _wget_timeout(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        seen_timeouts.append(kwargs["timeout"])
+        out_path = Path(cmd[cmd.index("--output-document") + 1])
+        out_path.write_text("partial-wget", encoding="utf-8")
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _wget_timeout)
+    assert (
+        dl_tools._try_wget("https://example.com/wget.tfa", dest_wget, timeout=20.0)
+        is False
+    )
+    assert dest_wget.read_text(encoding="utf-8") == "original-wget"
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert seen_timeouts == [12.5, 15.0, 20.0]
+
+
+def test_download_with_tool_fallback_passes_timeout_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dest = tmp_path / "fallback.tfa"
+    url = "https://example.com/fallback.tfa"
+    monkeypatch.setattr(dl_tools.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _timeout_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _timeout_run)
+
+    fallback_calls: list[float] = []
+
+    async def _fail_httpx(_u: str, _d: Path, _t: float) -> bool:
+        return False
+
+    dl_tools.download_with_tool_fallback(
+        url,
+        dest,
+        timeout=9.5,
+        tool="auto",
+        headers=None,
+        min_interval=0.0,
+        validate_url=lambda _u: None,
+        requests_fallback=lambda _u, _d, **kw: fallback_calls.append(kw["timeout"]),
+        httpx_async_fn=_fail_httpx,
+    )
+    assert fallback_calls == [9.5]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_run_aria2c_batch_timeout_and_incomplete_file_detection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    d_ok = tmp_path / "batch" / "ok.tfa"
+    d_empty = tmp_path / "batch" / "empty.tfa"
+    d_partial = tmp_path / "batch" / "partial.tfa"
+    pending = [
+        ("https://example.com/ok.tfa", d_ok),
+        ("https://example.com/empty.tfa", d_empty),
+        ("https://example.com/partial.tfa", d_partial),
+    ]
+
+    # 1. Exit code 0 must NOT count 0-byte or .aria2-accompanied files as complete.
+    def _run_zero_incomplete(
+        cmd: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        d_ok.write_text(">ok_1\nATGC\n", encoding="utf-8")
+        d_empty.write_bytes(b"")
+        d_partial.write_text(">partial_1\nAT", encoding="utf-8")
+        Path(f"{d_partial}.aria2").write_text("state", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _run_zero_incomplete)
+    assert dl_tools._run_aria2c_batch(pending, 2, "auto", None) == (1, 2)
+
+    # 2. Non-zero exit code also uses _is_download_complete.
+    monkeypatch.setattr(
+        dl_tools.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 7),
+    )
+    assert dl_tools._run_aria2c_batch(pending, 2, "auto", None) == (1, 2)
+
+    # 3. TimeoutExpired cleans up temp input file and counts only complete files.
+    captured_input_files: list[Path] = []
+    captured_timeouts: list[float] = []
+
+    def _run_timeout(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        captured_input_files.append(Path(cmd[cmd.index("--input-file") + 1]))
+        captured_timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dl_tools.subprocess, "run", _run_timeout)
+    assert dl_tools._run_aria2c_batch(pending, 2, "auto", None, timeout=45.0) == (1, 2)
+    assert captured_timeouts == [45.0]
+    assert not captured_input_files[0].exists()

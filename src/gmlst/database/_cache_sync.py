@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from gmlst.database._cache_paths import is_scheme_blocked
+from gmlst.database._cache_paths import (
+    _validate_scheme_identifier,
+    is_scheme_blocked,
+)
 from gmlst.database.atomic import atomic_write_text
 from gmlst.database.download import DownloadTool
 from gmlst.database.schema import Scheme
@@ -18,7 +23,36 @@ from gmlst.fasta_io import utc_now_iso
 if TYPE_CHECKING:
     from gmlst.database.cache import DatabaseCache
 
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None
+
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def scheme_lock(cache: DatabaseCache, name: str, provider: str) -> Iterator[None]:
+    """Acquire an exclusive per-scheme advisory file lock across processes.
+
+    Lock files live under ``<cache_root>/.locks/<provider>_<scheme>.lock``.
+    Falls back to a no-op when ``fcntl`` is unavailable (non-POSIX platforms).
+    """
+    _validate_scheme_identifier(name, "scheme name")
+    _validate_scheme_identifier(provider, "provider")
+    if _fcntl is None:
+        yield
+        return
+    locks_dir = cache.root / ".locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = locks_dir / f"{provider}_{name}.lock"
+    with lock_path.open("a+b") as lock_file:
+        _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
 
 
 def detect_provider(
@@ -86,42 +120,50 @@ def ensure_scheme(
     max_connections: int | None = None,
 ) -> Scheme:
     """Return a :class:`Scheme`, downloading it first if necessary."""
-    backup_dir: Path | None = None
     scheme_dir = cache.scheme_dir(name, provider)
-    if force and scheme_dir.exists():
-        # Defense in depth: even though scheme_dir() validates
-        # name/provider, verify the resolved path stays inside the
-        # cache root before moving the existing cache aside.
-        resolved = scheme_dir.resolve()
-        try:
-            resolved.relative_to(cache.root.resolve())
-        except ValueError as exc:
-            raise ValueError(
-                f"Refusing to delete path outside cache root: {resolved}"
-            ) from exc
-        backup_dir = scheme_dir.with_name(f".{scheme_dir.name}.backup.{os.getpid()}")
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        scheme_dir.rename(backup_dir)
-    if force or not cache.is_downloaded(name, provider):
-        try:
-            cache._download(
-                name,
-                provider=provider,
-                scheme_type=scheme_type,
-                token=token,
-                download_tool=download_tool,
-                max_connections=max_connections,
+    if not force and cache.is_downloaded(name, provider):
+        return cache.load_scheme(name, provider=provider)
+
+    with scheme_lock(cache, name, provider):
+        backup_dir: Path | None = None
+        if force and scheme_dir.exists():
+            # Defense in depth: even though scheme_dir() validates
+            # name/provider, verify the resolved path stays inside the
+            # cache root before moving the existing cache aside.
+            resolved = scheme_dir.resolve()
+            try:
+                resolved.relative_to(cache.root.resolve())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Refusing to delete path outside cache root: {resolved}"
+                ) from exc
+            backup_dir = scheme_dir.with_name(
+                f".{scheme_dir.name}.backup.{os.getpid()}"
             )
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists():
-                if scheme_dir.exists():
-                    shutil.rmtree(scheme_dir, ignore_errors=True)
-                backup_dir.rename(scheme_dir)
-            raise
-        else:
-            if backup_dir is not None and backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            scheme_dir.rename(backup_dir)
+        if force or not cache.is_downloaded(name, provider):
+            try:
+                cache._download(
+                    name,
+                    provider=provider,
+                    scheme_type=scheme_type,
+                    token=token,
+                    download_tool=download_tool,
+                    max_connections=max_connections,
+                )
+            except BaseException:
+                if backup_dir is not None and backup_dir.exists():
+                    if scheme_dir.exists():
+                        shutil.rmtree(scheme_dir, ignore_errors=True)
+                    backup_dir.rename(scheme_dir)
+                raise
+            else:
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                if force:
+                    cache.prune_scheme_indexes(name, provider=provider)
     return cache.load_scheme(name, provider=provider)
 
 
@@ -138,72 +180,73 @@ def update_scheme(
     """Update a cached scheme in place, returning ``(scheme, changed)``."""
     from gmlst.database.providers import get_provider
 
-    resolved_scheme_type = scheme_type
-    meta_file = cache.scheme_dir(name, provider) / ".meta.json"
-    meta: dict[str, Any] = {}
-    if meta_file.exists():
-        try:
-            loaded_meta = json.loads(meta_file.read_text())
-            meta = loaded_meta if isinstance(loaded_meta, dict) else {}
-            meta_scheme_type = str(meta.get("scheme_type", "")).strip().lower()
-            if scheme_type == "mlst" and meta_scheme_type:
-                resolved_scheme_type = meta_scheme_type
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to read scheme metadata %s: %s", meta_file, exc)
-    original_downloaded_at = str(meta.get("downloaded_at", "")) if meta else ""
+    with scheme_lock(cache, name, provider):
+        resolved_scheme_type = scheme_type
+        meta_file = cache.scheme_dir(name, provider) / ".meta.json"
+        meta: dict[str, Any] = {}
+        if meta_file.exists():
+            try:
+                loaded_meta = json.loads(meta_file.read_text())
+                meta = loaded_meta if isinstance(loaded_meta, dict) else {}
+                meta_scheme_type = str(meta.get("scheme_type", "")).strip().lower()
+                if scheme_type == "mlst" and meta_scheme_type:
+                    resolved_scheme_type = meta_scheme_type
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read scheme metadata %s: %s", meta_file, exc)
+        original_downloaded_at = str(meta.get("downloaded_at", "")) if meta else ""
 
-    if not cache.is_downloaded(name, provider):
-        cache._download(
-            name,
-            provider=provider,
-            scheme_type=resolved_scheme_type,
-            token=token,
-            download_tool=download_tool,
-            max_connections=max_connections,
-        )
-        return (cache.load_scheme(name, provider=provider), True)
-
-    p = get_provider(provider)
-    extra = _lookup_catalog_extra(cache, provider, name, context="update")
-
-    if is_scheme_blocked(provider, name, extra):
-        raise ValueError(f"Scheme '{name}' is blocked for provider '{provider}'.")
-
-    changed = False
-    updater = getattr(p, "update_scheme", None)
-    if callable(updater):
-        update_kwargs: dict[str, Any] = {
-            "download_tool": download_tool,
-            "max_connections": max_connections,
-            "extra": extra,
-        }
-        if provider == "enterobase" and token is not None:
-            update_kwargs["token"] = token
-        changed = bool(
-            updater(
+        if not cache.is_downloaded(name, provider):
+            cache._download(
                 name,
-                cache.scheme_dir(name, provider),
-                resolved_scheme_type,
-                **update_kwargs,
+                provider=provider,
+                scheme_type=resolved_scheme_type,
+                token=token,
+                download_tool=download_tool,
+                max_connections=max_connections,
             )
-        )
-    else:
-        cache._download(
+            return (cache.load_scheme(name, provider=provider), True)
+
+        p = get_provider(provider)
+        extra = _lookup_catalog_extra(cache, provider, name, context="update")
+
+        if is_scheme_blocked(provider, name, extra):
+            raise ValueError(f"Scheme '{name}' is blocked for provider '{provider}'.")
+
+        changed = False
+        updater = getattr(p, "update_scheme", None)
+        if callable(updater):
+            update_kwargs: dict[str, Any] = {
+                "download_tool": download_tool,
+                "max_connections": max_connections,
+                "extra": extra,
+            }
+            if provider == "enterobase" and token is not None:
+                update_kwargs["token"] = token
+            changed = bool(
+                updater(
+                    name,
+                    cache.scheme_dir(name, provider),
+                    resolved_scheme_type,
+                    **update_kwargs,
+                )
+            )
+        else:
+            cache._download(
+                name,
+                provider=provider,
+                scheme_type=resolved_scheme_type,
+                token=token,
+                download_tool=download_tool,
+                max_connections=max_connections,
+            )
+            changed = True
+
+        cache._record_update_metadata(
             name,
             provider=provider,
-            scheme_type=resolved_scheme_type,
-            token=token,
-            download_tool=download_tool,
-            max_connections=max_connections,
+            original_downloaded_at=original_downloaded_at,
         )
-        changed = True
-
-    cache._record_update_metadata(
-        name,
-        provider=provider,
-        original_downloaded_at=original_downloaded_at,
-    )
-    return (cache.load_scheme(name, provider=provider), changed)
+        return (cache.load_scheme(name, provider=provider), changed)
 
 
 def download_scheme(
@@ -293,7 +336,7 @@ def list_cached(root: Path) -> list[dict[str, Any]]:
     """Return metadata dicts for all locally cached schemes under *root*."""
     results = []
     for provider_dir in sorted(root.iterdir()):
-        if not provider_dir.is_dir() or provider_dir.name.startswith("_"):
+        if not provider_dir.is_dir() or provider_dir.name.startswith(("_", ".")):
             continue
         for scheme_dir in sorted(provider_dir.iterdir()):
             meta_file = scheme_dir / ".meta.json"
