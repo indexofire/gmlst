@@ -90,7 +90,7 @@ gmlst utils check [OPTIONS]
 
 | 选项 | 说明 | 默认值 |
 | --- | --- | --- |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | 指定要检查的后端。 | 必填 |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa]` | 指定要检查的后端。 | 必填 |
 
 ### 示例
 ```bash

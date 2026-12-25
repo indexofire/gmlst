@@ -40,11 +40,12 @@ def _write_alleles(index_dir: Path, seq: str = "ACGT" * 10) -> None:
     )
 
 
-def test_registry_resolves_strobealign_and_alias() -> None:
+def test_registry_resolves_strobealign() -> None:
     assert isinstance(get_aligner("strobealign"), StrobealignAligner)
-    assert isinstance(get_aligner("bstrobealign"), StrobealignAligner)
     assert get_aligner("strobealign").name == "strobealign"
     assert get_aligner("strobealign").supports_fastq is True
+    with pytest.raises(ValueError, match="Unknown backend"):
+        get_aligner("bstrobealign")
 
 
 def test_fast_adapters_expose_strobealign_spec() -> None:

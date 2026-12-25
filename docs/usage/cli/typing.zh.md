@@ -20,7 +20,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | `-s, --scheme TEXT` | 指定 MLST 方案名称，例如 `saureus_1`、`ecoli_1`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
 | `-g, --guess` | 无人值守混合物种分型：逐样本检测物种、自动选择/下载方案，并按 `(scheme, provider)` 路由。与 `-s`/`-n` 及 novel 参数互斥。 | 关闭 |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | 选择比对后端。 | `blastn` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa]` | 选择比对后端。 | `blastn` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
 | `--min-depth FLOAT` | 最小 read depth，仅用于 FASTQ。 | `10.0` |
@@ -75,7 +75,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | `-s, --scheme TEXT` | 指定 cgMLST 或 wgMLST 方案名称，例如 `vparahaemolyticus_3`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
 | `-g, --guess` | 无人值守混合物种分型：逐样本检测物种、自动选择/下载方案，并按 `(scheme, provider)` 路由。与 `-s`/`-n` 及 novel 参数互斥。 | 关闭 |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | 选择比对后端。 | `minimap2` |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa]` | 选择比对后端。 | `minimap2` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
 | `--min-depth FLOAT` | 最小 read depth，仅用于 FASTQ。 | `10.0` |

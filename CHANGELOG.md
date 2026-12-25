@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`strobealign` alignment backend (`-b strobealign`, alias `bstrobealign`).**
+- **`strobealign` alignment backend (`-b strobealign`).**
   Strobealign (`>=0.20.0`) is wired through gseek with a compatibility shim
   for gseek 0.10.8 wheels. FASTQ input reuses the low-memory streaming SAM
   pileup path: modal representatives per locus, on-disk SQLite exact-hash

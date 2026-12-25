@@ -67,7 +67,7 @@ gmlst typing -s schemefree sample.fna
 - `-s, --scheme TEXT` — 方案名称，如 `saureus_1`。可省略：gmlst 会从基因组自动检测物种、挑选匹配方案、下载并分型；歧义情况回退到交互式选择
 - `-n, --organism TEXT` — 按物种或方案名子串解析方案（如 `bordetella`）；唯一匹配自动选择，多匹配打印候选表
 - `-g, --guess` — 无人值守混合物种分型：检测每个组装的物种，按“内置偏好顺序 → 唯一缓存候选 → 自然顺序”为每个物种选一个方案，缺失自动下载，全程零提示。与 `-s`/`-n` 及 novel 参数互斥。TSV 输出按方案分节；JSON 为单一信封；无法解析的样本跳过并给出原因
-- `-b, --backend [blastn|kma|minimap2|nucmer|strobealign|minibwa|bstrobealign]`
+- `-b, --backend [blastn|kma|minimap2|nucmer|strobealign|minibwa]`
 - `--minscore FLOAT` — 丢弃质量分（0-100，见 JSON `score` 字段）低于阈值的样本；`0` 表示全部保留
 - `--min-id FLOAT` — 最小比对一致性百分比（默认 95.0）
 - `--min-cov FLOAT` — 最小等位基因覆盖度 0-1（默认 0.95）

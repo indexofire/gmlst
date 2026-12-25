@@ -17,18 +17,14 @@ _REGISTRY: dict[str, Any] = {
     "nucmer": NucmerAligner,
     "strobealign": StrobealignAligner,
     "minibwa": MinibwaAligner,
-    # Accepted compatibility alias for the strobealign backend.
-    "bstrobealign": StrobealignAligner,
 }
-_BACKEND_ALIASES: dict[str, str] = {"bstrobealign": "strobealign"}
 
 AVAILABLE_BACKENDS: list[str] = list(_REGISTRY.keys())
 
 
 def canonical_backend(name: str) -> str:
-    """Return the canonical backend name, resolving accepted aliases."""
-    lowered = name.strip().lower()
-    return _BACKEND_ALIASES.get(lowered, lowered)
+    """Return the normalized canonical backend name."""
+    return name.strip().lower()
 
 
 def get_aligner(name: str, **kwargs) -> Aligner:

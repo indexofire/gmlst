@@ -87,7 +87,7 @@ gmlst utils check [OPTIONS]
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | Backend to test. Required. | - |
+| `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa]` | Backend to test. Required. | - |
 | `-h, --help` | Show the help message and exit. | - |
 
 ### Examples
