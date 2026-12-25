@@ -16,7 +16,7 @@ from typing import Any
 
 import click
 
-from gmlst.commands.common import _natural_sort_key, console, status_console
+from gmlst.commands.common import _natural_sort_key, status_console
 from gmlst.commands.scheme_common import _load_schemes, build_fingerprints_with_progress
 from gmlst.commands.scheme_render import _build_scheme_list_table
 from gmlst.commands.typing_fastq import _is_fastq_path
@@ -146,7 +146,9 @@ def _resolve_by_organism(
         )
         return chosen.scheme_name
     title = f"Schemes matching '{organism}' ({len(matches)})"
-    console.print(_build_scheme_list_table(matches, cache, title, console.size.width))
+    status_console.print(
+        _build_scheme_list_table(matches, cache, title, status_console.size.width)
+    )
     status_console.print("\nDownload: [bold]gmlst scheme download <scheme_name>[/bold]")
     raise click.UsageError(
         f"Multiple {type_label} schemes match -n '{organism}'. "
@@ -162,24 +164,44 @@ def _resolve_by_detection(
     cache: DatabaseCache,
 ) -> str:
     """Detect the species from *fasta* and resolve a scheme for it."""
+    payload: dict[str, Any] | None = None
     fingerprints_file = species_id.fingerprints_path(cache)
     if fingerprints_file.exists():
-        payload = _load_fingerprints_or_usage_error(fingerprints_file)
-    else:
+        local_payload = _load_fingerprints_or_usage_error(fingerprints_file)
+        if species_id.is_compatible_fingerprints(local_payload):
+            payload = local_payload
+        else:
+            status_console.print(
+                "[yellow]Species fingerprint database is outdated; using the "
+                "bundled database. Rebuild with: gmlst scheme "
+                "update-fingerprints[/yellow]"
+            )
+    if payload is None:
         bundled = species_id.bundled_fingerprints_path()
         if bundled is not None:
-            payload = _load_fingerprints_or_usage_error(bundled)
-        elif _stdin_is_interactive() and click.confirm(
+            bundled_payload = _load_fingerprints_or_usage_error(bundled)
+            if species_id.is_compatible_fingerprints(bundled_payload):
+                payload = bundled_payload
+    if (
+        payload is None
+        and _stdin_is_interactive()
+        and click.confirm(
             "Species fingerprint database not found. "
             "Download and build it now? (downloads ~one small MLST scheme per organism)"
-        ):
-            payload, _counts = build_fingerprints_with_progress(cache)
-            species_id.save_fingerprints(payload, fingerprints_file)
-        else:
+        )
+    ):
+        payload, _counts = build_fingerprints_with_progress(cache)
+        if not species_id.is_compatible_fingerprints(payload):
             raise click.UsageError(
-                "Species fingerprint database not found. "
-                "Run: gmlst scheme update-fingerprints"
+                "Built fingerprint database has an unexpected format. "
+                "Rebuild it with: gmlst scheme update-fingerprints"
             )
+        species_id.save_fingerprints(payload, fingerprints_file)
+    if payload is None:
+        raise click.UsageError(
+            "Species fingerprint database not found or outdated. "
+            "Run: gmlst scheme update-fingerprints"
+        )
 
     try:
         query_hashes = species_id.sketch_fasta_sample(fasta)
@@ -266,14 +288,15 @@ def _prompt_scheme_choice(
         cached = " (cached)" if is_cached else ""
         click.echo(
             f"{index}. {row.scheme_name}{cached} — {row.organism} "
-            f"[{row.scheme_type}, {row.n_loci or '?'} loci]{confidence}"
+            f"[{row.scheme_type}, {row.n_loci or '?'} loci]{confidence}",
+            err=True,
         )
     if not _stdin_is_interactive():
         raise click.UsageError(
             f"Multiple candidate {type_label} schemes; run interactively to select "
             "one, or re-run with -s <scheme_name> / -n <organism>."
         )
-    choice = click.prompt("Select scheme", type=click.IntRange(1, len(rows)))
+    choice = click.prompt("Select scheme", type=click.IntRange(1, len(rows)), err=True)
     chosen = rows[choice - 1]
     status_console.print(
         f"\\[auto-selected] {chosen.scheme_name} ({via}, user selection)"

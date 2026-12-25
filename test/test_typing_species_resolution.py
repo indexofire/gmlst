@@ -12,6 +12,7 @@ from gmlst.cli import main
 from gmlst.core.species_id import (
     FINGERPRINT_K,
     FINGERPRINT_SAMPLE_RATE,
+    FINGERPRINTS_VERSION,
     save_fingerprints,
     sketch_sequence,
 )
@@ -82,7 +83,7 @@ def _write_fasta(path: Path, *sequences: str) -> Path:
 
 def _fingerprint_payload(organism: str, sequence: str) -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [
@@ -166,6 +167,10 @@ def test_typing_mlst_organism_multiple_matches_table_and_exit_2(
     assert "Multiple MLST schemes match -n 'vibrio'" in result.output
     assert "vcholerae_1" in result.output
     assert "vpara_1" in result.output
+    # Candidate diagnostics stay on stderr so stdout remains results-only.
+    assert result.stdout == ""
+    assert "vcholerae_1" in result.stderr
+    assert "vpara_1" in result.stderr
     assert captured == {}
 
 
@@ -358,6 +363,36 @@ def test_auto_flow_with_fingerprints_unique_detection_auto_selects(
     assert captured["scheme"] == "bpertussis_1"
 
 
+def test_auto_flow_ignores_outdated_local_db_and_uses_bundled(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sample = _write_fasta(tmp_path / "sample.fna", _SPECIES_SEQ)
+    captured = _run_typing_recorder(monkeypatch)
+    monkeypatch.setattr(DatabaseCache, "load_catalog", _fake_catalog())
+
+    stale = _fingerprint_payload("Stale species", _UNRELATED_SEQ)
+    stale["version"] = FINGERPRINTS_VERSION - 1
+    cache_dir = tmp_path / "cache"
+    save_fingerprints(stale, cache_dir / "species_fingerprints.json.gz")
+
+    bundled = tmp_path / "bundled_fingerprints.json.gz"
+    save_fingerprints(
+        _fingerprint_payload("Bordetella pertussis", _SPECIES_SEQ), bundled
+    )
+    monkeypatch.setattr(
+        "gmlst.core.species_id.bundled_fingerprints_path", lambda: bundled
+    )
+
+    result = CliRunner().invoke(
+        main, ["typing", "mlst", str(sample), "--cache-dir", str(cache_dir)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "outdated" in result.output
+    assert "[auto-selected] bpertussis_1" in result.output
+    assert captured["scheme"] == "bpertussis_1"
+
+
 def test_auto_flow_species_detected_but_no_scheme_of_type_exits_2(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -486,6 +521,13 @@ def test_auto_flow_multiple_schemes_interactive_selection(
     assert result.exit_code == 0
     assert "Select scheme" in result.output
     assert "[auto-selected] ecob_1 (species detection, user selection)" in result.output
+    # Interactive candidate list and prompt go to stderr, leaving stdout clean.
+    assert "Select scheme" not in result.stdout
+    assert "ecoa_1" not in result.stdout
+    assert "ecob_1" not in result.stdout
+    assert "1. ecoa_1" in result.stderr
+    assert "2. ecob_1" in result.stderr
+    assert "Select scheme" in result.stderr
     assert captured["scheme"] == "ecob_1"
 
 
@@ -515,7 +557,7 @@ def test_auto_flow_ambiguous_species_lists_scored_candidates(
     )
     cache_dir = tmp_path / "cache"
     payload = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [
@@ -635,7 +677,7 @@ def test_scheme_update_fingerprints_missing_only_builds_only_new(
     allele_file.parent.mkdir(parents=True)
     allele_file.write_text(f">tst_1\n{_SPECIES_SEQ}\n")
     existing = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [
@@ -698,7 +740,7 @@ def test_scheme_update_fingerprints_missing_only_nothing_to_do(
     import zlib as _z
 
     existing = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [{"organism": "Testus testus", "hashes": [1]}],

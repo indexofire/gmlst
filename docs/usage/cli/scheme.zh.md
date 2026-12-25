@@ -280,21 +280,24 @@ gmlst scheme update-fingerprints --missing-only
 ### 工作原理
 
 1. 按物种名分组所有目录方案
-2. 每物种选最小 MLST 方案（无 MLST 则用 cgMLST）
+2. 每物种选择其首选/经典 MLST 方案（无 MLST 方案的物种跳过）
 3. 未缓存的方案自动下载（限流容错）
-4. 素描看家基因序列（k=21, 每 7 个 k-mer 采样, 每物种上限 5000）
-5. 保存为 zlib 压缩 JSON（170+ 物种约 1 MB）
+4. 素描每个基因座的等位基因（k=21，每 7 个 k-mer 采样），仅保留至少四分之一等位基因共有（多记录至少 2 条）的 k-mer，避免首条异常记录抹掉信号并保持多样性方案有足够哈希
+5. 保存为 zlib 压缩 JSON（170+ 物种约 1 MB，格式版本 2）
 
 ### 检测查找顺序
 
 `typing` 省略 `-s`/`-n` 时的指纹库查找优先级：
 
-1. `<缓存>/species_fingerprints.json.gz`（用户构建，最新）
+1. `<缓存>/species_fingerprints.json.gz`（用户构建，当前格式版本）
 2. `src/gmlst/data/species_fingerprints.json.gz`（随包分发）
 3. 交互式提示是否立即构建（仅 TTY）
+
+旧格式的本地数据库会被提示跳过并改用随包数据库。
 
 ### 注意事项
 
 - PubMLST 需要 API key 才能获取 2024 年后数据：`gmlst config set GMLST_PUBMLST_API_KEY <key>`
 - 限流服务器可能导致部分下载失败；重跑即可（已缓存方案秒过）
+- 随包条目中 138 个使用 v2 共有 k-mer；8 个保留旧构建（5 个方案现需 BIGSdb 认证，3 个已不再归类为 MLST）
 - 完整物种覆盖清单见[指纹数据库文档](../fingerprint-database.zh.md)

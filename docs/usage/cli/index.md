@@ -93,6 +93,9 @@ Scheme auto-detection notes:
 
 - With a unique detection and several same-type schemes, the lone cached candidate is auto-selected; otherwise gmlst lists candidates (cached ones marked) for interactive choice.
 - Curated per-organism preference orders ship in `src/gmlst/data/scheme_preferences.json` and drive both `--guess` and auto-detection.
+- The selected/auto-selected scheme is downloaded automatically when typing starts if not already cached; no separate `scheme download` step is needed. Ambiguous candidates in non-interactive stdin exit with status 2 before downloading; choose another run with `-s` / `-n` or interactively.
+- Without `--guess`, multi-file invocations resolve one scheme from the first non-FASTQ (FASTA) sample and apply it to every input file; mixed-species files need `--guess`. With `--guess`, each FASTA assembly is detected independently, missing schemes auto-download, samples are grouped by `(scheme, provider)`, TSV output has one section per scheme, unresolvable samples are skipped with reasons, and FASTQ samples are skipped because detection needs an assembly.
+- Without `-o`, results go to stdout while candidates, prompts, progress, status, and logs go to stderr, so shell redirection (`gmlst typing mlst ... > results.tsv`) and pipes work directly.
 
 `cgmlst` prefilter options:
 

@@ -113,23 +113,28 @@ gmlst scheme update-fingerprints --missing-only
 ### How it works
 
 1. Groups all catalog schemes by organism name
-2. For each organism, selects the smallest MLST scheme (skips if none available)
+2. For each organism, selects its preferred/classic MLST scheme (skips organisms with no MLST scheme)
 3. Downloads the scheme if not cached (rate-limit tolerant)
-4. Sketches housekeeping gene sequences (k=21, sample every 7th k-mer, cap 5000/species)
-5. Saves as zlib-compressed JSON (~1 MB for 170+ species)
+4. Sketches each locus's alleles (k=21, sample every 7th k-mer) and keeps k-mers
+   shared by at least a quarter of alleles (min 2), so a divergent first record
+   cannot blank the signal while diverse schemes keep enough hashes
+5. Saves as zlib-compressed JSON (~1 MB for 170+ species, format version 2)
 
 ### Detection lookup order
 
 When `typing` omits `-s`/`-n`, the fingerprint database is resolved in this order:
 
-1. `<cache>/species_fingerprints.json.gz` (user-built, freshest)
+1. `<cache>/species_fingerprints.json.gz` (user-built, current format version)
 2. `src/gmlst/data/species_fingerprints.json.gz` (bundled with package)
 3. Interactive prompt to build now (TTY only)
+
+An outdated local database is ignored with a notice and the bundled database is used.
 
 ### Notes
 
 - PubMLST requires an API key for post-2024 data: `gmlst config set GMLST_PUBMLST_API_KEY <key>`
 - Rate-limited servers may cause some downloads to fail; re-run to retry (cached schemes skip instantly)
+- Bundled entries use v2 consensus k-mers for 138 organisms; 8 keep the previous build (5 schemes now require BIGSdb authentication, 3 are no longer classified as MLST)
 - See [fingerprint database coverage](../fingerprint-database.md) for the full species list
 
 ## update

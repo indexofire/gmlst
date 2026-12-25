@@ -1,15 +1,18 @@
 """Species identification from genome k-mer fingerprints.
 
 A fingerprint is the set of canonical k-mer codes (same rolling hash as
-:mod:`gmlst.kmer_prefilter`) sampled from one species' smallest MLST
-scheme. A query genome is sketched the same way and scored by
-containment — ``|query ∩ fingerprint| / |fingerprint|`` — because the
-genome sketch is huge and noisy while the fingerprint is the reference.
+:mod:`gmlst.kmer_prefilter`) carried by at least a quarter of the catalogued
+alleles at each locus of one organism's MLST scheme (and by at least two
+alleles when the locus has multiple records). A query genome is sketched
+the same way and scored by containment — ``|query ∩ fingerprint| /
+|fingerprint|`` — because the genome sketch is huge and noisy while the
+fingerprint is the reference.
 """
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,7 @@ from gmlst.database.cache import DatabaseCache
 from gmlst.fasta_io import iter_fasta_records
 from gmlst.kmer_prefilter import _iter_canonical_kmer_codes
 
+FINGERPRINTS_VERSION = 2
 FINGERPRINT_K = 21
 FINGERPRINT_SAMPLE_RATE = 7
 FINGERPRINTS_GZ_FILENAME = "species_fingerprints.json.gz"
@@ -29,9 +33,8 @@ BUNDLED_FINGERPRINTS_PATH = (
     Path(__file__).parent.parent / "data" / FINGERPRINTS_GZ_FILENAME
 )
 
-# Cap on allele sequences sketched per scheme: one allele per locus, at
-# most this many loci.
-MAX_SCHEME_SEQUENCES = 2000
+# Cap on loci sketched per scheme.
+MAX_SCHEME_LOCI = 2000
 # Cap on genome bases read for one detection query.
 GENOME_SKETCH_CAP_BP = 5_000_000
 
@@ -214,13 +217,29 @@ def load_fingerprints(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
+def is_compatible_fingerprints(payload: dict[str, Any]) -> bool:
+    """Return True when *payload* uses the current fingerprint format/params."""
+    return (
+        payload.get("version") == FINGERPRINTS_VERSION
+        and payload.get("k") == FINGERPRINT_K
+        and payload.get("sample_rate") == FINGERPRINT_SAMPLE_RATE
+    )
+
+
 def merge_fingerprints(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """Return *base* plus organisms from *new* that *base* lacks.
 
     Existing entries win (case-insensitive organism match). Raises
     ValueError when the two payloads were sketched with different
-    k-mer size or sample rate, since their hashes are not comparable.
+    format version, k-mer size, or sample rate, since their hashes are
+    not comparable.
     """
+    if base.get("version") != new.get("version"):
+        raise ValueError(
+            "Cannot merge fingerprints with different versions: "
+            f"existing version={base.get('version')}, "
+            f"new version={new.get('version')}. Rebuild the full database."
+        )
     params = ("k", "sample_rate")
     if any(base.get(key) != new.get(key) for key in params):
         raise ValueError(
@@ -256,11 +275,13 @@ def build_fingerprints(
     before any download, which lets callers build only missing entries.
 
     Each organism is sketched from its preferred/classic MLST scheme
-    (organisms with only cgMLST schemes are skipped); the
-    source scheme is downloaded via ``cache.ensure_scheme`` when needed.
-    Failures for one organism skip that organism without aborting the
-    build. ``progress_cb(event, detail)`` observes the build: ``total``,
-    ``download``, ``sketch``, and ``skip`` events.
+    (organisms with only cgMLST schemes are skipped) using k-mers shared
+    by at least a quarter of each locus's alleles (minimum two alleles
+    when a locus has multiple records); the source scheme is downloaded
+    via ``cache.ensure_scheme`` when needed. Failures for one organism
+    skip that organism without aborting the build. ``progress_cb(event,
+    detail)`` observes the build: ``total``, ``download``, ``sketch``,
+    and ``skip`` events.
     """
 
     def emit(event: str, detail: str) -> None:
@@ -318,7 +339,7 @@ def build_fingerprints(
         emit("sketch", organism)
 
     return {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": fingerprints,
@@ -421,16 +442,29 @@ def _select_source_scheme(
     return None
 
 
-def _sketch_scheme(
-    scheme: Any, *, max_sequences: int = MAX_SCHEME_SEQUENCES
-) -> set[int]:
-    """Sketch the first allele of each locus, capped at *max_sequences*
-    sequences per scheme.
+def _locus_shared_hashes(locus_sequences: dict[str, str]) -> set[int]:
+    """Return sampled k-mers shared by a quarter of *locus_sequences*.
 
-    One allele per locus keeps the fingerprint a compact species signal:
-    containment scoring measures how much of the reference fingerprint a
-    query genome carries, and a single genome carries only one allele of
-    each housekeeping gene.
+    At least two alleles must carry the k-mer whenever a locus has more
+    than one catalogued allele; a single record is used as-is.
+    """
+    allele_count = len(locus_sequences)
+    if allele_count == 0:
+        return set()
+    min_support = 1 if allele_count == 1 else max(2, (allele_count + 3) // 4)
+    counts: Counter[int] = Counter()
+    for sequence in locus_sequences.values():
+        counts.update(sketch_sequence(sequence))
+    return {code for code, count in counts.items() if count >= min_support}
+
+
+def _sketch_scheme(scheme: Any, *, max_loci: int = MAX_SCHEME_LOCI) -> set[int]:
+    """Sketch k-mers shared across each locus's catalogued alleles.
+
+    Requiring support from at least a quarter of alleles (and at least two
+    when multiple exist) prevents a divergent or mislabeled first record
+    from blanking out the species signal, while keeping enough alleles in
+    common for a query genome carrying any mainstream allele to match.
     """
     allele_files = getattr(scheme, "allele_files", None) or {}
     if not allele_files:
@@ -438,11 +472,8 @@ def _sketch_scheme(
     allele_sequences = load_scheme_allele_sequences_impl(
         allele_files,
         split_allele_header_fn=split_allele_header_impl,
-        max_per_locus=1,
     )
     hashes: set[int] = set()
-    for locus_sequences in list(allele_sequences.values())[:max_sequences]:
-        for sequence in locus_sequences.values():
-            hashes |= sketch_sequence(sequence)
-            break
+    for locus_sequences in list(allele_sequences.values())[:max_loci]:
+        hashes |= _locus_shared_hashes(locus_sequences)
     return hashes

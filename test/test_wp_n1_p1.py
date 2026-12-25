@@ -24,6 +24,7 @@ from gmlst.core.gene_predictor import PredictedGene
 from gmlst.core.species_id import (
     FINGERPRINT_K,
     FINGERPRINT_SAMPLE_RATE,
+    FINGERPRINTS_VERSION,
     save_fingerprints,
     sketch_sequence,
 )
@@ -68,7 +69,7 @@ def _count_plain_fastq_reads(path: Path) -> int:
 
 def _make_fingerprints(*pairs: tuple[str, str]) -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [

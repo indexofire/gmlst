@@ -154,22 +154,38 @@ def _run_guess_typing(
 
     cache = typing_cmd.DatabaseCache(cache_dir)
     fingerprints_file = species_id.fingerprints_path(cache)
+    payload: dict[str, Any] | None = None
     if fingerprints_file.exists():
-        payload = _load_guess_fingerprints(fingerprints_file)
-        if payload is None:
+        candidate = _load_guess_fingerprints(fingerprints_file)
+        if candidate is None:
             return 1
-    else:
-        bundled = species_id.bundled_fingerprints_path()
-        if bundled is not None:
-            payload = _load_guess_fingerprints(bundled)
-            if payload is None:
-                return 1
+        if species_id.is_compatible_fingerprints(candidate):
+            payload = candidate
         else:
             status_console.print(
-                "[yellow]guess:[/yellow] building fingerprint database…"
+                "[yellow]guess:[/yellow] fingerprint database is outdated; "
+                "using the bundled database"
             )
-            payload, _counts = build_fingerprints_with_progress(cache)
-            species_id.save_fingerprints(payload, fingerprints_file)
+    if payload is None:
+        bundled = species_id.bundled_fingerprints_path()
+        if bundled is not None:
+            bundled_payload = _load_guess_fingerprints(bundled)
+            if bundled_payload is None:
+                return 1
+            if species_id.is_compatible_fingerprints(bundled_payload):
+                payload = bundled_payload
+    if payload is None:
+        status_console.print("[yellow]guess:[/yellow] building fingerprint database…")
+        built, _counts = build_fingerprints_with_progress(cache)
+        if not species_id.is_compatible_fingerprints(built):
+            err_console.print(
+                "[red]Error:[/red] built fingerprint database has an "
+                "unexpected format; rebuild it with: "
+                "gmlst scheme update-fingerprints"
+            )
+            return 1
+        payload = built
+        species_id.save_fingerprints(payload, fingerprints_file)
 
     type_set, _type_label = _scheme_types_for_mode(mode)
     plan = resolve_guess_routes(

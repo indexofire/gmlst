@@ -897,7 +897,7 @@ def test_run_guess_typing_fingerprint_fallbacks_and_all_skipped(
     # 2. No cached & no bundled fingerprints -> builds & saves, then all skipped -> 1.
     monkeypatch.setattr(species_id, "bundled_fingerprints_path", lambda: None)
     built_payload: dict[str, Any] = {
-        "version": 1,
+        "version": species_id.FINGERPRINTS_VERSION,
         "k": 21,
         "sample_rate": 7,
         "fingerprints": [],
@@ -933,7 +933,13 @@ def test_run_guess_typing_mixed_species_json_pretty_and_io_errors(
     _seed_cached_scheme(cache, "org_b_1", provider="local", register_local_catalog=True)
     fp_path = species_id.fingerprints_path(cache)
     species_id.save_fingerprints(
-        {"version": 1, "k": 21, "sample_rate": 7, "fingerprints": []}, fp_path
+        {
+            "version": species_id.FINGERPRINTS_VERSION,
+            "k": 21,
+            "sample_rate": 7,
+            "fingerprints": [],
+        },
+        fp_path,
     )
 
     sample_a = tmp_path / "a.fna"

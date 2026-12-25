@@ -19,6 +19,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | 指定 MLST 方案名称，例如 `saureus_1`、`ecoli_1`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
+| `-g, --guess` | 无人值守混合物种分型：逐样本检测物种、自动选择/下载方案，并按 `(scheme, provider)` 路由。与 `-s`/`-n` 及 novel 参数互斥。 | 关闭 |
 | `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | 选择比对后端。 | `blastn` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
@@ -40,11 +41,18 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 ### 示例
 ```bash
 gmlst typing mlst -s saureus_1 sample.fasta
+gmlst typing mlst sample.fna                    # 自动检测物种和方案
+gmlst typing mlst --guess assemblies/*.fna      # 混合物种批处理
+gmlst typing mlst --guess assemblies/*.fna > results.tsv   # 直接重定向，无需 -o
+gmlst typing mlst sample.fna --format json > results.json
 gmlst typing mlst -s saureus_1 -b minimap2 sample_R1.fastq.gz sample_R2.fastq.gz
 gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
 ```
 
 ### 注意事项
+- 不指定 `-o/--output` 时，结果输出到 stdout；候选列表、交互提示、进度条、状态信息和日志都输出到 stderr，因此可以直接用 `gmlst typing mlst ... > results.tsv` 或管道保存/传递 JSON、TSV，stdout 始终只含结果数据。
+- 不带 `-s`/`-n` 时，物种自动检测只使用第一个非 FASTQ（FASTA）样本解析出**一个**方案并应用于整次调用；选定方案若尚未缓存，会在分型开始时自动下载。若输入包含不同物种，未加 `--guess` 时后续样本会被按错误的方案分型。
+- 检测存在歧义时会列出候选供交互选择；非交互运行会以状态码 2 退出并提示使用 `-s` / `-n`。混合物种 FASTA 请使用 `--guess`：逐样本检测物种、自动下载缺失方案、按方案/provider 分组，TSV 每个方案单独成节，无法解析的样本带原因跳过；`--guess` 与 `-s`/`-n` 及 novel 参数互斥，且因物种检测依赖组装序列会跳过 FASTQ 样本。
 - `mlst` 会自动识别常见的双端 FASTQ 命名模式，例如 `_R1/_R2`、`_1/_2`、`.1/.2`，并把它们作为 paired-end 输入传给支持的后端。
 - 支持 `.fastq`、`.fq` 和 `.gz` 变体。
 - `JSON` 输出包含每个位点的结构化调用信息，适合后续 novel 数据提取。
@@ -66,6 +74,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | 指定 cgMLST 或 wgMLST 方案名称，例如 `vparahaemolyticus_3`。可省略：省略时按物种自动检测，或改用 `-n`。 |
 | `-n, --organism TEXT` | 按物种/方案名子串解析方案（唯一命中自动选择）。 | 必填 |
+| `-g, --guess` | 无人值守混合物种分型：逐样本检测物种、自动选择/下载方案，并按 `(scheme, provider)` 路由。与 `-s`/`-n` 及 novel 参数互斥。 | 关闭 |
 | `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | 选择比对后端。 | `minimap2` |
 | `--min-id FLOAT` | 最小百分比 identity。 | `95.0` |
 | `--min-cov FLOAT` | 最小 allele 覆盖度，范围 0 到 1。 | `0.95` |
@@ -123,6 +132,8 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 ### 示例
 ```bash
 gmlst typing cgmlst -s vparahaemolyticus_3 sample.fna
+gmlst typing cgmlst sample.fna                    # 自动检测物种和方案
+gmlst typing cgmlst --guess assemblies/*.fna      # 混合物种批处理
 gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode fast sample.fna
 gmlst typing cgmlst -s vparahaemolyticus_3 --prefilter-k 31 --prefilter-top-n 20 sample.fna
 gmlst typing cgmlst -s vparahaemolyticus_3 --call-policy chewbbaca --cds-coordinates-out cds.tsv sample.fna
@@ -130,6 +141,8 @@ gmlst typing cgmlst -s vparahaemolyticus_3 --call-policy chewbbaca --cds-coordin
 
 ### 注意事项
 - `typing cgmlst` 的默认后端是 `minimap2`。
+- 不指定 `-o` 时，TSV/JSON/pretty 结果输出到 stdout，候选列表、交互提示、进度条和状态信息输出到 stderr，因此可直接使用 shell 重定向和管道（如 `gmlst typing cgmlst ... > results.tsv`）。
+- 不带 `-s`/`-n` 时，物种自动检测只用第一个非 FASTQ 样本解析一个方案并应用于全部输入文件；选定方案在首次使用时自动下载。混合物种 FASTA 批处理请加 `--guess`：逐样本检测并按方案/provider 分组，缺失方案自动下载，TSV 每个方案单独成节，无法解析的样本带原因跳过；`--guess` 模式下 FASTQ 样本会被跳过。
 - 对 FASTQ 输入，CLI 会把请求的 `-b minimap2` 自动切换到 `-b kma`，并把 `--cgmlst-mode` 当作兼容层选项处理，因为 chew 风格优化主要面向 FASTA 组装输入。
 - `--call-policy chewbbaca` 仅支持 FASTA 组装输入，输出与真实 chewBBACA 一致的分类标签（`LNF`、`NIPH`、`NIPHEM`、`ASM`、`ALM`、`PLOT3`、`PLOT5`、`LOTSC`、精确编号与推断新等位基因）。
 - 推断新等位基因按每个位点从 `max_known_allele_id + 1` 起做批次唯一编号：某新 CDS 序列首次出现记为 `INF-<new_id>`，同批次后续样本出现完全相同序列记为 `<new_id>`，不同新序列依次记为 `INF-<new_id + 1>`，彻底避免 MST/暴发聚类中的假碰撞。默认开启 `--chew-cds-gate`，非精确命中按坐标匹配预测 CDS 并基于 `mode_len ± 20%` 判定 `ASM`/`ALM`；使用 `--no-chew-cds-gate` 可关闭 CDS 门控。

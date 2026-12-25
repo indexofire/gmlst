@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from typing import Any, Literal
 
 import gseek
 from gseek.adapter import AlignRequest
+from gseek.errors import ExecutionError
 from gseek.index import IndexPolicy
 from gseek.types import InputKind
 
@@ -60,6 +62,55 @@ _KMA_FASTA_MAX_OVERLAP = 12_000
 
 # Re-exported for parser unit tests.
 _parse_kma_res = parse_kma_res_fast
+
+logger = logging.getLogger(__name__)
+
+
+def _kma_fasta_window_size(default: int) -> int:
+    """Initial shred window; ``GMLST_KMA_FASTA_WINDOW`` (bp) overrides the default.
+
+    Users on KMA 1.7.x, whose ``-asm`` mode segfaults on some 50 kb windows, can
+    start at a smaller window (e.g. 25000) to avoid the crash-then-retry cycle.
+    """
+    raw = os.getenv("GMLST_KMA_FASTA_WINDOW", "").strip()
+    if not raw:
+        return default
+    try:
+        override = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid GMLST_KMA_FASTA_WINDOW=%r", raw)
+        return default
+    return override if override >= 1_000 else default
+
+
+def _kma_fasta_window_plans(
+    window_size: int, overlap: int, max_allele: int
+) -> list[tuple[int, int]]:
+    """Window/overlap fallbacks tried when KMA crashes on a shredded assembly.
+
+    KMA 1.7.x can segfault inside ``-asm`` on one particular 50 kb window (the
+    crash depends on the window's exact content and on the template DB, and
+    disappears when the same sequence is cut differently). Each plan must stay
+    wider than the longest allele plus two overlaps so intact alleles remain
+    detectable inside a window.
+    """
+    floor = max(10_000, max_allele + 2 * overlap + 1_000)
+    plans: list[tuple[int, int]] = [(window_size, overlap)]
+    half = max(floor, window_size // 2)
+    wider = min(_KMA_FASTA_MAX_OVERLAP, overlap * 2)
+    if half < window_size:
+        plans.append((half, overlap))
+    if half < window_size and wider > overlap:
+        plans.append((half, wider))
+    quarter = max(floor, window_size // 4)
+    if quarter < half:
+        plans.append((quarter, wider))
+    return plans
+
+
+def _is_crashed_kma(exc: ExecutionError) -> bool:
+    """True when the KMA child was killed by a signal (negative return code)."""
+    return exc.returncode is not None and exc.returncode < 0
 
 
 def _has_complete_kma_db(index_path: Path) -> bool:
@@ -160,9 +211,15 @@ class KmaAligner:
 
     supports_clustered_fastq: bool = True
 
+    _MEMO_LIMIT = 4096
+
     def __init__(self, threads: int = 1, **kwargs: Any) -> None:
         self.threads = threads
         self.fastq_mem_mode = bool(kwargs.get("fastq_mem_mode", False))
+        # sample path -> index of the shred window plan that last aligned it without
+        # a KMA crash; cgMLST Stage-2 rescue re-aligns the same sample many times and
+        # starts from the plan Stage-1 succeeded with instead of crashing again.
+        self._window_plan_memo: dict[Path, int] = {}
 
     def align_fastq_clustered(
         self,
@@ -252,19 +309,94 @@ class KmaAligner:
         # that makes FASTA typing 1.7x-2.3x slower than lock-free -t 1.
         effective_threads = 1 if input_type == "fasta" else self.threads
 
+        plans: list[tuple[int | None, int | None]] = [(None, None)]
+        if input_type == "fasta" and isinstance(sample, Path) and sample.is_file():
+            max_allele = (
+                max_allele_length_cached(alleles_fasta)
+                if alleles_fasta.is_file()
+                else 2_000
+            )
+            overlap = max(
+                _KMA_FASTA_MIN_OVERLAP,
+                min(max_allele + 500, _KMA_FASTA_MAX_OVERLAP),
+            )
+            window_size = _kma_fasta_window_size(
+                max(_KMA_FASTA_MIN_WINDOW, overlap * 4)
+            )
+            plans = _kma_fasta_window_plans(window_size, overlap, max_allele)
+
+        matches: list[AlleleMatch] = []
+        first = 0
+        if plans[0][0] is not None:
+            first = min(self._window_plan_memo.get(sample_path, 0), len(plans) - 1)
+        for attempt in range(first, len(plans)):
+            window_size, overlap = plans[attempt]
+            try:
+                matches = self._align_once(
+                    sample,
+                    index_path,
+                    loci,
+                    input_type,
+                    base_params,
+                    alleles_fasta,
+                    has_prebuilt_db,
+                    effective_threads,
+                    window_size,
+                    overlap,
+                )
+                if plans[0][0] is not None:
+                    if len(self._window_plan_memo) >= self._MEMO_LIMIT:
+                        self._window_plan_memo.clear()
+                    self._window_plan_memo[sample_path] = attempt
+                break
+            except ExecutionError as exc:
+                # A signal-killed KMA (e.g. the 1.7.x -asm segfault on one
+                # specific window) is retried with a different shred grid instead
+                # of aborting the whole batch; any other failure propagates.
+                if (
+                    window_size is None
+                    or not _is_crashed_kma(exc)
+                    or attempt == len(plans) - 1
+                ):
+                    self._window_plan_memo.pop(sample_path, None)
+                    raise
+                next_window, next_overlap = plans[attempt + 1]
+                logger.warning(
+                    "kma crashed on %s (exit code %s); retrying with %d bp windows "
+                    "and %d bp overlap",
+                    sample_path.name,
+                    exc.returncode,
+                    next_window,
+                    next_overlap,
+                )
+
+        called = {match.locus for match in matches}
+        return AlignmentResult(
+            sample_id=sample_id,
+            matches=matches,
+            failed_loci=[locus for locus in loci if locus not in called],
+            backend=self.name,
+            runtime_seconds=time.perf_counter() - started,
+        )
+
+    def _align_once(
+        self,
+        sample: Path | tuple[Path, Path],
+        index_path: Path,
+        loci: list[str],
+        input_type: Literal["fasta", "fastq"],
+        base_params: dict[str, Any],
+        alleles_fasta: Path,
+        has_prebuilt_db: bool,
+        effective_threads: int,
+        window_size: int | None,
+        overlap: int | None,
+    ) -> list[AlleleMatch]:
+        """One KMA alignment attempt under a given shred window plan."""
         with contextlib.ExitStack() as stack:
             effective_sample: Path | tuple[Path, Path] = sample
             if input_type == "fasta" and isinstance(sample, Path) and sample.is_file():
-                max_allele = (
-                    max_allele_length_cached(alleles_fasta)
-                    if alleles_fasta.is_file()
-                    else 2_000
-                )
-                overlap = max(
-                    _KMA_FASTA_MIN_OVERLAP,
-                    min(max_allele + 500, _KMA_FASTA_MAX_OVERLAP),
-                )
-                window_size = max(_KMA_FASTA_MIN_WINDOW, overlap * 4)
+                assert window_size is not None and overlap is not None
                 tmp_root = os.getenv("GMLST_TMPDIR") or None
                 if tmp_root is not None:
                     Path(tmp_root).mkdir(parents=True, exist_ok=True)
@@ -396,11 +528,4 @@ class KmaAligner:
                             input_type=input_type,
                         )
 
-        called = {match.locus for match in matches}
-        return AlignmentResult(
-            sample_id=sample_id,
-            matches=matches,
-            failed_loci=[locus for locus in loci if locus not in called],
-            backend=self.name,
-            runtime_seconds=time.perf_counter() - started,
-        )
+        return matches

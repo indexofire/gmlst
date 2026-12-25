@@ -34,7 +34,7 @@ from gmlst.core.gene_predictor import (
     ProdigalPredictor,
     create_pyrodigal_training_file,
 )
-from gmlst.core.species_id import schemes_for_organism
+from gmlst.core.species_id import FINGERPRINTS_VERSION, schemes_for_organism
 from gmlst.core.types import CgmlstModeOverrides
 from gmlst.fasta_io import merge_fasta_files
 from gmlst.kmer_prefilter import prefilter_assembly_candidates
@@ -1514,7 +1514,7 @@ def test_guess_plan_routes_escherichia_spp_fingerprint_to_ecoli_cgmlst(
     sample = tmp_path / "ecoli.fna"
     sample.write_text(f">c1\n{seq}\n")
     payload = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [

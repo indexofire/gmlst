@@ -12,9 +12,12 @@ from gmlst.core.species_id import (
     DETECT_MIN_CONTAINMENT,
     FINGERPRINT_K,
     FINGERPRINT_SAMPLE_RATE,
+    FINGERPRINTS_VERSION,
+    _sketch_scheme,
     build_fingerprints,
     detect_species,
     fingerprints_path,
+    is_compatible_fingerprints,
     is_unique_detection,
     load_fingerprints,
     merge_fingerprints,
@@ -273,7 +276,7 @@ def test_schemes_for_organism_sorts_by_loci_then_name() -> None:
 
 def test_save_and_load_fingerprints_roundtrip(tmp_path: Path) -> None:
     payload = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [_fingerprint("Org", [3, 1, 2])],
@@ -325,6 +328,119 @@ class _FakeDownloadCache(_FakeCatalogCache):
         return Scheme(name=name, loci=[locus], allele_files={locus: locus_file})
 
 
+def test_sketch_scheme_uses_majority_allele_not_first_record(
+    tmp_path: Path,
+) -> None:
+    # The first catalogued allele is an outlier; the other two agree.
+    conserved = "ACCTGATCGGTACAGCTAAGGCTTGCAATCGGTACAGGCTTAACCGGATCCAATG" * 2
+    outlier = "TTAGGCCTTAGCCAATCGGTCAAGGTTACAACCGGTTAAGCCTTGGATCAATCTTT" * 2
+    allele_file = tmp_path / "loc.tfa"
+    allele_file.write_text(
+        f">loc_1\n{outlier}\n>loc_2\n{conserved}\n>loc_3\n{conserved}\n"
+    )
+    scheme = Scheme(name="s_1", loci=["loc"], allele_files={"loc": allele_file})
+
+    hashes = _sketch_scheme(scheme)
+
+    assert hashes == sketch_sequence(conserved)
+    assert not (hashes & sketch_sequence(outlier))
+
+
+def test_build_fingerprints_majority_survives_outlier_first_allele(
+    tmp_path: Path,
+) -> None:
+    conserved = "ACCTGATCGGTACAGCTAAGGCTTGCAATCGGTACAGGCTTAACCGGATCCAATG" * 2
+    outlier = "TTAGGCCTTAGCCAATCGGTCAAGGTTACAACCGGTTAAGCCTTGGATCAATCTTT" * 2
+    allele_file = tmp_path / "loc.tfa"
+    allele_file.write_text(
+        f">loc_1\n{outlier}\n>loc_2\n{conserved}\n>loc_3\n{conserved}\n"
+    )
+
+    class _MultiAlleleCache(_FakeCatalogCache):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "pubmlst": [
+                        {
+                            "scheme_name": "multi_1",
+                            "organism": "Multi organism",
+                            "scheme_type": "mlst",
+                            "n_loci": 1,
+                            "provider": "pubmlst",
+                        }
+                    ]
+                }
+            )
+            self.root = tmp_path
+
+        def is_downloaded(self, name: str, provider: str) -> bool:
+            return False
+
+        def ensure_scheme(self, name: str, provider: str = "pubmlst", **_kwargs):
+            return Scheme(name=name, loci=["loc"], allele_files={"loc": allele_file})
+
+    payload = build_fingerprints(_MultiAlleleCache())
+
+    fingerprint = payload["fingerprints"][0]
+    assert set(fingerprint["hashes"]) == sketch_sequence(conserved)
+
+
+def test_is_compatible_fingerprints_requires_current_version() -> None:
+    assert is_compatible_fingerprints(
+        {
+            "version": FINGERPRINTS_VERSION,
+            "k": FINGERPRINT_K,
+            "sample_rate": FINGERPRINT_SAMPLE_RATE,
+            "fingerprints": [],
+        }
+    )
+    assert not is_compatible_fingerprints(
+        {
+            "version": FINGERPRINTS_VERSION - 1,
+            "k": FINGERPRINT_K,
+            "sample_rate": FINGERPRINT_SAMPLE_RATE,
+            "fingerprints": [],
+        }
+    )
+
+
+def test_merge_fingerprints_rejects_incompatible_versions() -> None:
+    base = {
+        "version": FINGERPRINTS_VERSION - 1,
+        "k": FINGERPRINT_K,
+        "sample_rate": FINGERPRINT_SAMPLE_RATE,
+        "fingerprints": [],
+    }
+    new = {
+        "version": FINGERPRINTS_VERSION,
+        "k": FINGERPRINT_K,
+        "sample_rate": FINGERPRINT_SAMPLE_RATE,
+        "fingerprints": [],
+    }
+
+    with pytest.raises(ValueError, match="different versions"):
+        merge_fingerprints(base, new)
+
+
+def test_bundled_fingerprints_detect_yersinia_enterocolitica() -> None:
+    """Regression: majority fingerprints keep Yersinia in the top candidates."""
+    from gmlst.core.species_id import bundled_fingerprints_path
+
+    bundled = bundled_fingerprints_path()
+    assert bundled is not None
+    payload = load_fingerprints(bundled)
+    assert is_compatible_fingerprints(payload)
+
+    query = sketch_fasta_sample(
+        Path(__file__).parent / "data" / "yenterocolitica_mlst.fna"
+    )
+    ranked = detect_species(query, payload["fingerprints"])
+
+    top = dict(ranked[:2])
+    assert top["Yersinia enterocolitica"] > 0.5
+    assert "Yersinia pseudotuberculosis" in top
+
+
 def test_build_fingerprints_picks_smallest_mlst_scheme(tmp_path: Path) -> None:
     cache = _FakeDownloadCache(
         {
@@ -348,7 +464,7 @@ def test_build_fingerprints_picks_smallest_mlst_scheme(tmp_path: Path) -> None:
         tmp_path,
     )
     payload = build_fingerprints(cache)
-    assert payload["version"] == 1
+    assert payload["version"] == FINGERPRINTS_VERSION
     assert payload["k"] == FINGERPRINT_K
     assert len(payload["fingerprints"]) == 1
     fingerprint = payload["fingerprints"][0]
@@ -630,13 +746,13 @@ def test_build_fingerprints_exclude_skips_without_download(tmp_path: Path) -> No
 
 def test_merge_fingerprints_keeps_base_and_adds_new() -> None:
     base = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [{"organism": "Alpha one", "hashes": [1]}],
     }
     new = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [
@@ -654,9 +770,14 @@ def test_merge_fingerprints_keeps_base_and_adds_new() -> None:
 
 
 def test_merge_fingerprints_rejects_incompatible_sketch_params() -> None:
-    base = {"version": 1, "k": FINGERPRINT_K + 1, "sample_rate": 1, "fingerprints": []}
+    base = {
+        "version": FINGERPRINTS_VERSION,
+        "k": FINGERPRINT_K + 1,
+        "sample_rate": 1,
+        "fingerprints": [],
+    }
     new = {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [],

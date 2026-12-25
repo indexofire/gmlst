@@ -93,6 +93,9 @@ gmlst typing -s schemefree sample.fna
 
 - 唯一检测且同类型方案有多个时，唯一已缓存候选自动选择；否则列出候选（标注已缓存项）供交互选择
 - 每物种的偏好顺序随包内置（`src/gmlst/data/scheme_preferences.json`），同时驱动 `--guess` 与自动检测
+- 自动选定或交互选中的方案若尚未下载，会在分型开始时自动下载，无需单独执行 `scheme download`；非交互模式下遇到歧义会在下载前以状态码 2 退出，请改用 `-s` / `-n` 或交互式重跑
+- 不带 `--guess` 时，多文件调用只按第一个非 FASTQ（FASTA）样本解析一个方案并应用于所有输入文件，混合物种需使用 `--guess`。带 `--guess` 时每个 FASTA 组装独立检测物种，缺失方案自动下载，样本按 `(scheme, provider)` 分组，TSV 每个方案单独成节，无法解析的样本带原因跳过；FASTQ 样本因检测依赖组装序列会被跳过
+- 不指定 `-o` 时结果输出到 stdout，候选、交互提示、进度、状态和日志输出到 stderr，因此可直接用 shell 重定向（`gmlst typing mlst ... > results.tsv`）和管道
 
 `cgmlst` 预过滤选项：
 

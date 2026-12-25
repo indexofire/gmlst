@@ -19,6 +19,7 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | Scheme name to type against. Optional: omit for species auto-detection, or use `-n`. | - |
 | `-n, --organism TEXT` | Resolve the scheme by organism/scheme-name substring (unique match auto-selects). | - |
+| `-g, --guess` | Unattended mixed-species typing: detect each sample's species, auto-select/download a scheme, route by `(scheme, provider)`. Incompatible with `-s`/`-n` and novel flags. | `False` |
 | `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | Alignment backend. | `blastn` |
 | `--min-id FLOAT` | Minimum percent identity for confident allele calls. | `95.0` |
 | `--min-cov FLOAT` | Minimum coverage fraction for confident allele calls. | `0.95` |
@@ -41,6 +42,10 @@ gmlst typing mlst [OPTIONS] SAMPLES...
 ### Examples
 ```bash
 gmlst typing mlst -s saureus_1 sample.fasta
+gmlst typing mlst sample.fna                    # auto-detect species and scheme
+gmlst typing mlst --guess assemblies/*.fna      # mixed-species batch
+gmlst typing mlst --guess assemblies/*.fna > results.tsv   # shell redirection (no -o needed)
+gmlst typing mlst sample.fna --format json > results.json
 gmlst typing mlst -s saureus_1 --format json samples/*.fasta -o results.json
 gmlst typing mlst -s saureus_1 -b kma reads/sample_R1.fastq.gz reads/sample_R2.fastq.gz
 gmlst typing mlst -s saureus_1 --novel-allele --novel-profile --data-dir novel_data sample.fasta
@@ -48,6 +53,9 @@ gmlst typing mlst -s saureus_1 --novel-allele --novel-profile --data-dir novel_d
 
 ### Notes
 - `typing mlst` accepts assembled FASTA input and backend-supported FASTQ input.
+- Without `-o/--output`, results are written to stdout while candidate lists, interactive prompts, progress bars, status messages, and logs go to stderr, so `gmlst typing mlst ... > results.tsv` (or piping JSON/TSV) works without `-o` and stdout stays results-only.
+- Without `-s`/`-n`, species auto-detection uses the first non-FASTQ (FASTA) sample to resolve **one** scheme for the whole invocation. The selected scheme is downloaded automatically when typing starts if it is not cached. All input files are then typed against that single scheme, so mixed-species batches without `--guess` will type later samples against the wrong scheme.
+- Ambiguous detection prints candidates for interactive selection; non-interactive runs exit with status 2 and ask for `-s` / `-n`. Use `--guess` for unattended per-sample routing of mixed-species inputs: each assembly gets its own species detection, missing schemes auto-download, samples group by scheme/provider, TSV output contains one section per scheme, and unresolvable samples are skipped with reasons. `--guess` is incompatible with `-s`/`-n` and novel flags, and skips FASTQ inputs because species detection requires an assembly.
 - Paired FASTQ files are auto-detected when names match common patterns such as `_R1/_R2`, `_1/_2`, or `.1/.2`, including `.fastq`, `.fq`, and `.gz` variants.
 - `--novel-allele` saves high-coverage non-public calls for later review. `--novel-profile` adds complete novel profiles and only works together with `--novel-allele`.
 - JSON output is the best input for downstream novel extraction with `gmlst utils extract`.
@@ -69,6 +77,7 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 | --- | --- | --- |
 | `-s, --scheme TEXT` | Scheme name to type against. Optional: omit for species auto-detection, or use `-n`. | - |
 | `-n, --organism TEXT` | Resolve the scheme by organism/scheme-name substring (unique match auto-selects). | - |
+| `-g, --guess` | Unattended mixed-species typing: detect each sample's species, auto-select/download a scheme, route by `(scheme, provider)`. Incompatible with `-s`/`-n` and novel flags. | `False` |
 | `-b, --backend [blastn\|kma\|minimap2\|nucmer\|strobealign\|minibwa\|bstrobealign]` | Alignment backend. | `minimap2` |
 | `--min-id FLOAT` | Minimum percent identity for confident allele calls. | `95.0` |
 | `--min-cov FLOAT` | Minimum coverage fraction for confident allele calls. | `0.95` |
@@ -106,6 +115,8 @@ gmlst typing cgmlst [OPTIONS] SAMPLES...
 ### Examples
 ```bash
 gmlst typing cgmlst -s vparahaemolyticus_3 sample.fna
+gmlst typing cgmlst sample.fna                    # auto-detect species and scheme
+gmlst typing cgmlst --guess assemblies/*.fna      # mixed-species batch
 gmlst typing cgmlst -s vparahaemolyticus_3 --cgmlst-mode fast sample.fna
 gmlst typing cgmlst -s vparahaemolyticus_3 --prefilter-k 31 --prefilter-top-n 20 sample.fna
 gmlst typing cgmlst -s vparahaemolyticus_3 --call-policy chewbbaca --cds-coordinates-out cds.tsv sample.fna
@@ -114,6 +125,8 @@ gmlst typing cgmlst -s vparahaemolyticus_3 -b kma -t 8 reads_R1.fastq.gz reads_R
 
 ### Notes
 - `typing cgmlst` is tuned for large locus sets, where the per-locus profile matters more than a compact legacy ST.
+- Without `-o`, TSV/JSON/pretty results go to stdout while prompts, candidates, progress, and status messages go to stderr, so shell redirection and pipes work directly (`gmlst typing cgmlst ... > results.tsv`).
+- Species auto-detection without `-s`/`-n` resolves one scheme from the first non-FASTQ sample for the entire invocation; the chosen scheme auto-downloads on first use. For mixed-species FASTA batches use `--guess` so each sample is detected independently and routed to its own scheme (missing schemes auto-download, results group by scheme/provider, unresolvable samples are skipped with reasons; FASTQ samples are skipped in `--guess` mode).
 - FASTA assemblies use the full cgMLST mode system. FASTQ input follows a KMA-first path. If you request `-b minimap2` with FASTQ files, `gmlst` auto-switches to `-b kma` and treats `--cgmlst-mode` as compatibility-only `fast` behavior.
 - `--call-policy chewbbaca` requires FASTA assemblies and renders chewBBACA-compatible per-locus classifications (`LNF`, `NIPH`, `NIPHEM`, `ASM`, `ALM`, `PLOT3`, `PLOT5`, `LOTSC`, exact `<id>`, and inferred alleles).
 - Inferred novel alleles follow real chewBBACA numbering per locus starting at `max_known_allele_id + 1`: the first sample carrying a distinct novel CDS sequence receives `INF-<new_id>`, subsequent samples in the same run carrying the exact same novel sequence receive `<new_id>`, and different novel sequences receive `INF-<new_id + 1>` (preventing false collisions in MST/clustering). Under `--chew-cds-gate` (default), non-exact calls are matched to overlapping predicted CDSs and evaluated against `mode_len ± 20%` (`ASM`/`ALM`). Use `--no-chew-cds-gate` only when you want classification without CDS gating.

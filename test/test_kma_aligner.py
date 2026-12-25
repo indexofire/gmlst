@@ -660,3 +660,177 @@ def test_kma_align_empty_loci_short_circuits(
     res = KmaAligner(threads=1).align(sample, index_dir, [], "fastq")
     assert res.matches == []
     assert res.failed_loci == []
+
+
+# --- KMA -asm crash protection: signal-killed child -> retry with a new shred grid ---
+
+
+def test_kma_fasta_window_plans_stay_wider_than_an_allele() -> None:
+    plans = kma_mod._kma_fasta_window_plans(50_000, 1_500, 2_000)
+    assert plans[0] == (50_000, 1_500)
+    assert len(plans) == 4
+    assert plans[1][0] == 25_000 and plans[1][1] == 1_500
+    assert plans[2] == (25_000, 3_000)
+    assert plans[3][0] < 25_000 and plans[3][1] == 3_000
+    for window, overlap in plans:
+        assert window >= 10_000
+        assert window > 2_000 + 2 * overlap
+
+    # long alleles (wgMLST-like) keep every fallback window wide enough
+    big = kma_mod._kma_fasta_window_plans(50_000, 12_000, 11_500)
+    assert all(window >= 11_500 + 2 * overlap + 1_000 for window, overlap in big)
+    assert len({*big}) == len(big)
+
+
+def _window_lengths_of(query_path: Path) -> list[int]:
+    lengths: list[int] = []
+    current = 0
+    for line in query_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(">"):
+            if current:
+                lengths.append(current)
+            current = 0
+        else:
+            current += len(line.strip())
+    if current:
+        lengths.append(current)
+    return lengths
+
+
+def test_kma_align_fasta_retries_with_smaller_window_after_signal_crash(
+    monkeypatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from gseek.errors import ExecutionError
+
+    # a contig long enough to be shredded into several 50 kb windows
+    sample = tmp_path / "sample.fna"
+    sample.write_text(">ctg\n" + ("ACGT" * 40_000) + "\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    _write_dummy_kma_db(index_dir, "abc_1\n")
+
+    seen_windows: list[list[int]] = []
+
+    def _fake_run(cmd, **kwargs):
+        seen_windows.append(_window_lengths_of(Path(cmd[cmd.index("-i") + 1])))
+        if len(seen_windows) == 1:
+            raise ExecutionError(
+                "command failed with exit code -11: kma",
+                returncode=-11,
+                argv=tuple(cmd),
+            )
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\tTemplate_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+            "abc_12\t350\t1\t16\t100.0\t100.0\t100.0\t100.0\t1.0\t0.99\t0.0\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    _patch_kma_align(monkeypatch, _fake_run)
+    with caplog.at_level("WARNING", logger="gmlst.aligners.kma"):
+        result = KmaAligner(threads=1).align(sample, index_dir, ["abc"], "fasta")
+
+    assert len(seen_windows) == 2
+    assert max(seen_windows[0]) == 50_000
+    assert max(seen_windows[1]) == 25_000
+    assert result.matches[0].locus == "abc"
+    assert any(
+        "retrying with 25000 bp windows" in rec.message for rec in caplog.records
+    )
+
+
+def test_kma_align_fasta_propagates_ordinary_failures_without_retry(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from gseek.errors import ExecutionError
+
+    sample = tmp_path / "sample.fna"
+    sample.write_text(">ctg\n" + ("ACGT" * 20_000) + "\n")
+    index_dir = tmp_path / "idx"
+    index_dir.mkdir()
+    _write_dummy_kma_db(index_dir, "abc_1\n")
+
+    calls = 0
+
+    def _fake_run(cmd, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise ExecutionError("command failed with exit code 1: kma", returncode=1)
+
+    _patch_kma_align(monkeypatch, _fake_run)
+    with pytest.raises(ExecutionError):
+        KmaAligner(threads=1).align(sample, index_dir, ["abc"], "fasta")
+    assert calls == 1
+
+
+def test_kma_align_fallback_branch_retries_after_signal_crash(
+    monkeypatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from gseek.errors import ExecutionError
+
+    sample = tmp_path / "sample.fna"
+    sample.write_text(">ctg\n" + ("ACGT" * 30_000) + "\n")
+    alleles = tmp_path / "alleles.fasta"
+    alleles.write_text(">abc_1\nATGC\n")
+
+    seen_windows: list[int] = []
+
+    def _fake_iter_align(**kwargs):
+        query = kwargs["query"]
+        seen_windows.append(max(_window_lengths_of(Path(query))))
+        if len(seen_windows) == 1:
+            raise ExecutionError(
+                "command failed with exit code -11: kma", returncode=-11
+            )
+        return iter(())
+
+    monkeypatch.setattr(kma_mod.gseek, "iter_align", _fake_iter_align)
+    monkeypatch.setattr(kma_mod, "_check_kma_index_memory_guard", lambda paths: None)
+    with caplog.at_level("WARNING", logger="gmlst.aligners.kma"):
+        result = KmaAligner(threads=1).align(sample, alleles, ["abc"], "fasta")
+
+    assert seen_windows == [50_000, 25_000]
+    assert result.matches == []
+    assert result.failed_loci == ["abc"]
+
+
+def test_kma_align_reuses_successful_window_plan_for_same_sample(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Stage-2 rescue re-aligns the sample: it must start from the plan that worked."""
+    from gseek.errors import ExecutionError
+
+    sample = tmp_path / "sample.fna"
+    sample.write_text(">ctg\n" + ("ACGT" * 40_000) + "\n")
+    index_a = tmp_path / "idx_a"
+    index_b = tmp_path / "idx_b"
+    index_a.mkdir()
+    index_b.mkdir()
+    _write_dummy_kma_db(index_a, "abc_1\n")
+    _write_dummy_kma_db(index_b, "def_1\n")
+
+    seen_windows: list[int] = []
+
+    def _fake_run(cmd, **kwargs):
+        seen_windows.append(max(_window_lengths_of(Path(cmd[cmd.index("-i") + 1]))))
+        out_prefix = Path(cmd[cmd.index("-o") + 1])
+        out_prefix.with_suffix(".res").write_text(
+            "#Template\tScore\tExpected\tTemplate_length\tTemplate_Identity\tTemplate_Coverage\tQuery_Identity\tQuery_Coverage\tDepth\tq_value\tp_value\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    _patch_kma_align(monkeypatch, _fake_run)
+    aligner = KmaAligner(threads=1)
+    aligner._window_plan_memo[sample] = 1  # as if the 50 kb plan had crashed before
+    aligner.align(sample, index_a, ["abc"], "fasta")
+    aligner.align(sample, index_b, ["def"], "fasta")
+    assert seen_windows == [25_000, 25_000]
+
+    # an ordinary failure drops the memo so the next call starts from the default plan
+    def _failing_run(cmd, **kwargs):
+        raise ExecutionError("command failed with exit code 1: kma", returncode=1)
+
+    _patch_kma_align(monkeypatch, _failing_run)
+    with pytest.raises(ExecutionError):
+        aligner.align(sample, index_b, ["def"], "fasta")
+    assert sample not in aligner._window_plan_memo

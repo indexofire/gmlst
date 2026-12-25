@@ -125,7 +125,7 @@ def _update_missing_fingerprints(
     )
     if base_file is None:
         base: dict = {
-            "version": 1,
+            "version": species_id.FINGERPRINTS_VERSION,
             "k": species_id.FINGERPRINT_K,
             "sample_rate": species_id.FINGERPRINT_SAMPLE_RATE,
             "fingerprints": [],

@@ -13,6 +13,7 @@ from gmlst.commands.typing_guess import resolve_guess_routes
 from gmlst.core.species_id import (
     FINGERPRINT_K,
     FINGERPRINT_SAMPLE_RATE,
+    FINGERPRINTS_VERSION,
     sketch_sequence,
 )
 from gmlst.database.scheme_prefs import SchemePreference
@@ -50,7 +51,7 @@ class _GuessCache:
 
 def _fingerprints(*pairs: tuple[str, str]) -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": FINGERPRINTS_VERSION,
         "k": FINGERPRINT_K,
         "sample_rate": FINGERPRINT_SAMPLE_RATE,
         "fingerprints": [
