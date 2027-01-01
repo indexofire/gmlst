@@ -75,7 +75,10 @@ class PackedTable:
 
     ``codes[i, k]`` is the allele code of sample *i* at locus *k*; ``0``
     means the call is missing. ``tokens[k]`` maps codes back to the
-    normalised token (index 0 is the empty missing token).
+    normalised token (index 0 is the empty missing token); after parsing, the
+    codes are renumbered so that ``tokens[k]`` is sorted and the code of an
+    allele is the same whatever the row order of the input (see
+    :func:`parse_packed_table`).
     """
 
     labels: list[str]
@@ -249,6 +252,25 @@ def parse_packed_table(
 
     if not labels:
         raise ValueError("No sample rows found")
+
+    # Canonical codes: the rank of the token in the locus's sorted token list
+    # (0 stays "missing") instead of the order of first appearance. Codes are
+    # only ever compared for equality, but the profile keys are hashed from
+    # them, and the v2 solver orders nodes by them -- both must describe the
+    # alleles, not the row order of the input (the string path keys profiles
+    # by their normalised tokens).
+    for locus in range(locus_count):
+        locus_tokens = tokens[locus]
+        if len(locus_tokens) > 2:
+            order = sorted(
+                range(1, len(locus_tokens)), key=lambda code: locus_tokens[code]
+            )
+            remap = np.empty(len(locus_tokens), dtype=np.uint16)
+            remap[0] = 0
+            remap[np.asarray(order, dtype=np.int64)] = np.arange(1, len(order) + 1)
+            tokens[locus] = [locus_tokens[0], *(locus_tokens[code] for code in order)]
+            codes_column = np.frombuffer(columns[locus], dtype=np.uint16)
+            columns[locus] = array("H", remap[codes_column].tolist())
 
     max_code = max(len(locus) - 1 for locus in tokens)
     dtype = np.uint8 if max_code <= 255 else np.uint16
@@ -535,6 +557,70 @@ def _distance_matrix(codes: np.ndarray) -> np.ndarray:
     return out
 
 
+def _exact_histogram_keys(
+    dist: np.ndarray,
+    group: np.ndarray,
+    group_sizes: np.ndarray,
+    max_distance: int,
+    *,
+    packed: bool,
+) -> list[np.ndarray]:
+    """Exact sort keys (ascending priority) for a few nodes.
+
+    Primary (last) is the count at distance 0, then 1, 2, ... up to
+    *max_distance*; the group size is the final tie-break, as in the string
+    path (``mst_grapetree._eburst_weights``).
+    """
+    exact = np.zeros((max_distance + 2, len(group)), dtype=np.int64)
+    for column, index in enumerate(group):
+        row = dist[int(index)]
+        values = (row >> 1) - (row & 1) if packed else row.astype(np.int64)
+        values = values.copy()
+        values[int(index)] = max_distance + 1  # the diagonal is not a neighbour
+        histogram = np.bincount(values + 1, minlength=max_distance + 3)
+        exact[:, column] = histogram[: max_distance + 2]
+    keys = [-np.asarray(group_sizes, dtype=np.int64)]
+    keys.extend(-exact[bin_index] for bin_index in range(max_distance + 1, 0, -1))
+    return keys
+
+
+def _refine_ties_beyond_cap(
+    order: np.ndarray,
+    counts: np.ndarray,
+    dist: np.ndarray,
+    max_distance: int,
+    *,
+    packed: bool,
+) -> np.ndarray:
+    """Re-rank nodes that tie on every capped distance bin with exact counts.
+
+    The string path ranks nodes by their neighbour counts at *every* distance,
+    with the group size only as the last tie-break. Folding distances above
+    the cap into one bin leaves some nodes tied that the string path separates;
+    only those nodes get an exact histogram here, so a (max_distance x n)
+    matrix is never materialised.
+    """
+    n = int(order.shape[0])
+    identity = [tuple(int(v) for v in counts[1:, int(index)]) for index in order]
+    start = 0
+    while start < n:
+        stop = start + 1
+        while stop < n and identity[stop] == identity[start]:
+            stop += 1
+        if stop - start > 1:
+            group = order[start:stop]
+            keys = _exact_histogram_keys(
+                dist,
+                group,
+                counts[0, group],
+                max_distance,
+                packed=packed,
+            )
+            order[start:stop] = group[np.lexsort(tuple(keys))]
+        start = stop
+    return order
+
+
 def _eburst_weights(
     dist: np.ndarray,
     group_sizes: list[int],
@@ -546,9 +632,11 @@ def _eburst_weights(
 
     Mirrors ``mst_grapetree._eburst_weights``: distance ``d`` feeds bin
     ``d + 1`` (bin 0 is the group size), distances are truncated like
-    ``int()``, the diagonal is excluded, and distances above the cap fold
-    into the last bin instead of being dropped. Histograms are built one row
-    at a time so a 15k-node matrix never needs a second int32 copy.
+    ``int()``, the diagonal is excluded. Distances above the cap fold into the
+    last bin; nodes that remain tied on every bin are then re-ranked with exact
+    counts (:func:`_refine_ties_beyond_cap`), so the ranks are the string
+    path's while histograms are built one row at a time -- a 15k-node matrix
+    never needs a second int32 copy.
 
     When *packed* is True, *dist* is an ``int32`` matrix from
     :func:`_packed_distance_matrix` storing ``(rint << 1) | (rint - trunc)``.
@@ -574,6 +662,10 @@ def _eburst_weights(
     keys = [-counts[0]]
     keys.extend(-counts[bin_index] for bin_index in range(bins + 1, 0, -1))
     order = np.lexsort(tuple(keys))
+    if bins < max_distance:
+        order = _refine_ties_beyond_cap(
+            order, counts, dist, max_distance, packed=packed
+        )
     weights = np.empty(n, dtype=np.float64)
     weights[order] = np.arange(n, dtype=np.float64) / float(n)
     return weights
@@ -627,11 +719,210 @@ def _prim_mst(
     return parent
 
 
+def _prim_lex_kernel_impl(packed: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Compiled Prim MST under the string path's Kruskal edge order.
+
+    Each entry of *packed* is ``(rint(d) << 1) | (rint(d) - int(d))``. Edges
+    are ordered by ``(rint(d) + (w_i + w_j) / 2, int(d), w of the lower-indexed
+    end, the lower index, the higher index)``: exactly the sort key of
+    ``mst_grapetree._kruskal_mst`` once nodes are in label order, so both
+    algorithms return the same tree even when costs tie.
+    """
+    n = packed.shape[0]
+    parent = np.full(n, -1, dtype=np.int32)
+    if n <= 1:
+        return parent
+    in_tree = np.zeros(n, dtype=np.bool_)
+    best_cost = np.full(n, np.inf, dtype=np.float64)
+    best_trunc = np.zeros(n, dtype=np.int64)
+    best_wlo = np.zeros(n, dtype=np.float64)
+    best_lo = np.zeros(n, dtype=np.int64)
+    best_cost[0] = 0.0
+    for _ in range(n):
+        node = -1
+        for i in range(n):
+            if in_tree[i]:
+                continue
+            if node < 0:
+                node = i
+                continue
+            c, b = best_cost[i], best_cost[node]
+            if c < b or (
+                c == b
+                and (
+                    best_trunc[i] < best_trunc[node]
+                    or (
+                        best_trunc[i] == best_trunc[node]
+                        and (
+                            best_wlo[i] < best_wlo[node]
+                            or (
+                                best_wlo[i] == best_wlo[node]
+                                and best_lo[i] < best_lo[node]
+                            )
+                        )
+                    )
+                )
+            ):
+                node = i
+        if node < 0:
+            break
+        in_tree[node] = True
+        best_cost[node] = np.inf
+        w_node = weights[node]
+        for j in range(n):
+            if in_tree[j]:
+                continue
+            entry = packed[node, j]
+            rint = entry >> 1
+            trunc = rint - (entry & 1)
+            val = float(rint) + (w_node + weights[j]) * 0.5
+            if node < j:
+                lo = node
+                wlo = w_node
+            else:
+                lo = j
+                wlo = weights[j]
+            better = val < best_cost[j] or (
+                val == best_cost[j]
+                and (
+                    trunc < best_trunc[j]
+                    or (
+                        trunc == best_trunc[j]
+                        and (
+                            wlo < best_wlo[j]
+                            or (wlo == best_wlo[j] and lo < best_lo[j])
+                        )
+                    )
+                )
+            )
+            if better:
+                best_cost[j] = val
+                best_trunc[j] = trunc
+                best_wlo[j] = wlo
+                best_lo[j] = lo
+                parent[j] = node
+    return parent
+
+
+def _prim_lex_numba_kernel(numba: Any) -> Any:
+    return numba.njit(cache=True, boundscheck=False, nogil=True)(_prim_lex_kernel_impl)
+
+
+def _get_or_compile_prim_lex_kernel() -> Any:
+    """Thread-safe lookup/compile for the ordered Prim MST kernel."""
+    state_key: tuple[str, int | str] = ("prim_lex", "int32")
+    with _KERNEL_LOCK:
+        entry = _KERNEL_STATES.get(state_key)
+        if entry is not None:
+            state, kernel = entry
+            return kernel if state is _KernelState.READY else None
+        try:
+            kernel = _prim_lex_numba_kernel(_NUMBA)
+        except Exception:  # pragma: no cover - depends on the numba build
+            _KERNEL_STATES[state_key] = (_KernelState.COMPILE_FAILED, None)
+            _emit_numba_warning_locked()
+            return None
+        _KERNEL_STATES[state_key] = (_KernelState.READY, kernel)
+        return kernel
+
+
+def _prim_mst_lex(packed: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Prim's MST over the packed matrix under the Kruskal edge order.
+
+    Returns the parent of each node (``-1`` for the root). Ties between
+    equally costly edges are resolved exactly as the string path's Kruskal
+    resolves them (see :func:`_prim_lex_kernel_impl`), so the two paths select
+    the same edges.
+    """
+    n = int(packed.shape[0])
+    if n <= 1:
+        return np.full(n, -1, dtype=np.int32)
+    if _NUMBA is not None:
+        kernel = _get_or_compile_prim_lex_kernel()
+        if kernel is not None:
+            try:
+                return np.asarray(
+                    kernel(
+                        np.ascontiguousarray(packed, dtype=np.int32),
+                        np.ascontiguousarray(weights, dtype=np.float64),
+                    ),
+                    dtype=np.int32,
+                )
+            except Exception:  # pragma: no cover - depends on the numba build
+                _log_numba_fallback()
+    return _prim_lex_kernel_impl(
+        np.ascontiguousarray(packed, dtype=np.int32),
+        np.ascontiguousarray(weights, dtype=np.float64),
+    )
+
+
+def _classic_edge_specs(
+    packed: np.ndarray,
+    weights: np.ndarray,
+    parents: np.ndarray,
+    labels: list[str],
+) -> list[tuple[int, int, float]]:
+    """Prim's edges ordered like the string path's Kruskal emits them.
+
+    *packed* holds ``(rint(d) << 1) | (rint(d) - int(d))`` per pair. Edges are
+    sorted by cost, ``int(d)``, the lower-indexed node's weight, both labels
+    and both indices -- the string path's key (``mst_grapetree._kruskal_mst``)
+    -- with the lower index as source, so both paths return the same payload.
+    """
+    n = int(parents.shape[0])
+    keyed: list[tuple[float, int, float, str, str, int, int]] = []
+    for child in range(1, n):
+        parent = int(parents[child])
+        if parent < 0:
+            continue
+        left, right = (parent, child) if parent < child else (child, parent)
+        entry = int(packed[left, right])
+        rint = entry >> 1
+        keyed.append(
+            (
+                float(rint) + (float(weights[left]) + float(weights[right])) / 2.0,
+                rint - (entry & 1),
+                float(weights[left]),
+                labels[left].lower(),
+                labels[right].lower(),
+                left,
+                right,
+            )
+        )
+    keyed.sort()
+    return [(left, right, cost) for cost, _trunc, _w, _li, _lj, left, right in keyed]
+
+
 def _group_profiles(table: PackedTable) -> dict[str, list[int]]:
     groups: dict[str, list[int]] = {}
     for index, key in enumerate(table.profile_keys):
         groups.setdefault(key, []).append(index)
     return groups
+
+
+def _canonical_groups(
+    table: PackedTable,
+    groups: dict[str, list[int]],
+) -> list[tuple[str, list[int]]]:
+    """Profile groups in the canonical order of the string path.
+
+    Members are ordered by label (the first one is the group's representative)
+    and groups by their representative's label, then profile key -- exactly how
+    ``mst_shared._aggregate_profiles`` orders the aggregated nodes. The MST
+    solvers break ties by node position and by label, so feeding them this
+    order instead of first-appearance order makes the tree, its edge order and
+    the payload independent of the row order of the input table.
+    """
+
+    def member_key(index: int) -> tuple[str, str]:
+        label = table.labels[index]
+        return (label.lower(), label)
+
+    ordered = [
+        (key, sorted(members, key=member_key)) for key, members in groups.items()
+    ]
+    ordered.sort(key=lambda item: (member_key(item[1][0]), item[0]))
+    return ordered
 
 
 def _merge_group_metadata(
@@ -747,9 +1038,9 @@ def build_fast_mst(
         metadata_text,
         multicopy_as_missing=multicopy_as_missing,
     )
-    groups = _group_profiles(table)
-    group_keys = list(groups.keys())
-    group_members = [groups[key] for key in group_keys]
+    groups = _canonical_groups(table, _group_profiles(table))
+    group_keys = [key for key, _members in groups]
+    group_members = [members for _key, members in groups]
     representative_indexes = [members[0] for members in group_members]
     codes = table.codes[representative_indexes]
 
@@ -833,17 +1124,22 @@ def build_fast_mst(
                 [len(members) for members in group_members],
                 packed=True,
             )
-            np.right_shift(packed_dist, 1, out=packed_dist)
-            parents = _prim_mst(packed_dist, weights=weights)
-            for child in range(1, len(group_members)):
-                parent = int(parents[child])
-                if parent < 0:
-                    continue
-                edge_cost = (
-                    float(packed_dist[parent, child])
-                    + (float(weights[parent]) + float(weights[child])) / 2.0
-                )
-                edge_specs.append((parent, child, edge_cost))
+            parents = _prim_mst_lex(packed_dist, weights)
+
+            def group_label(group_index: int) -> str:
+                """The group's label as the payload names it (representative [+n])."""
+                members = group_members[group_index]
+                base = table.labels[members[0]]
+                if aggregate_profiles and len(members) > 1:
+                    return f"{base} (+{len(members) - 1})"
+                return base
+
+            edge_specs = _classic_edge_specs(
+                packed_dist,
+                weights,
+                parents,
+                [group_label(index) for index in range(len(group_members))],
+            )
         elif method == "grapetree_v2":
             v2_codes = encode_v2_packed_codes(codes, table.tokens)
             edge_specs = solve_grapetree_v2_from_codes(

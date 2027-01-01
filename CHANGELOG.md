@@ -29,6 +29,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index find/purge/staleness, CLI choice, FASTQ process-pool, and evidence
   fallback integration plus unit tests.
 
+### Fixed
+
+- **`gmlst visual`: MST output no longer depends on the row order of the input
+  table.** The packed fast path (>=750,000 cells or >=2,500 samples) ordered
+  profile groups by first appearance and broke tied edges by node position, so
+  shuffling the rows of a table with tied distances could change the tree (8-15
+  of 243 edges on a real 265-isolate cgMLST table). Both paths now order groups
+  canonically (members by label, groups by their representative's label),
+  duplicate groups are named by their smallest member, and the fast path's
+  classic MST runs Prim under the string path's exact Kruskal edge order (ties
+  beyond the capped eBURST histogram are resolved with exact counts), so the
+  packed and string paths return identical payloads for `grapetree_classic`,
+  `grapetree_v2` and `edmonds` at any input size. The classic string path breaks
+  remaining cost ties by the truncated instead of the raw distance (same tree;
+  only the order of equally costly edges can change).
+
+- **Exact calls from joined fragments are now sound and hash-verified.**
+  `calling/fragment_join.py` glues the partial hits of a gene split across
+  assembly contigs back into one allele.  It used to accept any two pieces of
+  one allele that overlapped on the allele with agreeing sequence, wherever
+  they lay in the genome, and reported the reconstruction with the allele id
+  of the pieces even when the tiled sequence was another allele.  Three
+  changes: (1) a placement rule -- on one contig and strand the contig distance
+  between consecutive pieces must equal their allele distance (10 bp
+  tolerance), across contigs the earlier piece must run into its contig's end
+  and the later one start at its contig's start (100 bp tolerance, reversed on
+  the minus strand); contig lengths come from the fragments or, for aligners
+  that do not report them (blastn, nucmer), from the assembly read once per
+  sample (`pipeline._contig_lengths_for_joins`); (2) the tiled sequence is
+  hashed against the scheme (`cluster_index.locus_hashes`) and a hit becomes a
+  full-length exact match for *that* allele, so a split gene is called exactly
+  even when its pieces hit different representatives of the locus; (3) when no
+  single allele owns two pieces, pieces of different alleles are tiled by
+  sequence (5' piece at a contig boundary, 3' piece at the complementary
+  boundary, agreeing overlap) and accepted only when the tiling hashes to a
+  scheme allele.  On the 100-genome *S. aureus* panel this removed 9 (blastn),
+  4 (nucmer), 2 (minimap2) false exact calls per 171,300 cells -- pieces
+  hundreds of bases to megabases apart on one contig -- and recovered 46
+  (minimap2), 39 (blastn), 47 (nucmer), 24 (minibwa) true exact calls for
+  genes split across contigs; all six back-ends now agree on every exact
+  allele.  Fragment caps keep every distinct placement (`cap_and_select_fragments`).
+- **Genes split across contigs are settled against the scheme and the
+  assembly, and multi-copy loci are reported.**  The fragment join used to
+  verify a cross-contig pair by hashing the *allele-read* sequences of the two
+  pieces, so the call depended on where each aligner happened to clip its
+  reads: a contig break inside a tandem repeat gave `72` from one back-end
+  and `4367` from another for the same genome, and the repeat count the
+  assembly leaves open was never reported.  A cross-contig pair is now read
+  from the genome (`pipeline._contig_sequence_provider`): the 5' piece to its
+  contig end and the 3' piece from its contig start, whatever the reads
+  clipped or mis-matched, and every allele of the locus that reads as the
+  genome does (`pipeline._locus_allele_sequences` from the per-locus `.tfa`,
+  `fragment_join._consistent_with`) is an exact reading -- one allele, or
+  several when the break hides repeat units or an insertion (`72,4367`);
+  none when the genome at the break is no scheme allele.  All other verified
+  readings of the locus among the fragments are reported like
+  single-fragment multi-copy hits: a second split copy of the same allele
+  gives a copy count (`5*`, or `5,5` with `count_same_copy`), a copy with
+  another allele a conflicting call (`72,4367`), also next to an intact
+  first copy.  Candidates are looked up by their first bases and the pieces
+  are grouped by genomic placement, so the check costs ~0.3 ms per split
+  locus.
+- **strobealign: soft-clipped pieces of allele reads are re-aligned.** strobealign
+  reports one alignment per read and leaves the rest of the read soft-clipped, so
+  the other piece of a gene split across contigs never became a fragment and
+  the locus stayed partial.  Clips of at least 200 bases are now written as
+  their own queries (``<locus>_<allele>#c<start>``), aligned against the same
+  assembly and returned as fragments with coordinates on the full allele
+  (`StrobealignAligner._align_clipped_segments`, `_strobealign_sam.clipped_segments`).
+  Because the aligned part and its clip are exactly adjacent, the fragment join
+  also accepts two pieces with no overlap when their allele intervals touch and
+  the concatenation hashes to a scheme allele (`fragment_join._verified_two_piece`).
+- **cgMLST mode ladder unified across alignment back-ends.**  minimap2,
+  minibwa, strobealign, blastn and nucmer all run the same ladder
+  (`cluster_typing._LADDER_BACKENDS`): `ultrafast` reuses the Stage-1 hits,
+  `fast` aligns the representatives of the unresolved loci (with the verified
+  fragment join above), `balanced` adds selective full-`.tfa` rescue; KMA keeps
+  its lossless full-`.tfa` Stage 2.  The `ultrafast` preset skips the Stage-0
+  CDS hash pass for minimap2 only: for the other back-ends a full
+  representative alignment costs more than the hash pass (blastn 0.64 vs
+  1.20 s/sample on *S. aureus*).  Per sample on 100 *S. aureus* assemblies
+  (fast): minimap2 0.47 s, minibwa 0.44 (was 1.56), strobealign 0.39 (1.05),
+  blastn 0.47 (2.35), nucmer 1.11 (3.73); exact calls unchanged except for the
+  split-gene recovery above.
+- **minibwa: the assembly FM-index is built once per sample** and reused by the
+  Stage-1 and Stage-2 alignments (`MinibwaAligner._sample_index_prefix`, at
+  most 16 assemblies kept, removed at exit).
+- **cgMLST: `minibwa` and `strobealign` now run through the clustered engine.**
+  The two new back-ends were missing from the back-end set that selects the
+  cluster index for FASTA cgMLST (`pipeline_setup.use_cluster_index`), so
+  `typing cgmlst -b minibwa|strobealign` fell back to the legacy path, which
+  maps the whole merged allele FASTA of the scheme against every assembly
+  (13.9 GB / 10.5 M alleles for Enterobase `senterica_2`: 6-10 min per sample).
+  With the clustered engine (Stage 0/1 + Stage 2 on representative subsets) the
+  same call takes 2-4 s per sample; MLST is unaffected except for a small gain.
+
+- **Memory of the full-``.tfa`` rescue paths.**  With honest partial calls for
+  genes split across contigs, more loci reach the balanced-mode rescue and the
+  evidence fallback, and a worker on a large scheme peaked at ~2 GB (OOM at the
+  benchmark's 2.1-GB per-worker budget with 16 workers).  Full-``.tfa``
+  alignments now keep, per locus, every exact hit, every partial hit and only
+  the 24 best full-coverage non-exact hits (``allele.compact_alignment_matches``,
+  applied per chunk in ``chunked_align``; calls are unchanged), the minimap2
+  and blastn chunk budgets dropped to 64 and 24 MiB, and the per-locus allele
+  table cache of the fragment join holds 6 loci instead of 24.
+- **Multi-copy loci are reported the same way by every back-end.**  Stage 0
+  (the pyrodigal CDS hash, shared by all back-ends) skipped any locus for
+  which it saw more than one predicted CDS, leaving the call to the alignment
+  stages -- and those differ: minimap2, minibwa, strobealign and blastn align
+  every representative and see every copy, nucmer probes one exact register
+  per hit region and KMA reports one consensus.  Stage 0 now reports every
+  predicted CDS that is a scheme allele of the locus (one exact match per
+  allele, with ``copy_count`` for an allele that recurs) and still sends
+  such loci through the alignment stages, so a copy the gene predictor did
+  not find (an overlapping gene in another frame) is added by the back-ends
+  that align the representatives; nucmer's exact probe also reports the
+  alleles in registers shifted by up to 30 bases, where an overlapping gene
+  in another frame starts.  On 100 *S. enterica* genomes nucmer went from
+  1,185 to 2,591 multi-allele cells (minimap2: 2,720; the 1,623 cells on
+  which it called a single allele are down to 259) and on 100 *S. aureus*
+  genomes KMA from 383 to 868 (minimap2: 871), the 416 cells on which KMA
+  called a single allele down to 3; exact-allele conflicts between any two
+  back-ends are 0-1 per panel.  A locus with two identical copies now yields
+  ``5*`` (``5,5`` with ``count_same_copy``) from every back-end.
+  ``call_best_allele`` counts the copies of the called allele as the largest
+  copy count among the passing hits plus the copies reconstructed by the
+  fragment join.
 ## [0.6.5] - 2026-12-18
 
 ### Added

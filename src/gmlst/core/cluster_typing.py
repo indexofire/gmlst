@@ -1,5 +1,17 @@
 """Clustered FASTA typing orchestrator (Stage-0 CDS + Stage-1 reps + Stage-2 fallback).
 
+Which Stage-2 a back-end runs in ``fast`` mode:
+
+* ``_LADDER_BACKENDS`` (minimap2, the BWT/FM-index mappers minibwa and
+  strobealign, blastn and nucmer) run one mode ladder: ``ultrafast`` reuses
+  the Stage-1 hits, ``fast`` aligns the representatives of the unresolved
+  loci and resolves the exact allele by hashing the contig slice (including a
+  gene split across contigs, whose representative pieces are joined and
+  hash-verified against the scheme); ``balanced`` adds selective full-``.tfa``
+  rescue on boundary and partial loci (the allele's own pieces).
+* every other back-end (KMA) keeps the lossless chunked full-``.tfa`` Stage 2.
+
+
 Coordinates a clear 3-tier speed/accuracy ladder for cgMLST minimap2 FASTA:
 - ``ultrafast``: single-pass Stage 0/1 (exact hash + direct Stage-1 rep reuse,
   no Stage 2, no BLASTN fallback)
@@ -21,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult, AlleleMatch
-from gmlst.calling.allele import call_all_loci
+from gmlst.calling.allele import call_all_loci, compact_alignment_matches
 from gmlst.core.chunked_align import align_targeted_fastas_chunked
 from gmlst.core.cluster_index import ClusteredSchemeIndex
 from gmlst.core.cluster_stage0 import (
@@ -94,16 +106,25 @@ def _resolve_stage2_aligner(
     return aligner
 
 
+# Back-ends that run the cgMLST mode ladder (module docstring).
+_LADDER_BACKENDS = frozenset({"minimap2", "minibwa", "strobealign", "blastn", "nucmer"})
+
+
 def _should_run_stage0_cds(
     *,
     scheme_type: str,
     n_loci: int,
     cgmlst_mode: str,
     reps_fasta: Path,
+    backend: str = "minimap2",
 ) -> bool:
     if scheme_type not in CGMLST_SCHEME_TYPES or n_loci < _CDS_PREFILTER_MIN_LOCI:
         return False
-    if cgmlst_mode == "ultrafast" and reps_fasta.is_file():
+    # Only minimap2's ultrafast preset trades the CDS hash pass for a single
+    # alignment of all representatives: the other back-ends align the full
+    # representative set more slowly than pyrodigal hashes it, so skipping
+    # Stage 0 makes them slower and less exact.
+    if cgmlst_mode == "ultrafast" and backend == "minimap2" and reps_fasta.is_file():
         try:
             if reps_fasta.stat().st_size < _ULTRAFAST_CDS_MIN_REPS_BYTES:
                 return False
@@ -220,6 +241,7 @@ def _merge_selective_rescue(
 ) -> AlignmentResult:
     """Replace *rescue_loci* hits in *base_aln* with full-.tfa *rescue_aln* hits."""
     rescue_set = set(rescue_loci)
+    rescue_aln = compact_alignment_matches(rescue_aln)
     kept_matches = [m for m in base_aln.matches if m.locus not in rescue_set]
     kept_frags = [f for f in base_aln.fragments if f.locus not in rescue_set]
     kept_failed = [loc for loc in base_aln.failed_loci if loc not in rescue_set]
@@ -249,8 +271,8 @@ def run_clustered_alignment_phase_impl(
     stage1_aligner = ctx.cluster_stage1_aligner or aligner
     cgmlst_mode = str(getattr(ctx, "cgmlst_mode", "fast")).strip().lower()
     count_same_copy = bool(getattr(ctx, "count_same_copy", False))
-    is_cgmlst_mm2 = (
-        backend == "minimap2"
+    uses_ladder = (
+        backend in _LADDER_BACKENDS
         and ctx.scheme_type in CGMLST_SCHEME_TYPES
         and not count_same_copy
     )
@@ -264,6 +286,7 @@ def run_clustered_alignment_phase_impl(
         n_loci=len(scheme.loci),
         cgmlst_mode=cgmlst_mode,
         reps_fasta=reps_fasta,
+        backend=backend,
     ):
         cds_exact_matches = _resolve_cds_exact_matches(
             ctx=ctx,
@@ -381,7 +404,7 @@ def run_clustered_alignment_phase_impl(
         )
 
     # Tier 1 — ultrafast: single-pass Stage-1 reuse (zero Stage-2 minimap2 call)
-    if is_cgmlst_mm2 and cgmlst_mode == "ultrafast":
+    if uses_ladder and cgmlst_mode == "ultrafast":
         stage2_aln = _reuse_stage1_for_ultrafast(
             stage1_aln=stage1_aln,
             stage2_loci=stage2_loci,
@@ -420,7 +443,7 @@ def run_clustered_alignment_phase_impl(
     stage2_input_count = len(stage2_loci)
     stage2_promoted = 0
     stage2_aln: AlignmentResult | None = None
-    if is_cgmlst_mm2 and cgmlst_mode in {"fast", "balanced"} and reps_fasta.is_file():
+    if (uses_ladder and cgmlst_mode in {"fast", "balanced"}) and reps_fasta.is_file():
         if rep_offsets is None:
             rep_offsets = _load_or_build_rep_offsets(
                 reps_fasta,
@@ -500,7 +523,6 @@ def run_clustered_alignment_phase_impl(
                         stage2_aln, rescue_aln, [loc for loc, _ in rescue_pairs]
                     )
                     stage2_mode_label = f"{stage2_mode_label}+tfa({len(rescue_pairs)})"
-
     if stage2_aln is None:
         stage2_pairs = [
             (loc, scheme.allele_files[loc])

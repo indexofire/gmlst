@@ -248,6 +248,12 @@ CONFIG_REGISTRY: list[ConfigEntry] = [
         "0",
         "cgMLST",
     ),
+    ConfigEntry(
+        "GMLST_KMA_FASTA_WINDOW",
+        "KMA assembly shred window in bp (default 50000; halves on retry)",
+        "",
+        "cgMLST",
+    ),
 ]
 
 REGISTRY_BY_NAME: dict[str, ConfigEntry] = {e.name: e for e in CONFIG_REGISTRY}

@@ -798,6 +798,18 @@ def _build_meta_breakdown(nodes: list[MstNode]) -> dict[str, dict[str, int]]:
     return meta_breakdown
 
 
+def _sorted_members(members: list[MstNode]) -> list[MstNode]:
+    """Group members ordered by label (case-insensitive, then exact).
+
+    The first entry is the group's representative: it lends its label to the
+    group and fixes the group's position in the canonical node order. Ordering
+    by label rather than by input position makes the aggregated nodes -- and
+    every label-based tie-break downstream -- independent of the row order of
+    the input table.
+    """
+    return sorted(members, key=lambda node: (node.label.lower(), node.label))
+
+
 def _aggregate_profiles(
     nodes: list[MstNode],
 ) -> tuple[list[MstNode], dict[tuple[str, ...], dict[str, dict[str, int]]]]:
@@ -807,7 +819,8 @@ def _aggregate_profiles(
 
     aggregated: list[MstNode] = []
     meta_breakdowns: dict[tuple[str, ...], dict[str, dict[str, int]]] = {}
-    for members in grouped.values():
+    for key in grouped:
+        members = _sorted_members(grouped[key])
         first = members[0]
         labels = tuple(node.label for node in members)
         label = (
@@ -842,10 +855,15 @@ def _aggregate_profiles(
 
 
 def _group_profiles(nodes: list[MstNode]) -> list[list[MstNode]]:
+    """Profile groups in canonical order: members by label, groups by their
+    representative's label (then profile key), as :func:`_aggregate_profiles`
+    orders the aggregated nodes."""
     grouped: dict[str, list[MstNode]] = {}
     for node in nodes:
         grouped.setdefault(node.profile_key, []).append(node)
-    return list(grouped.values())
+    ordered = [(key, _sorted_members(members)) for key, members in grouped.items()]
+    ordered.sort(key=lambda item: (item[1][0].label.lower(), item[1][0].label, item[0]))
+    return [members for _key, members in ordered]
 
 
 def _build_payload(

@@ -380,7 +380,7 @@ def test_resolve_cds_setup_excludes_fastq_and_respects_write_flag(
         ),
     )
 
-    _, trn, _ = _resolve_cds_setup(
+    _, trn, _, _ = _resolve_cds_setup(
         core,
         scheme=scheme,
         samples=[fq, fa],
@@ -400,7 +400,7 @@ def test_resolve_cds_setup_excludes_fastq_and_respects_write_flag(
     assert write_calls == [([fa], out_tsv)]
 
     train_calls.clear()
-    _, fq_trn, _ = _resolve_cds_setup(
+    _, fq_trn, _, _ = _resolve_cds_setup(
         core,
         scheme=scheme,
         samples=[fq],

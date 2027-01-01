@@ -707,11 +707,14 @@ def _kruskal_mst(
     if n <= 1:
         return []
 
-    edge_list: list[tuple[float, float, float, int, int]] = []
+    # Edge order: cost, truncated distance, the lower-indexed node's weight,
+    # then labels and indices. The packed path's Prim (fast_mst._prim_mst_lex)
+    # resolves ties by exactly this key, so both paths select the same edges.
+    edge_list: list[tuple[float, int, float, int, int]] = []
     for i in range(n):
         for j in range(i + 1, n):
             cost = round(dist[i][j]) + (weights[i] + weights[j]) / 2.0
-            edge_list.append((cost, dist[i][j], weights[i], i, j))
+            edge_list.append((cost, int(dist[i][j]), weights[i], i, j))
 
     edge_list.sort(
         key=lambda edge: (

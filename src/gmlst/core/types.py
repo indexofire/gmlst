@@ -114,6 +114,7 @@ class TypingContext:
     cds_prediction_mode: str = ""
     cds_training_file: Path | None = None
     cds_closed_ends: bool = False
+    cds_min_gene_len: int = 100
     normalized_policy: str = "default"
     chew_cds_gate: bool = True
     use_cluster_index: bool = False

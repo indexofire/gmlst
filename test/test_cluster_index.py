@@ -1286,8 +1286,12 @@ def test_cluster_stage0_global_lookup_parity_with_per_locus_fallback(
 
     assert exact_v3 == exact_v2
     assert extra_v3 == extra_v2
+    # the two identical copies of locDup are reported with their copy count
+    # and the locus still goes to the alignment stages
     assert set(exact_v3) == {"loc1", "locMulti", "locSharedA", "locSharedB"}
-    assert [m.allele_id for m in extra_v3] == ["22"]
+    assert sorted(m.allele_id for m in extra_v3) == ["22", "5"]
+    dup = next(m for m in extra_v3 if m.allele_id == "5")
+    assert dup.copy_count == 2 and dup.locus == "locDup"
 
 
 def test_cluster_index_build_dedup_parallel_determinism(

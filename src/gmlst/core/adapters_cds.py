@@ -50,6 +50,7 @@ def write_cds_coordinates_impl(
     prediction_mode: str,
     training_file: Path | None,
     closed_ends: bool,
+    cds_min_gene_len: int = 100,
 ) -> None:
     """Write per-sample CDS coordinate TSVs, binding the core predictor."""
     _cds.write_cds_coordinates_impl(
@@ -58,6 +59,7 @@ def write_cds_coordinates_impl(
         prediction_mode=prediction_mode,
         training_file=training_file,
         closed_ends=closed_ends,
+        cds_min_gene_len=cds_min_gene_len,
         predict_cds_genes_fn=core._predict_cds_genes,
         logger=logger,
     )

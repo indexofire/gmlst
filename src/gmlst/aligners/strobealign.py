@@ -7,6 +7,9 @@ bounded numpy pileup buffers.
 
 FASTA input maps merged allele sequences against the assembled genome with
 strobealign's streaming SAM output parsed directly into normalized hits.
+strobealign reports one alignment per read, so a long soft-clipped piece of an
+allele read (the other piece of a gene split across contigs) is re-aligned as
+its own query and returned as a fragment on the full allele.
 """
 
 from __future__ import annotations
@@ -27,14 +30,22 @@ from gmlst._gseek_parsers import extract_contig_match_sequence
 from gmlst.aligners._fastq_pileup import align_fastq_pileup
 from gmlst.aligners._minimap2_fastq_pileup import stream_strobealign_pileup
 from gmlst.aligners._strobealign_sam import (
+    _summarize_cigar,
     cap_and_select_fragments,
+    clipped_segments,
     iter_sam_command,
+    parse_rescue_name,
     parse_strobealign_sam,
+    rescue_read_name,
 )
-from gmlst.aligners.base import AlignmentResult, build_alignment_result
+from gmlst.aligners.base import (
+    AlignmentResult,
+    AlleleMatch,
+    build_alignment_result,
+)
 from gmlst.fasta_io import iter_fasta_records, merge_fasta_files
 from gmlst.readers.sample import SampleInput
-from gmlst.utils import open_text, require_tool
+from gmlst.utils import open_text, require_tool, temp_dir
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +214,7 @@ def _ensure_strobealign_sti(
                     str(max(1, threads)),
                     "-r",
                     str(read_length),
-                    str(rep_fasta.resolve()),
+                    str(rep_fasta),
                 ],
                 capture_output=True,
                 text=True,
@@ -336,7 +347,7 @@ class StrobealignAligner:
                 if (
                     self.profile is None
                     and read_length_cache["length"] is None
-                    and rep_fasta.resolve().parent == resolved_index
+                    and rep_fasta.parent.resolve() == resolved_index
                 ):
                     # Only auto-detect for the persistent representative target;
                     # Pass-2 temp references are tiny and aligned immediately.
@@ -345,14 +356,14 @@ class StrobealignAligner:
                 if (
                     self.profile is None
                     and isinstance(read_length, int)
-                    and rep_fasta.resolve().parent == resolved_index
+                    and rep_fasta.parent.resolve() == resolved_index
                 ):
                     read_length_cache["use_index"] = _ensure_strobealign_sti(
                         rep_fasta, read_length, self.threads
                     )
             read_length = read_length_cache["length"]
             use_index = bool(read_length_cache["use_index"]) and (
-                rep_fasta.resolve().parent == resolved_index
+                rep_fasta.parent.resolve() == resolved_index
             )
             return stream_strobealign_pileup(
                 sample=sample,
@@ -396,6 +407,96 @@ class StrobealignAligner:
         argv.extend([str(sample.resolve()), str(alleles_fasta.resolve())])
         return argv
 
+    @staticmethod
+    def _with_clips(lines, clips, allele_lengths):
+        """Pass SAM lines through, collecting long soft-clipped allele pieces.
+
+        ``clips`` receives ``(locus, allele_id, allele_start, allele_end, seq)``
+        in allele orientation and ``allele_lengths`` the full read length per
+        ``(locus, allele_id)``.
+        """
+        cigar_cache: dict[bytes, Any] = {}
+
+        def consume(cols: list[bytes]) -> None:
+            try:
+                flag = int(cols[1])
+            except ValueError:
+                return
+            if flag & 0x4:
+                return
+            query_id = cols[0].decode("utf-8", errors="replace")
+            locus, allele_id = query_id.rsplit("_", 1)
+            try:
+                summary = cigar_cache.get(cols[5]) or _summarize_cigar(cols[5])
+            except ValueError:
+                return
+            if len(cigar_cache) < 4096:
+                cigar_cache[cols[5]] = summary
+            allele_lengths[(locus, allele_id)] = len(cols[9]) + summary[5] + summary[6]
+            for clip in clipped_segments(cols, cigar_cache):
+                clips.append(clip)
+
+        for raw in lines:
+            line = raw.rstrip(b"\r\n")
+            if line and line[0] != 64:  # not '@'
+                cols = line.split(b"\t", 10)
+                if len(cols) >= 11:
+                    consume(cols)
+            yield raw
+
+    def _align_clipped_segments(
+        self,
+        sample: Path,
+        clips: list[tuple[str, str, int, int, bytes]],
+        allele_lengths: dict[tuple[str, str], int],
+        loci: list[str],
+    ) -> list[AlleleMatch]:
+        """Re-align long soft-clipped pieces of the allele reads as own queries.
+
+        strobealign reports a single alignment per read, so the other piece of
+        a gene split across contigs only ever appears as a soft clip.  The
+        pieces are written as reads (``<locus>_<allele>#c<start>``), aligned
+        against the same assembly and returned as fragments with coordinates on
+        the full allele.
+        """
+        with temp_dir("gmlst_strobealign_clips_") as tmp:
+            queries = Path(tmp) / "clips.fasta"
+            with queries.open("wb") as fh:
+                for locus, allele_id, start, _end, seq in clips:
+                    fh.write(f">{rescue_read_name(locus, allele_id, start)}\n".encode())
+                    fh.write(seq.upper())
+                    fh.write(b"\n")
+            cmd = self._build_fasta_command(sample, queries)
+            frags = parse_strobealign_sam(
+                iter_sam_command(cmd, popen_fn=subprocess.Popen),
+                [locus for locus, _allele, *_ in clips],
+                secondary_mode="all" if self.secondary else "no",
+            )
+        rescued: list[AlleleMatch] = []
+        for frag in frags:
+            parsed = parse_rescue_name(frag.allele_id)
+            if parsed is None:
+                continue
+            allele_id, start = parsed
+            full_length = allele_lengths.get((frag.locus, allele_id))
+            if not full_length or frag.allele_start is None or frag.allele_end is None:
+                continue
+            offset_start = frag.allele_start
+            offset_end = frag.allele_end
+            end = start + offset_end
+            rescued.append(
+                dataclasses.replace(
+                    frag,
+                    allele_id=allele_id,
+                    allele_length=full_length,
+                    allele_start=start + offset_start,
+                    allele_end=min(end, full_length),
+                    coverage=(min(end, full_length) - (start + offset_start))
+                    / full_length,
+                )
+            )
+        return rescued
+
     def _align_fasta(
         self,
         sample: Path,
@@ -409,12 +510,21 @@ class StrobealignAligner:
         started = time.perf_counter()
         cmd = self._build_fasta_command(sample, alleles_fasta)
         target_lengths: dict[str, int] = {}
+        clips: list[tuple[str, str, int, int, bytes]] = []
+        allele_lengths: dict[tuple[str, str], int] = {}
         raw_frags = parse_strobealign_sam(
-            iter_sam_command(cmd, popen_fn=subprocess.Popen),
+            self._with_clips(
+                iter_sam_command(cmd, popen_fn=subprocess.Popen), clips, allele_lengths
+            ),
             loci,
             secondary_mode="all" if self.secondary else "no",
             target_lengths=target_lengths,
         )
+        if clips:
+            raw_frags = [
+                *raw_frags,
+                *self._align_clipped_segments(sample, clips, allele_lengths, loci),
+            ]
         best, raw_capped = cap_and_select_fragments(raw_frags)
         del raw_frags
         if best or raw_capped:

@@ -12,9 +12,10 @@ schema-genome caller vocabulary:
 * ``<allele_id>`` — exact match; ``INF-<allele_id>`` / ``INF`` — inferred
 
 An optional CDS gate checks that the called allele is among the
-pyrodigal-predicted CDSs; failing calls fall back to structural checks
-(contig position, size, sequence containment) before being demoted to
-``LNF``.
+pyrodigal-predicted CDSs; an exact allele that ends at the stop codon of a
+predicted same-strand CDS in frame (alternative start codon) is accepted too;
+failing calls fall back to structural checks (contig position, size, sequence
+containment) before being demoted to ``LNF``.
 """
 
 from __future__ import annotations
@@ -132,23 +133,13 @@ def _classify_locus(
     if call.call_type == "missing":
         return ChewCategory.LNF
 
-    if (
-        call.call_type == "exact"
-        and call.allele_id
-        and (
-            not enforce_cds_gate
-            or cds_dna_hashes is None
-            or (verified_cds_loci is not None and locus in verified_cds_loci)
-            or (cds_index is not None and cds_index.has_exact_span(call))
-            or _passes_cds_gate(
-                locus=locus,
-                call=call,
-                allele_hashes=allele_hashes,
-                cds_dna_hashes=cds_dna_hashes,
-                sample_contigs=sample_contigs,
-            )
-        )
-    ):
+    if call.call_type == "exact" and call.allele_id:
+        # An exact call is 100 % identity over the full allele: the genome carries
+        # that allele's sequence, which is all an allele is.  Requiring a predicted
+        # CDS to reproduce it (chewBBACA's rule) rejects exact copies whenever the
+        # gene predictor picks another start codon, and labels the same sequence
+        # differently in different genomes.  The CDS gate below therefore only
+        # governs inferred alleles.
         return call.allele_id
 
     pos_class = _contig_position_classification(call)

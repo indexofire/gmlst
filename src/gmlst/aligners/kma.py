@@ -323,7 +323,8 @@ class KmaAligner:
             window_size = _kma_fasta_window_size(
                 max(_KMA_FASTA_MIN_WINDOW, overlap * 4)
             )
-            plans = _kma_fasta_window_plans(window_size, overlap, max_allele)
+            plans.clear()
+            plans.extend(_kma_fasta_window_plans(window_size, overlap, max_allele))
 
         matches: list[AlleleMatch] = []
         first = 0

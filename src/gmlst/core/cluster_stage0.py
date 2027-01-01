@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import weakref
 from collections import OrderedDict, defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,14 @@ def resolve_cds_exact_matches(
     the returned dict and the remaining sibling :class:`AlleleMatch` records are
     appended to *extra_matches_out* so downstream calling emits the full
     multi-hit exact call without falling through to Stage 2.
+
+    When several predicted CDS of one locus are scheme alleles (paralogous
+    copies, or overlapping genes the scheme files under one name) every copy
+    is an exact match -- one per allele, with ``copy_count`` for an allele
+    that recurs -- appended to *extra_matches_out*; the locus itself is left
+    to the alignment stages, which may see a copy the gene predictor did not.
+    Without *extra_matches_out* a locus with several CDS or several allele
+    IDs is left to the alignment stages as well.
     """
     core_mod = getattr(ctx, "core", None)
     if core_mod is None:
@@ -140,6 +149,7 @@ def resolve_cds_exact_matches(
             cds_prediction_mode=getattr(ctx, "cds_prediction_mode", "single"),
             cds_training_file=getattr(ctx, "cds_training_file", None),
             cds_closed_ends=getattr(ctx, "cds_closed_ends", False),
+            cds_min_gene_len=getattr(ctx, "cds_min_gene_len", 100),
         )
     except Exception as exc:  # noqa: BLE001  # fall back cleanly to Stage 1 alignment
         logger.debug(
@@ -180,43 +190,76 @@ def resolve_cds_exact_matches(
 
     exact_matches: dict[str, AlleleMatch] = {}
     for loc, entries in hits_by_locus.items():
-        if len(entries) != 1:
+        copies: list[tuple[Any, tuple[str, ...], str]] = []
+        seen_placements: set[tuple[object, ...]] = set()
+        for gene, hit_ids, seq in entries:
+            placement = (gene.contig_id, gene.start, gene.end, gene.strand)
+            if placement in seen_placements:
+                continue
+            seen_placements.add(placement)
+            copies.append((gene, hit_ids, seq))
+        gene, hit_ids, seq = copies[0]
+        if extra_matches_out is None and (len(hit_ids) != 1 or len(copies) > 1):
             continue
-        gene, hit_ids, seq = entries[0]
-        if len(hit_ids) != 1 and extra_matches_out is None:
+        # how many distinct copies carry each allele (for ``copy_count``)
+        per_allele: dict[str, int] = {}
+        for _gene, ids, _seq in copies:
+            for aid in ids:
+                per_allele[aid] = per_allele.get(aid, 0) + 1
+
+        def _match(
+            gene_: Any, aid: str, seq_: str, _loc=loc, _counts=per_allele
+        ) -> AlleleMatch:
+            return _copy_match(
+                _cds_exact_match(_loc, gene_, aid, seq_, backend), _counts.get(aid, 1)
+            )
+
+        if len(copies) > 1:
+            # several copies of the locus (paralogous copies, or overlapping
+            # genes filed under one name): every copy is an exact match, and
+            # the locus still goes through the alignment stages, which may
+            # see a copy the gene predictor did not (the back-ends that
+            # align every representative do)
+            assert extra_matches_out is not None
+            reported: set[str] = set()
+            for gene_i, ids, seq_i in copies:
+                for aid in ids:
+                    if aid not in reported:
+                        reported.add(aid)
+                        extra_matches_out.append(_match(gene_i, aid, seq_i))
             continue
-        strand = gene.strand or "+"
-        contig = gene.contig_id or ""
-        # PredictedGene uses 1-based inclusive coordinates; convert start to
-        # 0-based half-open to match make_exact_match and CdsIntervalIndex.
-        slice_start = max(0, gene.start - 1) if gene.start is not None else 0
-        slice_end = gene.end if gene.end is not None else len(seq)
-        exact_matches[loc] = make_exact_match(
-            locus=loc,
-            allele_id=hit_ids[0],
-            strand=strand,
-            qlen=len(seq),
-            backend=backend,
-            seq_oriented=seq,
-            contig=contig,
-            contig_len=None,
-            slice_start=slice_start,
-            slice_end=slice_end,
-        )
-        if len(hit_ids) > 1 and extra_matches_out is not None:
-            for extra_aid in hit_ids[1:]:
-                extra_matches_out.append(
-                    make_exact_match(
-                        locus=loc,
-                        allele_id=extra_aid,
-                        strand=strand,
-                        qlen=len(seq),
-                        backend=backend,
-                        seq_oriented=seq,
-                        contig=contig,
-                        contig_len=None,
-                        slice_start=slice_start,
-                        slice_end=slice_end,
-                    )
-                )
+
+        exact_matches[loc] = _match(gene, hit_ids[0], seq)
+        if extra_matches_out is None:
+            continue
+        # identical-sequence sibling alleles
+        for aid in hit_ids[1:]:
+            extra_matches_out.append(_match(gene, aid, seq))
     return exact_matches
+
+
+def _copy_match(match: AlleleMatch, count: int) -> AlleleMatch:
+    return replace(match, copy_count=count) if count > 1 else match
+
+
+def _cds_exact_match(
+    locus: str, gene: Any, allele_id: str, seq: str, backend: str
+) -> AlleleMatch:
+    strand = gene.strand or "+"
+    contig = gene.contig_id or ""
+    # PredictedGene uses 1-based inclusive coordinates; convert start to
+    # 0-based half-open to match make_exact_match and CdsIntervalIndex.
+    slice_start = max(0, gene.start - 1) if gene.start is not None else 0
+    slice_end = gene.end if gene.end is not None else len(seq)
+    return make_exact_match(
+        locus=locus,
+        allele_id=allele_id,
+        strand=strand,
+        qlen=len(seq),
+        backend=backend,
+        seq_oriented=seq,
+        contig=contig,
+        contig_len=None,
+        slice_start=slice_start,
+        slice_end=slice_end,
+    )

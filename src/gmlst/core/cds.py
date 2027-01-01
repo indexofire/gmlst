@@ -20,7 +20,7 @@ from gmlst.readers.sample import SampleInput
 from gmlst.scheme_load_cache import _MEMO_LOCK, register_memo
 
 _TrainingStatKey = tuple[str, int | None, int | None] | None
-_CdsCacheKey = tuple[str, int, int, str, _TrainingStatKey, bool]
+_CdsCacheKey = tuple[str, int, int, str, _TrainingStatKey, bool, int]
 _CDS_GENES_CACHE: OrderedDict[_CdsCacheKey, list[Any]] = OrderedDict()
 _CDS_GENES_CACHE_MAX = 8
 register_memo("cds_genes", _CDS_GENES_CACHE)
@@ -103,8 +103,15 @@ def predict_cds_genes_impl(
     cds_prediction_mode: str,
     cds_training_file: Path | None,
     cds_closed_ends: bool,
+    cds_min_gene_len: int = 100,
 ) -> list[Any]:
     """Predict CDS genes for *sample_path* and return ``PredictedGene`` objects.
+
+    *cds_min_gene_len* is Pyrodigal's minimum gene length.  The default (100)
+    is gmlst's long-standing value; the chewBBACA policies pass 90, Pyrodigal's
+    own default and chewBBACA's, because the constraint changes the dynamic
+    programming solution (start-codon choice) at some loci and the CDS gate
+    would otherwise demote exact alleles that chewBBACA calls.
 
     Uses a Pyrodigal-backed :class:`ProdigalPredictor` with fallback to the
     external ``prodigal`` binary. *cds_prediction_mode* selects Prodigal's
@@ -132,6 +139,7 @@ def predict_cds_genes_impl(
             cds_prediction_mode,
             trn_key,
             cds_closed_ends,
+            cds_min_gene_len,
         )
     except OSError:
         cache_key = None
@@ -152,6 +160,7 @@ def predict_cds_genes_impl(
         training_file=cds_training_file,
         closed_ends=cds_closed_ends,
         enable_fallback=True,
+        min_gene_len=cds_min_gene_len,
     )
     genes = predictor.predict(sample_path, sample_path.stem)
     if cache_key is not None:
@@ -172,6 +181,7 @@ def write_cds_coordinates_impl(
     closed_ends: bool,
     predict_cds_genes_fn: Callable[..., list[Any]],
     logger: logging.Logger,
+    cds_min_gene_len: int = 100,
 ) -> None:
     """Write a TSV of predicted CDS coordinates for all FASTA-only samples.
 
@@ -206,6 +216,7 @@ def write_cds_coordinates_impl(
                 cds_prediction_mode=prediction_mode,
                 cds_training_file=training_file,
                 cds_closed_ends=closed_ends,
+                cds_min_gene_len=cds_min_gene_len,
             )
             for gene in genes:
                 writer.writerow(

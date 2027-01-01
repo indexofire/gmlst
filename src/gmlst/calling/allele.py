@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from gmlst.aligners.base import (
@@ -11,7 +12,12 @@ from gmlst.aligners.base import (
     CallTypeLike,
     classify_match,
 )
-from gmlst.calling.fragment_join import join_locus_fragments
+from gmlst.calling.fragment_join import (
+    AlleleHashLookup,
+    ContigSequence,
+    LocusAlleles,
+    join_locus_fragments,
+)
 
 # Default thresholds — match tseemann/mlst defaults
 MIN_IDENTITY: float = 95.0
@@ -49,6 +55,10 @@ def call_best_allele(
     min_novel_identity: float = MIN_NOVEL_IDENTITY,
     fragments: list[AlleleMatch] | None = None,
     min_join_overlap: int = 10,
+    allele_hash_lookup: AlleleHashLookup | None = None,
+    contig_lengths: Mapping[str, int] | None = None,
+    locus_alleles: LocusAlleles | None = None,
+    contig_sequence: ContigSequence | None = None,
 ) -> LocusCall:
     """Select the best allele from a list of hits for one locus.
 
@@ -67,6 +77,13 @@ def call_best_allele(
         thresholds, overlapping fragments may be reconstructed into one
         synthetic match that re-enters the normal selection below; disjoint
         fragments only upgrade the partial call's reported coverage.
+    allele_hash_lookup:
+        Optional ``(locus, sequence) -> allele ids`` lookup against the scheme:
+        a tiled reconstruction whose sequence is exactly a scheme allele
+        becomes a full-length exact match for that allele.
+    contig_lengths:
+        Assembly contig lengths, for the placement rules of fragment joins when
+        the aligner did not report them.
 
     Returns
     -------
@@ -101,13 +118,17 @@ def call_best_allele(
                 min_identity=min_identity,
                 min_coverage=min_coverage,
                 min_join_overlap=min_join_overlap,
+                allele_hash_lookup=allele_hash_lookup,
+                contig_lengths=contig_lengths,
+                locus_alleles=locus_alleles,
+                contig_sequence=contig_sequence,
             )
             if fragments
             else None
         )
         if joined is not None and joined.synthetic is not None:
             retry = call_best_allele(
-                [*matches, joined.synthetic],
+                [*matches, joined.synthetic, *joined.extra],
                 min_identity=min_identity,
                 min_coverage=min_coverage,
                 min_depth=min_depth,
@@ -115,6 +136,11 @@ def call_best_allele(
             )
             if retry.call_type != "missing" and retry.best_match is joined.synthetic:
                 retry.fragments = joined.fragment_coords
+                if joined.verified and len(joined.allele_ids) > 1:
+                    # identical-sequence sibling alleles, as for hash-resolved
+                    # single-fragment exact calls
+                    retry.allele_ids = list(joined.allele_ids)
+                    retry.multiple_hits = True
                 return retry
         # Full-coverage, depth-eligible hits below min_identity (above the
         # novel identity floor) represent divergent novel alleles rather than
@@ -215,6 +241,49 @@ def call_best_allele(
             confidence=0.0,
         )
 
+    # A second copy of a locus may be split across contigs while the first
+    # copy passes on its own: the fragment join reconstructs the split copy,
+    # verified against the scheme, and its exact match re-enters the selection
+    # below (copy count, or a conflicting multi-copy call).  Pieces already
+    # explained by a passing hit are left out of the join.
+    join_exact: list[AlleleMatch] = []
+    join_input = (
+        []
+        if not valid
+        else [f for f in (fragments or []) if not _explained_by(f, valid)]
+    )
+    if join_input:
+        joined = join_locus_fragments(
+            join_input,
+            min_identity=min_identity,
+            min_coverage=min_coverage,
+            min_join_overlap=min_join_overlap,
+            allele_hash_lookup=allele_hash_lookup,
+            contig_lengths=contig_lengths,
+            locus_alleles=locus_alleles,
+            contig_sequence=contig_sequence,
+        )
+        if joined is not None and joined.synthetic is not None:
+            if joined.verified:
+                # identical-sequence sibling alleles, as for hash-resolved
+                # single-fragment exact calls
+                valid.extend(
+                    joined.synthetic
+                    if aid == joined.synthetic.allele_id
+                    else replace(joined.synthetic, allele_id=aid)
+                    for aid in joined.allele_ids
+                )
+            else:
+                valid.append(joined.synthetic)
+            join_exact = valid[len(valid) - len(joined.allele_ids) :]
+            join_exact.extend(joined.extra)
+            valid.extend(joined.extra)
+            joined_fragments = joined.fragment_coords
+        else:
+            joined_fragments = None
+    else:
+        joined_fragments = None
+
     ranked = _rank_matches(valid)
     best = ranked[0]
     exact_hits = [m for m in ranked if m.identity == 100.0 and m.coverage >= 1.0]
@@ -235,6 +304,16 @@ def call_best_allele(
         cleaned = best.sequence.replace("-", "")  # Remove gaps
         novel_sequence = cleaned or None
 
+    copy_count = best.copy_count
+    if joined_fragments is not None:
+        # passing hits are one per allele with their copy count; the join
+        # adds one match per reconstructed copy at a placement they do not
+        # explain, so the copies of the called allele are the largest count
+        # among the passing hits plus the reconstructed ones
+        copy_count = max(
+            (m.copy_count for m in exact_hits if m not in join_exact), default=0
+        ) + sum(m.copy_count for m in join_exact if m.allele_id == best.allele_id)
+
     return LocusCall(
         locus=locus,
         allele_id=best.allele_id,
@@ -243,9 +322,53 @@ def call_best_allele(
         best_match=best,
         multiple_hits=multiple,
         allele_ids=unique_alleles,
-        copy_count=best.copy_count,
+        copy_count=copy_count,
         novel_sequence=novel_sequence,
+        fragments=joined_fragments,
     )
+
+
+def compact_alignment_matches(
+    alignment: AlignmentResult, keep: int = 24, min_coverage: float = 0.95
+):
+    """Drop, per locus, all but the *keep* best full-coverage non-exact hits.
+
+    A full-``.tfa`` rescue aligns every allele of a locus, and thousands of
+    near-identical alleles hit the same gene; a call uses only the best of
+    them, so the rest are dropped before they are held in memory.  Exact
+    hits, partial hits (below *min_coverage*) and fragments are all kept.
+    """
+    by_locus: dict[str, list[AlleleMatch]] = {}
+    for m in alignment.matches:
+        by_locus.setdefault(m.locus, []).append(m)
+    kept: list[AlleleMatch] = []
+    for matches in by_locus.values():
+        ranked = _rank_matches(matches)
+        kept_full = 0
+        for m in ranked:
+            if m.identity == 100.0 and m.coverage >= 1.0 or m.coverage < min_coverage:
+                kept.append(m)
+            else:
+                kept_full += 1
+                if kept_full <= keep:
+                    kept.append(m)
+    return replace(alignment, matches=kept)
+
+
+def _explained_by(fragment: AlleleMatch, valid: list[AlleleMatch]) -> bool:
+    """True when a passing hit already covers the fragment's placement."""
+    if fragment.query_contig is None or fragment.query_start is None:
+        return False
+    for m in valid:
+        if (
+            m.query_contig == fragment.query_contig
+            and m.query_start is not None
+            and m.query_end is not None
+            and fragment.query_start >= m.query_start - 5
+            and (fragment.query_end or 0) <= m.query_end + 5
+        ):
+            return True
+    return False
 
 
 def call_all_loci(
@@ -257,6 +380,10 @@ def call_all_loci(
     min_depth: float = MIN_DEPTH,
     min_novel_identity: float = MIN_NOVEL_IDENTITY,
     min_join_overlap: int = 10,
+    allele_hash_lookup: AlleleHashLookup | None = None,
+    contig_lengths: Mapping[str, int] | None = None,
+    locus_alleles: LocusAlleles | None = None,
+    contig_sequence: ContigSequence | None = None,
 ) -> dict[str, LocusCall]:
     """Call every locus in *loci* from an :class:`AlignmentResult`.
 
@@ -276,6 +403,10 @@ def call_all_loci(
             min_novel_identity=min_novel_identity,
             fragments=result.fragments_for(locus),
             min_join_overlap=min_join_overlap,
+            allele_hash_lookup=allele_hash_lookup,
+            contig_lengths=contig_lengths,
+            locus_alleles=locus_alleles,
+            contig_sequence=contig_sequence,
         )
         if not locus_call.locus:
             locus_call = LocusCall(

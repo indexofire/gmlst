@@ -12,11 +12,14 @@ allele matches.
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import fcntl
 import logging
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -33,9 +36,12 @@ from gmlst.aligners._strobealign_sam import (
 from gmlst.aligners.base import AlignmentResult, build_alignment_result
 from gmlst.fasta_io import iter_fasta_records, merge_fasta_files
 from gmlst.readers.sample import SampleInput
-from gmlst.utils import require_tool, temp_dir
+from gmlst.utils import get_temp_root, require_tool, temp_dir
 
 logger = logging.getLogger(__name__)
+
+# Assemblies whose FM-index is kept between Stage-1/Stage-2 calls.
+_MAX_CACHED_SAMPLES = 16
 
 _PRESETS = frozenset({"adap", "sr", "lr"})
 _DEFAULT_PRESET = "adap"
@@ -198,6 +204,81 @@ class MinibwaAligner:
         self.secondary = bool(kwargs.get("secondary", False))
         self.max_secondary = max(1, int(kwargs.get("max_secondary", 5)))
         self.eqx = bool(kwargs.get("eqx", False))
+        # FM-indexes of the assemblies, built once per sample and reused by the
+        # Stage-1 and Stage-2 alignments of the same sample (minibwa maps the
+        # alleles against the assembly, so the index is the sample's, not the
+        # scheme's).
+        self._sample_index_lock = threading.Lock()
+        self._sample_indexes: dict[str, Path] = {}
+        atexit.register(self._discard_sample_indexes)
+
+    def _sample_index_prefix(self, sample: Path) -> Path | None:
+        """FM-index prefix for *sample*, building it on first use.
+
+        Returns ``None`` when the index build fails.  At most
+        ``_MAX_CACHED_SAMPLES`` assemblies stay indexed; older ones are
+        deleted from disk.
+        """
+        if shutil.which("minibwa") is None:
+            return None
+        key = str(sample.resolve())
+        with self._sample_index_lock:
+            cached = self._sample_indexes.get(key)
+        if cached is not None and any(cached.parent.glob(f"{cached.name}.*")):
+            return cached
+        # not new_temp_dir(): its per-directory atexit handler would race the
+        # cache's own cleanup below and retry for a second on every directory
+        root = get_temp_root()
+        index_dir = Path(
+            tempfile.mkdtemp(
+                prefix="gmlst_minibwa_idx_", dir=str(root) if root is not None else None
+            )
+        )
+        prefix = index_dir / "targets"
+        result = subprocess.run(
+            [
+                "minibwa",
+                "index",
+                "-t",
+                str(self.threads),
+                "-s",
+                str(self.seed),
+                "-u",
+                str(self.sample_rate),
+                str(sample.resolve()),
+                str(prefix.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if result.returncode != 0:
+            logger.warning(
+                "minibwa sample index build failed (exit %d): %s",
+                result.returncode,
+                (result.stderr or "").strip(),
+            )
+            shutil.rmtree(index_dir, ignore_errors=True)
+            return None
+        with self._sample_index_lock:
+            self._sample_indexes[key] = prefix
+            for other_key, other in list(self._sample_indexes.items()):
+                if len(self._sample_indexes) <= _MAX_CACHED_SAMPLES:
+                    break
+                if other_key != key:
+                    del self._sample_indexes[other_key]
+                    shutil.rmtree(other.parent, ignore_errors=True)
+        return prefix
+
+    def _discard_sample_indexes(self) -> None:
+        """Remove every cached index (at exit; idempotent)."""
+        with self._sample_index_lock:
+            prefixes = list(self._sample_indexes.values())
+            self._sample_indexes.clear()
+        for prefix in prefixes:
+            shutil.rmtree(prefix.parent, ignore_errors=True)
 
     @property
     def name(self) -> str:
@@ -285,33 +366,7 @@ class MinibwaAligner:
             raise FileNotFoundError(f"Allele FASTA not found: {alleles_fasta}")
         started = time.perf_counter()
         with temp_dir("gmlst_minibwa_") as tmp:
-            prefix = tmp / "targets"
-            if shutil.which("minibwa") is not None:
-                result = subprocess.run(
-                    [
-                        "minibwa",
-                        "index",
-                        "-t",
-                        str(self.threads),
-                        "-s",
-                        str(self.seed),
-                        "-u",
-                        str(self.sample_rate),
-                        str(sample.resolve()),
-                        str(prefix.resolve()),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                if result.returncode != 0:
-                    logger.warning(
-                        "minibwa sample index build failed (exit %d): %s",
-                        result.returncode,
-                        (result.stderr or "").strip(),
-                    )
+            prefix = self._sample_index_prefix(sample) or (tmp / "targets")
             cmd = self._map_command(prefix, alleles_fasta)
             target_lengths: dict[str, int] = {}
             raw_frags = parse_strobealign_sam(

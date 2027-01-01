@@ -410,13 +410,26 @@ def _write_subset_alleles(
     return written
 
 
+# a gene overlapping another one in a different frame (filed under the same
+# locus by some schemes) starts this many bases away from it
+_MAX_SHIFT_PROBES = 30
+
+
 def _probe_exact_for_hit(
     hit: _Stage1Hit,
     contig_seq: str,
     locus_hash_map: dict[bytes, tuple[str, int]],
     locus_lengths: tuple[int, ...],
-) -> AlleleMatch | None:
-    """Check if *hit* projects to an exact known allele in *contig_seq*."""
+) -> list[AlleleMatch]:
+    """The exact alleles a hit projects to in *contig_seq*.
+
+    Every allele length is tried anchored at the hit's start and at its end
+    (the aligned representative may be shorter or longer than the allele),
+    and the register found is also probed shifted by up to
+    ``_MAX_SHIFT_PROBES`` bases either way, which is where an overlapping
+    gene in another frame starts.  All exact alleles found are returned, as
+    the back-ends that align every representative report them.
+    """
     clen = len(contig_seq)
     if len(locus_lengths) <= _MAX_LENGTH_PROBES:
         lengths = sorted(locus_lengths, key=lambda length: abs(length - hit.a_len))
@@ -425,7 +438,36 @@ def _probe_exact_for_hit(
             :_MAX_LENGTH_PROBES
         ]
 
+    def _match(start: int, length: int) -> AlleleMatch | None:
+        end = start + length
+        if start < 0 or end > clen:
+            return None
+        raw = contig_seq[start:end]
+        seq = _revcomp(raw) if hit.strand == "-" else raw
+        found = locus_hash_map.get(xxhash.xxh3_128_digest(seq.encode("ascii")))
+        if found is None:
+            return None
+        aid, exact_len = found
+        return AlleleMatch(
+            locus=hit.locus,
+            allele_id=aid,
+            identity=100.0,
+            coverage=1.0,
+            strand=hit.strand,
+            alignment_length=exact_len,
+            score=100.0,
+            query_contig=hit.contig,
+            query_contig_length=clen,
+            query_start=start,
+            query_end=end,
+            allele_length=exact_len,
+            allele_start=0,
+            allele_end=exact_len,
+            sequence=seq,
+        )
+
     seen_bounds: set[tuple[int, int]] = set()
+    found: list[AlleleMatch] = []
     for length in lengths:
         if hit.strand == "+":
             s5 = hit.c_start - hit.a_start
@@ -435,33 +477,26 @@ def _probe_exact_for_hit(
             s3 = hit.c_end + hit.a_start - length
 
         for start in (s5, s3):
-            end = start + length
-            if start < 0 or end > clen or (start, end) in seen_bounds:
+            if (start, length) in seen_bounds:
                 continue
-            seen_bounds.add((start, end))
-            raw = contig_seq[start:end]
-            seq = _revcomp(raw) if hit.strand == "-" else raw
-            found = locus_hash_map.get(xxhash.xxh3_128_digest(seq.encode("ascii")))
-            if found is not None:
-                aid, exact_len = found
-                return AlleleMatch(
-                    locus=hit.locus,
-                    allele_id=aid,
-                    identity=100.0,
-                    coverage=1.0,
-                    strand=hit.strand,
-                    alignment_length=exact_len,
-                    score=100.0,
-                    query_contig=hit.contig,
-                    query_contig_length=clen,
-                    query_start=start,
-                    query_end=end,
-                    allele_length=exact_len,
-                    allele_start=0,
-                    allele_end=exact_len,
-                    sequence=seq,
-                )
-    return None
+            seen_bounds.add((start, length))
+            match = _match(start, length)
+            if match is None:
+                continue
+            found.append(match)
+            for shift in range(1, _MAX_SHIFT_PROBES + 1):
+                for shifted in (start - shift, start + shift):
+                    if (shifted, length) in seen_bounds:
+                        continue
+                    seen_bounds.add((shifted, length))
+                    extra = _match(shifted, length)
+                    if extra is not None and all(
+                        (e.query_start, e.query_end)
+                        != (extra.query_start, extra.query_end)
+                        for e in found
+                    ):
+                        found.append(extra)
+    return found
 
 
 def _run_nucmer_records(
@@ -791,8 +826,7 @@ def align_nucmer_two_stage(
                     cseq = contigs.get(hit.contig)
                     if not cseq:
                         continue
-                    exact = _probe_exact_for_hit(hit, cseq, hash_map, lengths)
-                    if exact is not None:
+                    for exact in _probe_exact_for_hit(hit, cseq, hash_map, lengths):
                         region_resolved = True
                         dedup_key = (
                             exact.allele_id,

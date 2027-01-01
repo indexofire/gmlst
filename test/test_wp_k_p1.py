@@ -796,7 +796,7 @@ def test_chew_policy_fallback_checks_cds_length_and_skips_non_exact_or_coord_hit
     allele_file = tmp_path / f"{locus}.tfa"
     allele_file.write_text(f">{locus}_1\n{ref}\n")
 
-    # 1. Exact call without cds_index: fallback CDS is 60 bp (+100%) -> ALM, not INF
+    # 1. Exact call without cds_index: the exact allele is kept, whatever the CDS length
     exact_call = LocusCall(
         locus=locus,
         allele_id="1",
@@ -820,7 +820,7 @@ def test_chew_policy_fallback_checks_cds_length_and_skips_non_exact_or_coord_hit
         cds_sequences=["A" * 15 + ref + "T" * 15],  # 60 bp -> ALM
         inferred_hashes_out=hashes,
     )
-    assert classes[locus] == "ALM"
+    assert classes[locus] == "1"
     assert locus not in hashes
 
     # 2. Non-exact call (closest) must NOT trigger fallback .tfa lookup / substring scan

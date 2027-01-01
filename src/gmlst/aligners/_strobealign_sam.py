@@ -20,7 +20,15 @@ from gmlst.aligners.base import AlleleMatch
 
 _CIGAR_RE = re.compile(rb"(\d+)([MIDNSHP=X])")
 _CIGAR_CACHE_MAX = 4096
+_MAX_ALLELES_PER_PLACEMENT = 5
 _MAX_FRAGMENTS_PER_LOCUS = 100
+# strobealign reports one alignment per read and leaves the rest of the read
+# soft-clipped; a clip at least this long is re-aligned as its own query so
+# that the other piece of a gene split across contigs becomes a fragment the
+# join can use (shorter clips are adapters or a few bases of divergence).
+CLIP_RESCUE_MIN_LENGTH = 200
+_CLIP_TAG = "#c"
+_COMP = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
 
 # (query_consumed, ref_consumed, aligned_columns, leading_soft, trailing_soft,
 #  leading_hard, trailing_hard, eq_matches, eq_mismatches)
@@ -303,5 +311,100 @@ def cap_and_select_fragments(
     capped: list[AlleleMatch] = []
     for locus_frags in grouped.values():
         locus_frags.sort(key=lambda f: (f.identity, f.alignment_length), reverse=True)
-        capped.extend(locus_frags[:_MAX_FRAGMENTS_PER_LOCUS])
+        # Keep a few alleles per distinct placement: hundreds of alleles can
+        # share one exact partial sequence (a gene piece at a contig end), and
+        # without this the cap would hold only that piece and the fragment
+        # join could never see the other pieces of a split gene.
+        kept: list[AlleleMatch] = []
+        per_placement: dict[tuple[object, ...], int] = {}
+        for frag in locus_frags:
+            placement = (
+                frag.query_contig,
+                frag.query_start,
+                frag.query_end,
+                frag.strand,
+                frag.allele_start,
+                frag.allele_end,
+                frag.allele_length,
+            )
+            seen = per_placement.get(placement, 0)
+            if seen >= _MAX_ALLELES_PER_PLACEMENT:
+                continue
+            per_placement[placement] = seen + 1
+            kept.append(frag)
+            if len(kept) >= _MAX_FRAGMENTS_PER_LOCUS:
+                break
+        capped.extend(kept)
     return list(best.values()), capped
+
+
+def revcomp(seq: bytes) -> bytes:
+    """Reverse complement of an upper- or lower-case DNA byte string."""
+    return seq.translate(_COMP)[::-1]
+
+
+def clipped_segments(
+    cols: list[bytes],
+    cigar_cache: dict[bytes, _CigarSummary],
+) -> list[tuple[str, str, int, int, bytes]]:
+    """Soft-clipped pieces of one SAM alignment, long enough to re-align.
+
+    Returns ``(locus, allele_id, allele_start, allele_end, sequence)`` in allele
+    orientation for every soft clip of at least ``CLIP_RESCUE_MIN_LENGTH``
+    bases; the coordinates are on the full allele (read), whose sequence the
+    SAM ``SEQ`` field carries reverse-complemented for minus-strand hits.
+    """
+    flag = int(cols[1])
+    cigar = cols[5]
+    seq = cols[9]
+    if not cigar or not seq or cigar == b"*" or seq == b"*":
+        return []
+    summary = cigar_cache.get(cigar)
+    if summary is None:
+        try:
+            summary = _summarize_cigar(cigar)
+        except ValueError:
+            return []
+        if len(cigar_cache) < _CIGAR_CACHE_MAX:
+            cigar_cache[cigar] = summary
+    _qcons, _rcons, _aligned, lead_soft, trail_soft, lead_hard, trail_hard, _eq, _x = (
+        summary
+    )
+    if max(lead_soft, trail_soft) < CLIP_RESCUE_MIN_LENGTH:
+        return []
+    query_length = len(seq) + lead_hard + trail_hard
+    locus, allele_id = split_cached(cols[0].decode("utf-8", errors="replace"))
+    reverse = bool(flag & 0x10)
+    out: list[tuple[str, str, int, int, bytes]] = []
+    if lead_soft >= CLIP_RESCUE_MIN_LENGTH and lead_hard == 0:
+        # first lead_soft bases of SEQ: 5' end of the allele, or 3' end when reverse
+        piece = seq[:lead_soft]
+        if reverse:
+            start, end, piece = query_length - lead_soft, query_length, revcomp(piece)
+        else:
+            start, end = 0, lead_soft
+        out.append((locus, allele_id, start, end, piece))
+    if trail_soft >= CLIP_RESCUE_MIN_LENGTH and trail_hard == 0:
+        piece = seq[len(seq) - trail_soft :]
+        if reverse:
+            start, end, piece = 0, trail_soft, revcomp(piece)
+        else:
+            start, end = query_length - trail_soft, query_length
+        out.append((locus, allele_id, start, end, piece))
+    return out
+
+
+def rescue_read_name(locus: str, allele_id: str, allele_start: int) -> str:
+    """Query name for a re-aligned clip; :func:`split_cached` keeps the locus."""
+    return f"{locus}_{allele_id}{_CLIP_TAG}{allele_start}"
+
+
+def parse_rescue_name(allele_id: str) -> tuple[str, int] | None:
+    """``(allele_id, allele_start)`` from a rescue read name's allele part."""
+    if _CLIP_TAG not in allele_id:
+        return None
+    real_id, _, start = allele_id.rpartition(_CLIP_TAG)
+    try:
+        return real_id, int(start)
+    except ValueError:
+        return None

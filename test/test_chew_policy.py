@@ -106,7 +106,8 @@ def test_chew_policy_marks_boundary_extension_as_plot3(tmp_path: Path) -> None:
     assert classes[locus] == "PLOT3"
 
 
-def test_chew_policy_cds_gate_marks_non_cds_numeric_as_lnf(tmp_path: Path) -> None:
+def test_chew_policy_exact_call_needs_no_cds_support(tmp_path: Path) -> None:
+    """An exact call is the allele by definition: no predicted CDS may veto it."""
     locus = "VPX004"
     allele_file = _write_locus(tmp_path, locus)
     calls = {
@@ -133,10 +134,10 @@ def test_chew_policy_cds_gate_marks_non_cds_numeric_as_lnf(tmp_path: Path) -> No
         cds_dna_hashes=set(),
     )
 
-    assert classes[locus] == "LNF"
+    assert classes[locus] == "1"
 
 
-def test_chew_policy_cds_fallback_recovers_inf_on_boundary_match(
+def test_chew_policy_exact_call_survives_extended_cds(
     tmp_path: Path,
 ) -> None:
     locus = "VPX005"
@@ -161,7 +162,7 @@ def test_chew_policy_cds_fallback_recovers_inf_on_boundary_match(
         )
     }
 
-    # CDS extended by 1 upstream codon (+10%, within +/-20% size threshold) -> INF.
+    # The predictor chose a start one codon upstream; the exact allele copy still wins.
     classes = classify_chew_style_calls(
         locus_calls=calls,
         allele_files={locus: allele_file},
@@ -169,7 +170,7 @@ def test_chew_policy_cds_fallback_recovers_inf_on_boundary_match(
         cds_sequences=[f"GTG{allele_seq}"],
     )
 
-    assert classes[locus] == "INF-1"
+    assert classes[locus] == "1"
 
 
 def test_chew_policy_can_disable_cds_gate(tmp_path: Path) -> None:
@@ -690,3 +691,108 @@ def test_chew_cds_gate_fast_paths_skip_disk_allele_rescan(
         verified_cds_loci={loc_ver},
     )
     assert classes == {loc_span: "1", loc_ver: "1"}
+
+
+def _alt_start_gene(contig: str, start1: int, end1: int, seq: str) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        contig_id=contig,
+        start=start1,
+        end=end1,
+        strand="+",
+        sequence=seq,
+        partial_begin=False,
+        partial_end=False,
+    )
+
+
+def _exact_call(locus: str, allele_seq: str, q_start: int, q_end: int) -> LocusCall:
+    return LocusCall(
+        locus=locus,
+        allele_id="1",
+        call_type="exact",
+        confidence=1.0,
+        best_match=AlleleMatch(
+            locus=locus,
+            allele_id="1",
+            identity=100.0,
+            coverage=1.0,
+            allele_length=len(allele_seq),
+            allele_start=0,
+            allele_end=len(allele_seq),
+            query_contig="ctg",
+            query_contig_length=100,
+            query_start=q_start,
+            query_end=q_end,
+            strand="+",
+        ),
+    )
+
+
+def test_chew_policy_cds_gate_accepts_exact_allele_with_alternative_start(
+    tmp_path: Path,
+) -> None:
+    """An exact allele whose only difference to the predicted CDS is the start
+    codon (same stop codon, same frame) is an intact ORF and must stay a known
+    allele instead of being demoted to INF."""
+    locus = "VPX010"
+    allele_seq = "ATG" + "AAA" * 8 + "TAG"  # 30 bp, on the contig at [20, 50)
+    allele_file = tmp_path / f"{locus}.tfa"
+    allele_file.write_text(f">{locus}_1\n{allele_seq}\n")
+    shorter = allele_seq[9:]  # predictor chose a start 3 codons downstream
+    gene = _alt_start_gene("ctg", 30, 50, shorter)  # 1-based -> [29, 50)
+    from gmlst.calling.chew_inferred import CdsIntervalIndex, hash_inferred_sequence
+
+    index = CdsIntervalIndex([gene])
+    call = _exact_call(locus, allele_seq, 20, 50)
+    assert not index.has_exact_span(call)
+    assert index.shares_stop_codon(call)
+
+    classes = classify_chew_style_calls(
+        locus_calls={locus: call},
+        allele_files={locus: allele_file},
+        cds_dna_hashes={hash_inferred_sequence(shorter)},  # allele itself is not a CDS
+        cds_genes=[gene],
+    )
+    assert classes[locus] == "1"
+
+
+def test_chew_policy_cds_gate_still_rejects_unrelated_cds(tmp_path: Path) -> None:
+    locus = "VPX011"
+    allele_seq = "ATG" + "AAA" * 8 + "TAG"
+    allele_file = tmp_path / f"{locus}.tfa"
+    allele_file.write_text(f">{locus}_1\n{allele_seq}\n")
+    from gmlst.calling.chew_inferred import CdsIntervalIndex
+
+    # same stop codon but off by one base -> not in frame
+    off_frame = _alt_start_gene("ctg", 30, 49, allele_seq[9:28])
+    index = CdsIntervalIndex([off_frame])
+    call = _exact_call(locus, allele_seq, 20, 50)
+    assert not index.shares_stop_codon(call)
+
+    # different stop codon -> not the same gene
+    other_stop = _alt_start_gene("ctg", 21, 48, allele_seq[:27])
+    assert not CdsIntervalIndex([other_stop]).shares_stop_codon(call)
+    assert not CdsIntervalIndex([]).shares_stop_codon(call)
+
+
+def test_extract_inferred_sequence_prefers_consistent_cds() -> None:
+    """The predicted CDS is only used when it contains (or is contained in) the
+    aligned genome sequence; an overlapping neighbour gene must not define the
+    inferred allele."""
+    from gmlst.calling.chew_inferred import extract_inferred_sequence
+
+    genome_seq = "ATGAAACGTTAG"
+    call = LocusCall(
+        locus="L",
+        allele_id="1",
+        call_type="novel",
+        confidence=0.9,
+        best_match=AlleleMatch(locus="L", allele_id="1", identity=97.0, coverage=1.0),
+        novel_sequence=genome_seq,
+    )
+    extended = "GTG" + genome_seq
+    assert extract_inferred_sequence(call, matched_cds_seq=extended) == extended
+    assert extract_inferred_sequence(call, matched_cds_seq="ATGTTTTTTTAG") == genome_seq
+    assert extract_inferred_sequence(call, matched_cds_seq=None) == genome_seq

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
-from gmlst.calling.allele import LocusCall
+from gmlst.calling.allele import LocusCall, compact_alignment_matches
 from gmlst.core.chunked_align import align_targeted_fastas_chunked
 from gmlst.database.cache import DatabaseCache
 from gmlst.fasta_io import merge_fasta_files
@@ -201,7 +201,7 @@ def _align_evidence_fallback_loci_impl(
         )
         if not targeted_fastas:
             return None
-        return align_targeted_loci_fn(
+        fallback_aln = align_targeted_loci_fn(
             aligner=fallback_aligner,
             sample_source=sample_source,
             sample_id=sample.sample_id,
@@ -211,6 +211,10 @@ def _align_evidence_fallback_loci_impl(
             temp_prefix="gmlst_fallback_blastn_",
             force_build_index=True,
         )
+        if fallback_aln is None:
+            return None
+        aln, elapsed = fallback_aln
+        return compact_alignment_matches(aln), elapsed
 
     fallback_index_dir = cache.index_dir(
         scheme_name,

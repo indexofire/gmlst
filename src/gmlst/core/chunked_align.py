@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from gmlst.aligners.base import AlignmentResult
+from gmlst.calling.allele import compact_alignment_matches
 from gmlst.utils import temp_dir
 
-DEFAULT_MINIMAP2_CHUNK_BYTES = 128 * 1024 * 1024  # 128 MiB
-DEFAULT_BLASTN_CHUNK_BYTES = 48 * 1024 * 1024  # 48 MiB
+DEFAULT_MINIMAP2_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB (index build ~0.5 GB RAM)
+DEFAULT_BLASTN_CHUNK_BYTES = 24 * 1024 * 1024  # 24 MiB (blastn RAM ~0.7 GB)
 DEFAULT_KMA_CHUNK_BYTES = 48 * 1024 * 1024  # 48 MiB (~260 MiB KMA index RAM)
 DEFAULT_OTHER_CHUNK_BYTES = 128 * 1024 * 1024
 
@@ -157,7 +158,10 @@ def align_targeted_fastas_chunked(
             total_elapsed += elapsed
             result_backend = getattr(aln, "backend", backend)
             total_runtime += float(getattr(aln, "runtime_seconds", 0.0))
-            all_matches.extend(getattr(aln, "matches", ()))
+            # a full-.tfa chunk yields thousands of near-identical hits per
+            # locus; only the best few can be used, so drop the rest before
+            # the chunks accumulate
+            all_matches.extend(compact_alignment_matches(aln).matches)
             all_fragments.extend(getattr(aln, "fragments", ()))
             all_failed.extend(getattr(aln, "failed_loci", ()))
 

@@ -313,15 +313,20 @@ def test_fast_mst_keeps_loci_for_top_edges_above_the_cutoff() -> None:
     assert all(edge["mismatch_loci"] == ["L1"] for edge in kept)
 
 
-@pytest.mark.parametrize("method", ["grapetree_v2", "edmonds"])
+@pytest.mark.parametrize("method", ["grapetree_classic", "grapetree_v2", "edmonds"])
 @pytest.mark.parametrize("include_missing", [False, True])
 @pytest.mark.parametrize("aggregate_profiles", [True, False])
-def test_fast_mst_matches_slow_path_for_v2_and_edmonds(
+def test_fast_mst_matches_slow_path(
     method: str,
     include_missing: bool,
     aggregate_profiles: bool,
 ) -> None:
-    """Packed fast path must produce identical trees to slow path for v2 & edmonds."""
+    """Packed fast path must produce identical payloads to the string path.
+
+    classic resolves ties with the string path's Kruskal edge order
+    (``_prim_mst_lex``), v2 and edmonds with the same solvers on canonically
+    ordered nodes.
+    """
     base_tsv = _make_tsv(30, 18, seed=13, missing_rate=0.12)
     lines = base_tsv.splitlines()
     # Add duplicates and EnteroBase '0'/'N' missing tokens to exercise aggregation.

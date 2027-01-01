@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import xxhash
 from gseek.adapter import AlignRequest, PlanContext
 
 from gmlst._gseek_adapters import fast_mummer_adapter
@@ -197,15 +198,35 @@ def test_nucmer_two_stage_index_and_exact_probe(tmp_path: Path) -> None:
         a_end=len(target_b12),
         a_len=len(target_b12),
     )
-    exact = _probe_exact_for_hit(
+    found = _probe_exact_for_hit(
         hit, contig, idx.locus_hashes["locB"], idx.locus_lengths["locB"]
     )
-    assert exact is not None
+    assert len(found) == 1
+    exact = found[0]
     assert exact.allele_id == "12"
     assert exact.strand == "-"
     assert exact.identity == 100.0
     assert exact.coverage == 1.0
     assert exact.sequence == target_b12
+
+    # a gene overlapping the hit in another frame, shifted 9 bases, is an
+    # exact allele too and is reported with the hit's own allele
+    def rc(text: str) -> str:
+        return text.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+    other = rc("ACGTACGTA" + rc(target_b12)[: len(target_b12) - 9])
+    contig2 = (
+        ("G" * 41) + rc(other) + rc(target_b12)[len(target_b12) - 9 :] + ("T" * 50)
+    )
+    assert contig2[50 : 50 + len(target_b12)] == rc(target_b12)
+    idx.locus_hashes["locB"][xxhash.xxh3_128_digest(other.encode("ascii"))] = (
+        "40",
+        len(other),
+    )
+    found = _probe_exact_for_hit(
+        hit, contig2, idx.locus_hashes["locB"], idx.locus_lengths["locB"]
+    )
+    assert sorted(m.allele_id for m in found) == ["12", "40"]
 
     # Overlapping hits on same contig cluster into 1 region; separate contigs stay 2.
     h2 = _Stage1Hit("locB", "c1", 200, 60, 120, "-", 10, 56, 56)

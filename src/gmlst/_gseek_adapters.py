@@ -30,6 +30,10 @@ from gseek.io import is_compressed
 from gseek.model import AlignmentRecord, IndexRef
 from gseek.types import InputKind, Strand
 
+# Optional adapters only exist in newer gseek wheels; the locked 0.10.8
+# environment uses the local fallbacks below, so pyright treats the imports
+# as unresolved even though the try/except handles it at runtime.
+# pyright: reportMissingImports=false
 try:  # Newer gseek releases ship these adapters; use them when available.
     from gseek.adapters.strobealign import StrobealignAdapter as _StrobealignAdapter
 except ImportError:  # pragma: no cover - exercised on gseek 0.10.8 wheels

@@ -1081,6 +1081,7 @@ def test_write_cds_coordinates_outputs_tsv(monkeypatch, tmp_path: Path) -> None:
         cds_prediction_mode: str,
         cds_training_file: Path | None,
         cds_closed_ends: bool,
+        **_kwargs: object,
     ) -> list[PredictedGene]:
         assert cds_prediction_mode == "single"
         assert cds_training_file is None

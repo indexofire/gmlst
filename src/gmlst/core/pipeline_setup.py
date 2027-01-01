@@ -8,6 +8,8 @@ immutable :class:`~gmlst.core.types.TypingContext`.
 from __future__ import annotations
 
 import logging
+import os
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -159,6 +161,56 @@ def _setup_clustered_state(
     )
 
 
+_SHARED_FASTQ_ARTIFACTS = (
+    "fastq_reps.fasta",
+    "fastq_exact_hashes.sqlite",
+    ".fastq_reps.meta.json",
+)
+
+
+def _shared_fastq_index_dir(index_dir: Path) -> Path:
+    """Return the backend-independent FASTQ representative/hash cache dir."""
+    return index_dir.parent.parent / "fastq_shared" / index_dir.name
+
+
+def _adopt_legacy_fastq_artifact(shared_dir: Path, name: str, index_dir: Path) -> None:
+    """Move an existing backend-local artifact into the shared cache dirtree."""
+    target = shared_dir / name
+    if target.exists() or target.is_symlink():
+        return
+    candidates = [index_dir / name]
+    provider_index_root = index_dir.parent.parent
+    for sibling in sorted(provider_index_root.glob(f"*/{index_dir.name}")):
+        candidate = sibling / name
+        if candidate != index_dir / name:
+            candidates.append(candidate)
+    for candidate in candidates:
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            os.replace(candidate, target)
+        except OSError:
+            continue
+        return
+
+
+def _link_shared_fastq_artifact(link_path: Path, target: Path) -> None:
+    """Atomically point *link_path* at *target* (idempotent)."""
+    if link_path.is_symlink():
+        with suppress(OSError):
+            if link_path.resolve() == target.resolve():
+                return
+    tmp_link = link_path.with_name(f".{link_path.name}.link.{os.getpid()}")
+    with suppress(FileNotFoundError):
+        tmp_link.unlink()
+    os.symlink(os.path.relpath(target, link_path.parent), tmp_link)
+    try:
+        os.replace(tmp_link, link_path)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
 def _setup_fastq_minimap2_index(
     allele_fastas: list[Path],
     loci: list[str],
@@ -166,24 +218,38 @@ def _setup_fastq_minimap2_index(
     *,
     force_reindex: bool,
 ) -> Path:
-    """Ensure representative FASTA and exact-hash SQLite index for FASTQ minimap2."""
+    """Ensure shared representative FASTA and exact-hash SQLite index for FASTQ.
+
+    ``minimap2``, ``minibwa`` and ``strobealign`` all consume the same
+    ``fastq_reps.fasta`` + ``fastq_exact_hashes.sqlite`` artifacts.  Build them
+    once in a provider-level ``fastq_shared/<scheme>`` directory and expose
+    them through per-backend symlinks so switching backends does not repeat
+    the expensive 13 GB allele scan / 400 MB SQLite build.
+    """
     from gmlst.aligners._minimap2_fastq import (
         ensure_fastq_exact_hash_db,
         ensure_fastq_rep_fasta,
     )
 
+    shared_dir = _shared_fastq_index_dir(index_dir)
+    shared_dir.mkdir(parents=True, exist_ok=True)
     if force_reindex:
         for name in (
-            "fastq_reps.fasta",
-            "fastq_exact_hashes.sqlite",
+            *_SHARED_FASTQ_ARTIFACTS,
             "fastq_reps.mbw",
             "fastq_reps.l2b",
         ):
             (index_dir / name).unlink(missing_ok=True)
+            (shared_dir / name).unlink(missing_ok=True)
         for sti_path in index_dir.glob("fastq_reps.fasta.r*.sti"):
             sti_path.unlink(missing_ok=True)
-    ensure_fastq_rep_fasta(allele_fastas, loci, index_dir=index_dir)
-    ensure_fastq_exact_hash_db(allele_fastas, index_dir=index_dir)
+    else:
+        for name in _SHARED_FASTQ_ARTIFACTS:
+            _adopt_legacy_fastq_artifact(shared_dir, name, index_dir)
+    ensure_fastq_rep_fasta(allele_fastas, loci, index_dir=shared_dir)
+    ensure_fastq_exact_hash_db(allele_fastas, index_dir=shared_dir)
+    for name in ("fastq_reps.fasta", "fastq_exact_hashes.sqlite"):
+        _link_shared_fastq_artifact(index_dir / name, shared_dir / name)
     return index_dir
 
 
@@ -400,7 +466,7 @@ def _resolve_cds_setup(
     cgmlst_mode: str,
     cds_coordinates_out: Path | None,
     write_cds_coordinates: bool = True,
-) -> tuple[str, Path | None, bool]:
+) -> tuple[str, Path | None, bool, int]:
     """Resolve Pyrodigal CDS prediction settings and optionally dump coordinates."""
     from gmlst.core.cluster_typing import _ULTRAFAST_CDS_MIN_REPS_BYTES
 
@@ -444,6 +510,14 @@ def _resolve_cds_setup(
         if needs_cds and fasta_samples
         else None
     )
+    # Pyrodigal's minimum gene length: chewBBACA uses the library default (90); gmlst
+    # uses 100 elsewhere.  The constraint changes the start codon chosen at some loci.
+    cds_min_gene_len = (
+        90
+        if fasta_samples
+        and (chew_exact_mode or (normalized_policy == "chewbbaca" and chew_cds_gate))
+        else 100
+    )
     if effective_cds_coordinates_out is not None:
         core._write_cds_coordinates(
             samples=fasta_samples,
@@ -451,8 +525,9 @@ def _resolve_cds_setup(
             prediction_mode=cds_prediction_mode,
             training_file=cds_training_file,
             closed_ends=cds_closed_ends,
+            cds_min_gene_len=cds_min_gene_len,
         )
-    return cds_prediction_mode, cds_training_file, cds_closed_ends
+    return cds_prediction_mode, cds_training_file, cds_closed_ends, cds_min_gene_len
 
 
 def _setup_typing_config(
@@ -541,7 +616,7 @@ def _setup_typing_config(
     use_cluster_index = (
         prefilter_enabled
         and (
-            backend in {"minimap2", "blastn", "nucmer"}
+            backend in {"minimap2", "blastn", "nucmer", "minibwa", "strobealign"}
             or (backend == "kma" and scheme_type in CGMLST_SCHEME_TYPES)
         )
         and has_single_fasta
@@ -599,7 +674,12 @@ def _setup_typing_config(
         minimap2_representative_main_alignment = False
 
     normalized_cgmlst_mode = cgmlst_mode.strip().lower()
-    cds_prediction_mode, cds_training_file, cds_closed_ends = _resolve_cds_setup(
+    (
+        cds_prediction_mode,
+        cds_training_file,
+        cds_closed_ends,
+        cds_min_gene_len,
+    ) = _resolve_cds_setup(
         core,
         scheme=scheme,
         samples=samples,
@@ -657,6 +737,7 @@ def _setup_typing_config(
         cds_prediction_mode=cds_prediction_mode,
         cds_training_file=cds_training_file,
         cds_closed_ends=cds_closed_ends,
+        cds_min_gene_len=cds_min_gene_len,
         normalized_policy=normalized_policy,
         chew_cds_gate=chew_cds_gate,
         use_cluster_index=use_cluster_index,

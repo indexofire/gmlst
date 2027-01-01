@@ -133,6 +133,37 @@ class CdsIntervalIndex:
             match.strand,
         ) in self._exact_spans
 
+    def shares_stop_codon(self, call: LocusCall) -> bool:
+        """Return True if an exact allele match ends at the stop codon of a predicted
+        same-strand CDS in the same reading frame, with a different start codon.
+
+        Gene predictors disagree on start codons far more often than on stop codons.
+        An exact allele sequence that ends at a real predicted stop codon and is in
+        frame with that CDS is an intact ORF in the genome; the CDS gate should accept
+        it instead of demoting the exact allele to an inferred one.
+        """
+        match = call.best_match
+        if match is None or not match.query_contig or match.strand not in {"+", "-"}:
+            return False
+        span = _normalize_query_span(match)
+        if span is None:
+            return False
+        q_start, q_end = span
+        if q_end - q_start < 3:
+            return False
+        items = self._intervals.get(str(match.query_contig))
+        if not items:
+            return False
+        for start0, end0, strand, _seq in items:
+            if strand != match.strand:
+                continue
+            same_stop = (end0 == q_end) if match.strand == "+" else (start0 == q_start)
+            if not same_stop:
+                continue
+            if (q_end - q_start - (end0 - start0)) % 3 == 0:
+                return True
+        return False
+
     def find_best_match(
         self,
         call: LocusCall,
@@ -252,10 +283,24 @@ def extract_inferred_sequence(
     matched_cds_seq: str | None = None,
     sample_contigs: LazySampleContigs | None = None,
 ) -> str | None:
-    """Extract the canonical DNA sequence representing an inferred allele call."""
+    """Extract the canonical DNA sequence representing an inferred allele call.
+
+    The predicted CDS supplies the natural start/stop boundaries, but it is only
+    used when it is consistent with the alignment -- it must contain the genome
+    sequence that was actually aligned (or be contained in it).  Otherwise the
+    predicted gene is an overlapping neighbour, and using it would give the
+    same inferred allele to genomes with different sequences at the locus.
+    """
+    aligned = (
+        call.novel_sequence.replace("-", "").upper() if call.novel_sequence else ""
+    )
+    if not aligned:
+        best = call.best_match
+        match_seq = getattr(best, "sequence", None) if best is not None else None
+        aligned = match_seq.replace("-", "").upper() if match_seq else ""
     if matched_cds_seq:
         cleaned = matched_cds_seq.replace("-", "").upper()
-        if cleaned:
+        if cleaned and (not aligned or aligned in cleaned or cleaned in aligned):
             return cleaned
     if call.novel_sequence:
         cleaned = call.novel_sequence.replace("-", "").upper()

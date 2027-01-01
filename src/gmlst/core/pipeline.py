@@ -11,13 +11,17 @@ so adapter wiring stays lazy and cycle-free.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from gmlst.aligners.base import AlignmentResult, AlleleMatch
+import xxhash
+
+from gmlst.aligners.base import AlignmentResult, AlleleMatch, split_allele_header
 from gmlst.calling.chew_inferred import ChewInferredAssigner, hash_inferred_sequence
 from gmlst.calling.chew_metadata import load_chew_max_allele_ids
+from gmlst.calling.fragment_join import AlleleTable, LocusAlleles
 from gmlst.calling.st_lookup import STResult
 from gmlst.core.pipeline_prefilter import (
     _ensure_full_index_locked,
@@ -26,6 +30,7 @@ from gmlst.core.pipeline_prefilter import (
 )
 from gmlst.core.pipeline_setup import _setup_typing_config
 from gmlst.core.types import CGMLST_SCHEME_TYPES, TypingContext
+from gmlst.fasta_io import iter_fasta_records
 from gmlst.readers.sample import SampleInput
 
 logger = logging.getLogger(__name__)
@@ -49,6 +54,126 @@ __all__ = [
     "run_typing_impl",
     "type_single_prepared_sample",
 ]
+
+
+def _contig_lengths_for_joins(
+    aln: AlignmentResult, sample: Any
+) -> dict[str, int] | None:
+    """Contig lengths for the fragment-join placement rules, when needed.
+
+    Only assemblies can have split genes, and only aligners that do not report
+    ``query_contig_length`` on their fragments (blastn, nucmer) need this: the
+    assembly is read once per sample, and only when such fragments exist.
+    """
+    fragments = getattr(aln, "fragments", None) or []
+    if not fragments or getattr(sample, "input_type", None) != "fasta":
+        return None
+    if not any(f.query_contig_length is None and f.query_contig for f in fragments):
+        return None
+    path = getattr(sample, "path", None)
+    if path is None:
+        return None
+    try:
+        return {name: len(seq) for name, seq in iter_fasta_records(Path(path))}
+    except OSError:
+        return None
+
+
+# per-locus scheme alleles read for the fragment join, kept per process so
+# that the many samples of a batch do not re-read the same locus files
+_LOCUS_ALLELE_CACHE: OrderedDict[str, AlleleTable] = OrderedDict()
+_LOCUS_ALLELE_CACHE_SIZE = 6
+
+
+def _locus_allele_sequences(scheme: Any) -> LocusAlleles | None:
+    """``(locus) -> [(allele_id, sequence), ...]`` of the scheme's alleles.
+
+    Used by the fragment join to settle a cross-contig gene split against
+    every allele of the locus (the alleles consistent with the pieces), from
+    the per-locus ``.tfa`` files; ``None`` when the scheme has none.
+    """
+    allele_files = getattr(scheme, "allele_files", None)
+    if not allele_files:
+        return None
+
+    def load(locus: str) -> AlleleTable | None:
+        path = allele_files.get(locus)
+        if path is None:
+            return None
+        key = str(path)
+        cached = _LOCUS_ALLELE_CACHE.get(key)
+        if cached is not None:
+            _LOCUS_ALLELE_CACHE.move_to_end(key)
+            return cached
+        records: list[tuple[str, str]] = []
+        try:
+            for header, sequence in iter_fasta_records(Path(path)):
+                _, allele_id = split_allele_header(header, locus=locus)
+                records.append((allele_id, sequence.upper()))
+        except OSError:
+            return None
+        alleles = AlleleTable(tuple(records))
+        _LOCUS_ALLELE_CACHE[key] = alleles
+        while len(_LOCUS_ALLELE_CACHE) > _LOCUS_ALLELE_CACHE_SIZE:
+            _LOCUS_ALLELE_CACHE.popitem(last=False)
+        return alleles
+
+    return load
+
+
+def _contig_sequence_provider(
+    aln: AlignmentResult, sample: Any
+) -> Callable[[str, int, int], str] | None:
+    """``(contig, start, end) -> forward-strand slice`` of the assembly, read
+    on first use for the contig flanks of a cross-contig fragment join."""
+    fragments = getattr(aln, "fragments", None) or []
+    if not fragments or getattr(sample, "input_type", None) != "fasta":
+        return None
+    if not any(
+        f.query_contig and f.query_start is not None and f.query_end is not None
+        for f in fragments
+    ):
+        return None
+    path = getattr(sample, "path", None)
+    if path is None:
+        return None
+    contigs: dict[str, str] | None = None
+
+    def slice_contig(contig: str, start: int, end: int) -> str:
+        nonlocal contigs
+        if contigs is None:
+            try:
+                contigs = {
+                    name: seq.upper() for name, seq in iter_fasta_records(Path(path))
+                }
+            except OSError:
+                contigs = {}
+        seq = contigs.get(contig, "")
+        return seq[max(start, 0) : max(end, 0)]
+
+    return slice_contig
+
+
+def _allele_hash_lookup(
+    cluster_index: Any,
+) -> Callable[[str, str], tuple[str, ...] | None] | None:
+    """``(locus, sequence) -> allele ids`` from the clustered index, or ``None``.
+
+    Used by the fragment-join step to verify a reconstructed allele sequence
+    against the scheme (xxh3_128 over the allele-oriented sequence, as in
+    ``cluster_stage1.resolve_stage1_exact_matches``).
+    """
+    locus_hashes = getattr(cluster_index, "locus_hashes", None)
+    if not locus_hashes:
+        return None
+
+    def lookup(locus: str, sequence: str) -> tuple[str, ...] | None:
+        table = locus_hashes.get(locus)
+        if not table:
+            return None
+        return table.get(xxhash.xxh3_128_digest(sequence.encode("ascii")))
+
+    return lookup
 
 
 def _finalize_sample_result(
@@ -84,6 +209,12 @@ def _finalize_sample_result(
         min_coverage=ctx.min_coverage,
         min_depth=effective_min_depth,
         min_join_overlap=ctx.min_join_overlap,
+        allele_hash_lookup=_allele_hash_lookup(getattr(ctx, "cluster_index", None)),
+        contig_lengths=_contig_lengths_for_joins(aln, sample),
+        locus_alleles=(
+            _locus_allele_sequences(scheme) if getattr(aln, "fragments", None) else None
+        ),
+        contig_sequence=_contig_sequence_provider(aln, sample),
     )
     locus_calls = core_mod._apply_post_alignment_refinements(
         locus_calls=locus_calls,
@@ -128,6 +259,7 @@ def _finalize_sample_result(
             cds_prediction_mode=ctx.cds_prediction_mode,
             cds_training_file=ctx.cds_training_file,
             cds_closed_ends=ctx.cds_closed_ends,
+            cds_min_gene_len=getattr(ctx, "cds_min_gene_len", 100),
         )
         chew_cds_genes = predicted_genes
         chew_cds_sequences = [gene.sequence.upper() for gene in predicted_genes]
