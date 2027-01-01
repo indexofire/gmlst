@@ -42,4 +42,4 @@ dependencies:
 
   - pip
   - pip:
-      - gmlst>=0.6.5
+      - gmlst>=0.6.6
