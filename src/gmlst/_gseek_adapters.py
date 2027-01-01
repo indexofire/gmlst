@@ -15,6 +15,7 @@ from gseek.adapter import (
     AlignmentAdapter,
     AlignPlan,
     AlignRequest,
+    BaseAdapter,
     ParseContext,
     PlanContext,
 )
@@ -32,8 +33,11 @@ from gseek.types import InputKind, Strand
 
 # Optional adapters only exist in newer gseek wheels; the locked 0.10.8
 # environment uses the local fallbacks below, so pyright treats the imports
-# as unresolved even though the try/except handles it at runtime.
+# as unresolved even though the try/except handles it at runtime.  gseek also
+# keeps its blast plan helpers private; this adapter mirrors them across gseek
+# releases where no public equivalent exists.
 # pyright: reportMissingImports=false
+# pyright: reportPrivateImportUsage=false
 try:  # Newer gseek releases ship these adapters; use them when available.
     from gseek.adapters.strobealign import StrobealignAdapter as _StrobealignAdapter
 except ImportError:  # pragma: no cover - exercised on gseek 0.10.8 wheels
@@ -430,12 +434,12 @@ def fast_mummer_adapter() -> _FastMummerAdapter:
     return _MUMMER
 
 
-def fast_strobealign_adapter() -> _StrobealignAdapter:
+def fast_strobealign_adapter() -> BaseAdapter:
     """Return the shared strobealign adapter (gseek native or compat shim)."""
     return _STROBEALIGN
 
 
-def fast_minibwa_adapter() -> _MinibwaAdapter:
+def fast_minibwa_adapter() -> BaseAdapter:
     """Return the shared minibwa adapter (gseek native or compat shim)."""
     return _MINIBWA
 
